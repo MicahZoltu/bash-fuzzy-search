@@ -18,11 +18,10 @@ Then build fzhist and install it:
 cd /path/to/this/repo
 zig build test
 zig build -Doptimize=ReleaseFast
-mkdir -p ~/.local/bin
-cp zig-out/bin/fzhist ~/.local/bin/fzhist
+sudo cp zig-out/bin/fzhist /usr/local/bin/fzhist
 ```
 
-Make sure `~/.local/bin` is on your `PATH` (add `export PATH="$HOME/.local/bin:$PATH"` to `~/.bashrc` if it is not already).
+`/usr/local/bin` is on the default `PATH` on macOS and mainstream Linux distributions, so `fzhist` works right away without editing `PATH` or creating a new directory.
 
 ## Replace bash's Ctrl-R
 

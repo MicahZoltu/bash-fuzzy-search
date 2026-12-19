@@ -172,12 +172,30 @@ fn utf8SeqLen(s: []const u8, i: usize) usize {
     return n;
 }
 
+/// Whether the codepoint occupies two terminal columns: the East Asian Wide and Fullwidth blocks and the emoji planes. Zero-width forms are counted as one column, so the estimate may err wide, which the box's own wrapping and its disabled autowrap absorb.
+fn isWideCodepoint(cp: u21) bool {
+    return switch (cp) {
+        0x1100...0x115f, 0x2e80...0x303e, 0x3041...0x33ff, 0x3400...0x4dbf, 0x4e00...0x9fff => true,
+        0xa000...0xa4cf, 0xac00...0xd7a3, 0xf900...0xfaff, 0xfe10...0xfe19, 0xfe30...0xfe6f => true,
+        0xff00...0xff60, 0xffe0...0xffe6, 0x1f300...0x1f9ff, 0x1fa70...0x1faff, 0x20000...0x3fffd => true,
+        else => false,
+    };
+}
+
+/// Display columns of the UTF-8 character that starts at `s[i..]` and runs `len` bytes: two for a wide codepoint, one otherwise, and one for a sequence that decodes to nothing.
+fn charCols(s: []const u8, i: usize, len: usize) usize {
+    if (len == 1) return 1;
+    const cp = std.unicode.utf8Decode(s[i..][0..len]) catch return 1;
+    return if (isWideCodepoint(cp)) 2 else 1;
+}
+
 fn displayWidth(s: []const u8) usize {
     var n: usize = 0;
     var i: usize = 0;
     while (i < s.len) {
-        i += utf8SeqLen(s, i);
-        n += 1;
+        const len = utf8SeqLen(s, i);
+        n += charCols(s, i, len);
+        i += len;
     }
     return n;
 }
@@ -469,12 +487,16 @@ fn getWinsize(fd: posix.fd_t) posix.winsize {
     return ws;
 }
 
-/// Byte offset just past the first `max_cols` display columns of `text`, landing on a character boundary so a UTF-8 sequence is never split.
+/// Byte offset just past the first `max_cols` display columns of `text`, landing on a character boundary so a UTF-8 sequence is never split. A character wider than the whole budget yields 0, so a caller that must make progress advances by one character itself.
 fn columnOffset(text: []const u8, max_cols: usize) usize {
     var i: usize = 0;
     var width: usize = 0;
-    while (i < text.len and width < max_cols) : (width += 1) {
-        i += utf8SeqLen(text, i);
+    while (i < text.len) {
+        const len = utf8SeqLen(text, i);
+        const w = charCols(text, i, len);
+        if (width + w > max_cols) break;
+        width += w;
+        i += len;
     }
     return i;
 }
@@ -483,7 +505,7 @@ const max_box_rows: usize = 10;
 const selection_prefix = "> ";
 const plain_prefix = "  ";
 
-/// Byte offsets where each wrapped display line of `text` ends, filling at most `width` characters per line. An empty text yields one empty segment.
+/// Byte offsets where each wrapped display line of `text` ends, filling at most `width` display columns per line; a character wider than the whole width gets a line of its own. An empty text yields one empty segment.
 fn wrapEnds(gpa: std.mem.Allocator, text: []const u8, width: usize) ![]usize {
     var ends = std.ArrayList(usize).empty;
     errdefer ends.deinit(gpa);
@@ -494,7 +516,8 @@ fn wrapEnds(gpa: std.mem.Allocator, text: []const u8, width: usize) ![]usize {
     const w = @max(width, 1);
     var start: usize = 0;
     while (start < text.len) {
-        start += columnOffset(text[start..], w);
+        const step = columnOffset(text[start..], w);
+        start += if (step > 0) step else utf8SeqLen(text, start);
         try ends.append(gpa, start);
     }
     return ends.toOwnedSlice(gpa);
@@ -581,19 +604,22 @@ fn appendCursorUp(gpa: std.mem.Allocator, out: *std.ArrayList(u8), lines: usize)
     try out.appendSlice(gpa, try std.fmt.bufPrint(&buf, "\x1b[{d}A", .{lines}));
 }
 
-/// Appends the sequence that opens the box: the cursor is hidden and `box_rows` line feeds create fresh rows below the prompt line, scrolling the screen when it is full rather than overwriting what is already there. The cursor ends on the box's last row in column 1, which is the anchor every later move is measured from.
+/// Appends the sequence that opens the box: the cursor is hidden, autowrap is turned off so a row a terminal draws wider than it was measured overwrites its own last column instead of wrapping onto a row the box never reserved, and `box_rows` line feeds create fresh rows below the prompt line, scrolling the screen when it is full rather than overwriting what is already there. The cursor ends on the box's last row in column 1, which is the anchor every later move is measured from.
 fn appendBoxOpen(gpa: std.mem.Allocator, out: *std.ArrayList(u8), box_rows: usize) !void {
-    try out.appendSlice(gpa, "\x1b[?25l");
+    try out.appendSlice(gpa, "\x1b[?25l\x1b[?7l");
     for (0..box_rows) |_| try out.appendSlice(gpa, "\r\n");
 }
 
-/// Appends the sequence that closes the box. From the box's last row it erases from the box's first row to the end of the screen — the reserved rows and nothing above them — then steps onto the prompt line above the box, where the shell redraws its prompt.
+/// Appends the sequence that closes the box. From the box's last row it walks up to the box's first row and erases the reserved rows one at a time, so it never touches a row below the box; it then steps onto the prompt line above the box, where the shell redraws its prompt, and restores autowrap and the cursor.
 fn appendBoxClose(gpa: std.mem.Allocator, out: *std.ArrayList(u8), box_rows: usize) !void {
     try out.appendSlice(gpa, "\x1b[0m\r");
     try appendCursorUp(gpa, out, box_rows - 1);
-    try out.appendSlice(gpa, "\x1b[J");
-    try appendCursorUp(gpa, out, 1);
-    try out.appendSlice(gpa, "\x1b[?25h");
+    for (0..box_rows) |i| {
+        if (i > 0) try out.appendSlice(gpa, "\x1b[1B");
+        try out.appendSlice(gpa, "\x1b[2K");
+    }
+    try appendCursorUp(gpa, out, box_rows);
+    try out.appendSlice(gpa, "\r\x1b[?7h\x1b[?25h");
 }
 
 /// How `renderFrame` renders one laid-out row: the segment, the prefix, and the width cap that clips a single-line match.
@@ -717,8 +743,21 @@ fn pollReadable(fd: posix.fd_t, timeout_ms: i32) !bool {
     return n > 0;
 }
 
-/// CSI parameter strings that terminals send for Ctrl-Backspace or Alt-Backspace: xterm's modifyOtherKeys and the kitty keyboard protocol report the deleted key as 3, 8 or 127 with the Ctrl (5) or Alt (3) modifier.
-const word_delete_params = [_][]const u8{ "3;5", "3;3", "127;5", "127;3", "8;5" };
+/// CSI parameter strings that terminals send for Ctrl-Backspace or Alt-Backspace. Both the kitty keyboard protocol (`CSI key;mod u`) and xterm's `modifyOtherKeys` (`CSI 27;mod;key~`) report the deleted key as 3, 8 or 127 with the Ctrl (5) or Alt (3) modifier, so the table covers every combination of those keys and modifiers.
+const word_delete_params = [_][]const u8{
+    "3;5",
+    "3;3",
+    "8;5",
+    "8;3",
+    "127;5",
+    "127;3",
+    "27;5;3",
+    "27;3;3",
+    "27;5;8",
+    "27;3;8",
+    "27;5;127",
+    "27;3;127",
+};
 
 /// A bare ESC cancels once no more bytes arrive within the timeout. ESC followed by an ordinary byte is an Alt-key sequence and is ignored, not treated as a cancel, except `ESC 0x7f` and `ESC 0x08`, which are Alt-Backspace.
 fn parseEscape(fd: posix.fd_t) !Key {
@@ -933,7 +972,7 @@ fn printUsage() !void {
         \\  --query TEXT   start with TEXT in the search box
         \\
         \\Keys: type to edit the query, Backspace deletes a character, Ctrl-Backspace or Alt-Backspace deletes a word, Up/Down select, Enter picks, Esc or Ctrl-C cancels.
-        \\The picker opens a 10-line box below the prompt, scrolling the screen if it must, and soft-wraps the selected command. On exit it erases only that box, leaving earlier output intact.
+        \\The picker opens a box of at most 10 rows below the prompt (fewer if the terminal is shorter), scrolling the screen if it must, and soft-wraps the selected command. On exit it erases only the box's rows, leaving earlier output intact.
         \\
     );
 }
@@ -1182,8 +1221,9 @@ fn renderedWidth(rendered: []const u8) usize {
             i += 1;
             continue;
         }
-        i += utf8SeqLen(rendered, i);
-        n += 1;
+        const len = utf8SeqLen(rendered, i);
+        n += charCols(rendered, i, len);
+        i += len;
     }
     return n;
 }
@@ -1462,9 +1502,26 @@ test "word deletion removes the last word and its trailing whitespace" {
 }
 
 test "word deletion keys" {
-    var keys: [8]Key = undefined;
-    try readKeysFromBytes("\x08\x1b\x7f\x1b\x08\x1b[3;5~\x1b[3;3~\x1b[127;5u\x1b[127;3u\x1b[8;5u", &keys);
+    var keys: [4]Key = undefined;
+    try readKeysFromBytes("\x08\x1b\x7f\x1b\x08\x1b\x08", &keys);
     for (keys) |k| try expectKey(.delete_word, k);
+
+    // Plain 0x7f is still a one-character delete.
+    try readKeysFromBytes("\x7f", keys[0..1]);
+    try expectKey(.backspace, keys[0]);
+
+    // Every encoding in the table is a word delete in both the CSI-u and the modifyOtherKeys form.
+    for (word_delete_params) |param| {
+        const csi_u = try std.fmt.allocPrint(std.testing.allocator, "\x1b[{s}u", .{param});
+        defer std.testing.allocator.free(csi_u);
+        try readKeysFromBytes(csi_u, keys[0..1]);
+        try expectKey(.delete_word, keys[0]);
+
+        const other_keys = try std.fmt.allocPrint(std.testing.allocator, "\x1b[{s}~", .{param});
+        defer std.testing.allocator.free(other_keys);
+        try readKeysFromBytes(other_keys, keys[0..1]);
+        try expectKey(.delete_word, keys[0]);
+    }
 }
 
 test "box geometry clamps to the terminal and leaves the prompt line above the box" {
@@ -1496,17 +1553,21 @@ test "opening reserves rows with line feeds and closing erases only the reserved
     defer out.deinit(gpa);
 
     try appendBoxOpen(gpa, &out, 4);
-    try std.testing.expectEqualStrings("\x1b[?25l\r\n\r\n\r\n\r\n", out.items);
+    try std.testing.expectEqualStrings("\x1b[?25l\x1b[?7l\r\n\r\n\r\n\r\n", out.items);
 
-    // From the box's last row: up to its first row, erase to the end of the screen, then up onto the prompt line.
+    // From the box's last row: up to its first row, erase each reserved row on its own, then up onto the prompt line.
     out.clearRetainingCapacity();
     try appendBoxClose(gpa, &out, 4);
-    try std.testing.expectEqualStrings("\x1b[0m\r\x1b[3A\x1b[J\x1b[1A\x1b[?25h", out.items);
+    try std.testing.expectEqualStrings(
+        "\x1b[0m\r\x1b[3A\x1b[2K\x1b[1B\x1b[2K\x1b[1B\x1b[2K\x1b[1B\x1b[2K\x1b[4A\r\x1b[?7h\x1b[?25h",
+        out.items,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[J") == null);
 
     // A one-row box emits no cursor-up count, because a terminal reads `CSI 0 A` as one row up.
     out.clearRetainingCapacity();
     try appendBoxClose(gpa, &out, 1);
-    try std.testing.expectEqualStrings("\x1b[0m\r\x1b[J\x1b[1A\x1b[?25h", out.items);
+    try std.testing.expectEqualStrings("\x1b[0m\r\x1b[2K\x1b[1A\r\x1b[?7h\x1b[?25h", out.items);
 }
 
 /// Whether `rendered` contains a CSI sequence ending in a cursor-position final byte, which would place the box at an absolute screen row instead of in its own reserved rows.
@@ -1550,10 +1611,55 @@ test "a frame addresses no absolute row and leaves the cursor on the box's last 
     // The long selected row wraps inside the box: 18 content columns per line at this width.
     try std.testing.expect(std.mem.indexOf(u8, out.items, "0123456789abcdefgh") != null);
 
-    // Closing the box reaches only the reserved rows: up to their first row, then erase to the end of the screen.
+    // Closing the box erases each reserved row on its own, so a row below the box survives.
     out.clearRetainingCapacity();
     try appendBoxClose(gpa, &out, geo.box_rows);
     try std.testing.expect(!hasAbsoluteRow(out.items));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, "\x1b[J"));
-    try std.testing.expect(std.mem.startsWith(u8, out.items, "\x1b[0m\r\x1b[9A\x1b[J"));
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[J") == null);
+    try std.testing.expectEqual(@as(usize, geo.box_rows), std.mem.count(u8, out.items, "\x1b[2K"));
+    try std.testing.expect(std.mem.startsWith(u8, out.items, "\x1b[0m\r\x1b[9A\x1b[2K"));
+    try std.testing.expect(std.mem.endsWith(u8, out.items, "\x1b[10A\r\x1b[?7h\x1b[?25h"));
+}
+
+test "wide characters are measured at two columns so rows stay inside the box" {
+    const gpa = std.testing.allocator;
+
+    try std.testing.expectEqual(@as(usize, 4), displayWidth("命令"));
+    try std.testing.expectEqual(@as(usize, 3), displayWidth("a😀"));
+    try std.testing.expectEqual(@as(usize, 6), columnOffset("命令名", 4));
+    // A character wider than the whole budget yields the start of the text, and wrapping moves by that character itself.
+    try std.testing.expectEqual(@as(usize, 0), columnOffset("命令名", 1));
+    const narrow = try wrapEnds(gpa, "命令名", 1);
+    defer gpa.free(narrow);
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 3, 6, 9 }, narrow);
+
+    const entries = try parseHistory(gpa, "echo 命令名 😀\n");
+    defer gpa.free(entries);
+    const matches = try computeMatches(gpa, entries, "");
+    defer gpa.free(matches);
+
+    // Ten columns leave eight of content, so the fourteen-column entry needs two rows of the four the box has.
+    const geo = boxGeometry(6, 10);
+    try std.testing.expectEqual(@as(usize, 5), geo.box_rows);
+    try std.testing.expectEqual(@as(usize, 4), geo.list_rows);
+
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(gpa);
+    var scroll: usize = 0;
+    try renderFrame(gpa, &out, geo, entries, matches, "", 0, &scroll);
+
+    try std.testing.expect(!hasAbsoluteRow(out.items));
+    // The frame still walks exactly the box's own rows and parks the cursor on the last one.
+    try std.testing.expectEqual(@as(usize, geo.box_rows - 1), std.mem.count(u8, out.items, "\r\n"));
+    try std.testing.expectEqual(@as(usize, geo.box_rows), std.mem.count(u8, out.items, "\x1b[2K"));
+    try std.testing.expect(std.mem.endsWith(u8, out.items, "\r"));
+
+    const layout = try layoutRows(gpa, entries, matches, 0, 0, geo.cols, geo.list_rows);
+    defer gpa.free(layout.rows);
+    try std.testing.expectEqual(@as(usize, 2), layout.rows.len);
+    for (layout.rows) |r| {
+        out.clearRetainingCapacity();
+        try renderRow(gpa, &out, entries[matches[r.match].index].text, rowOptions(r, matches[r.match], "", geo.cols));
+        try std.testing.expect(renderedWidth(out.items) <= geo.cols);
+    }
 }

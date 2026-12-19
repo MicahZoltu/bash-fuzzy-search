@@ -4,24 +4,12 @@ A tiny fuzzy search for bash history that replaces bash's built-in Ctrl-R. You t
 
 ## Build
 
-Requires Zig 0.17.1. If you do not have Zig yet, install it once:
-
-```bash
-mkdir -p ~/.local/zig
-curl -L https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz | tar -xJ --strip-components=1 -C ~/.local/zig
-export PATH="$HOME/.local/zig:$PATH"
-```
-
-Then build fzhist and install it:
-
 ```bash
 cd /path/to/this/repo
 zig build test
 zig build -Doptimize=ReleaseFast
 sudo cp zig-out/bin/fzhist /usr/local/bin/fzhist
 ```
-
-`/usr/local/bin` is on the default `PATH` on macOS and mainstream Linux distributions, so `fzhist` works right away without editing `PATH` or creating a new directory.
 
 ## Replace bash's Ctrl-R
 

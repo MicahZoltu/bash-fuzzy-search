@@ -357,6 +357,8 @@ const RenderOptions = struct {
     selected: bool = false,
     prefix: []const u8 = "",
     max_width: ?usize = null,
+    start: usize = 0,
+    end: ?usize = null,
 };
 
 fn renderRow(gpa: std.mem.Allocator, out: *std.ArrayList(u8), raw_line: []const u8, opts: RenderOptions) !void {
@@ -377,21 +379,38 @@ fn renderRow(gpa: std.mem.Allocator, out: *std.ArrayList(u8), raw_line: []const 
         for (styles) |*s| s.reverse = true;
     }
 
-    const pfx = if (opts.max_width) |mw| opts.prefix[0..@min(opts.prefix.len, mw)] else opts.prefix;
     var buf: [16]u8 = undefined;
+    const pfx = if (opts.max_width) |mw| opts.prefix[0..@min(opts.prefix.len, mw)] else opts.prefix;
     if (pfx.len > 0) {
         try out.appendSlice(gpa, escapeStyle(.{ .reverse = opts.selected }, &buf));
         try out.appendSlice(gpa, pfx);
     }
 
-    var width: usize = displayWidth(pfx);
-    var cur: ?Style = null;
-    var i: usize = 0;
-    while (i < line.len) {
-        const seq_len = utf8SeqLen(line, i);
-        if (opts.max_width) |mw| {
-            if (width >= mw) break;
+    const seg_start = @min(opts.start, line.len);
+    const seg_end = @min(opts.end orelse line.len, line.len);
+    const content_width = displayWidth(line[seg_start..seg_end]);
+
+    var max_chars: ?usize = null;
+    var show_ellipsis = false;
+    if (opts.max_width) |mw| {
+        const pfx_width = displayWidth(pfx);
+        const avail = if (mw > pfx_width) mw - pfx_width else 0;
+        if (content_width > avail) {
+            max_chars = if (avail > 0) avail - 1 else 0;
+            show_ellipsis = avail > 0;
+        } else {
+            max_chars = avail;
         }
+    }
+
+    var cur: ?Style = null;
+    var emitted: usize = 0;
+    var i: usize = seg_start;
+    while (i < seg_end) {
+        if (max_chars) |mc| {
+            if (emitted >= mc) break;
+        }
+        const seq_len = utf8SeqLen(line, i);
         var k: usize = 0;
         while (k < seq_len) : (k += 1) {
             const s = styles[i + k];
@@ -402,8 +421,13 @@ fn renderRow(gpa: std.mem.Allocator, out: *std.ArrayList(u8), raw_line: []const 
             }
             try out.append(gpa, line[i + k]);
         }
-        width += 1;
+        emitted += 1;
         i += seq_len;
+    }
+    if (show_ellipsis) {
+        const changed = if (cur) |c| !std.meta.eql(c, Style{}) else true;
+        if (changed) try out.appendSlice(gpa, escapeStyle(.{}, &buf));
+        try out.appendSlice(gpa, "…");
     }
     try out.appendSlice(gpa, escapeStyle(.{}, &buf));
 }
@@ -440,6 +464,88 @@ fn appendClipped(gpa: std.mem.Allocator, out: *std.ArrayList(u8), text: []const 
     }
 }
 
+const max_box_rows: usize = 10;
+const selection_prefix = "> ";
+const plain_prefix = "  ";
+
+/// Byte offsets where each wrapped display line of `text` ends, filling at most `width` characters per line. An empty text yields one empty segment.
+fn wrapEnds(gpa: std.mem.Allocator, text: []const u8, width: usize) ![]usize {
+    var ends = std.ArrayList(usize).empty;
+    errdefer ends.deinit(gpa);
+    if (text.len == 0) {
+        try ends.append(gpa, 0);
+        return ends.toOwnedSlice(gpa);
+    }
+    const w = @max(width, 1);
+    var start: usize = 0;
+    while (start < text.len) {
+        var i = start;
+        var n: usize = 0;
+        while (i < text.len and n < w) {
+            i += utf8SeqLen(text, i);
+            n += 1;
+        }
+        try ends.append(gpa, i);
+        start = i;
+    }
+    return ends.toOwnedSlice(gpa);
+}
+
+const UiRow = struct {
+    match: usize,
+    start: usize,
+    end: usize,
+    selected: bool,
+    clipped: bool,
+};
+
+const Layout = struct {
+    scroll: usize,
+    rows: []UiRow,
+};
+
+/// Lays out the visible result rows for a `cols`-wide terminal with `list_rows` result lines. The selected match soft-wraps at character boundaries to `cols - 2` characters per line; other matches occupy one truncated line. `scroll_in` is the previous top match index and the returned `scroll` keeps the selected match in view. When the selected match wraps to more lines than fit, its first `list_rows` visual lines are shown.
+fn layoutRows(
+    gpa: std.mem.Allocator,
+    entries: []const Entry,
+    matches: []const Match,
+    sel: usize,
+    scroll_in: usize,
+    cols: usize,
+    list_rows: usize,
+) !Layout {
+    if (matches.len == 0 or list_rows == 0) {
+        return .{ .scroll = 0, .rows = try gpa.alloc(UiRow, 0) };
+    }
+    const s = @min(sel, matches.len - 1);
+    const content_width = if (cols > 2) cols - 2 else 1;
+    const ends = try wrapEnds(gpa, entries[matches[s].index].text, content_width);
+    defer gpa.free(ends);
+
+    var top = @min(scroll_in, s);
+    while (top < s) {
+        if ((s - top) + ends.len <= list_rows) break;
+        top += 1;
+    }
+
+    var rows = std.ArrayList(UiRow).empty;
+    errdefer rows.deinit(gpa);
+    var mi = top;
+    while (mi < matches.len and rows.items.len < list_rows) : (mi += 1) {
+        if (mi == s) {
+            var start: usize = 0;
+            for (ends) |end| {
+                if (rows.items.len >= list_rows) break;
+                try rows.append(gpa, .{ .match = mi, .start = start, .end = end, .selected = true, .clipped = false });
+                start = end;
+            }
+        } else {
+            try rows.append(gpa, .{ .match = mi, .start = 0, .end = entries[matches[mi].index].text.len, .selected = false, .clipped = true });
+        }
+    }
+    return .{ .scroll = top, .rows = try rows.toOwnedSlice(gpa) };
+}
+
 fn draw(
     gpa: std.mem.Allocator,
     tty: posix.fd_t,
@@ -450,57 +556,70 @@ fn draw(
     scroll: *usize,
 ) !void {
     const ws = getWinsize(tty);
-    const rows: usize = @max(ws.row, 3);
+    const rows: usize = @max(ws.row, 2);
     const cols: usize = @max(ws.col, 8);
-    const list_rows: usize = rows - 2;
+    const box_rows = @min(max_box_rows, rows);
+    const list_rows = box_rows - 1;
+    const top_row = rows - box_rows + 1;
 
-    if (sel < scroll.*) scroll.* = sel;
-    if (sel >= scroll.* + list_rows) scroll.* = sel - list_rows + 1;
+    const layout = try layoutRows(gpa, entries, matches, sel, scroll.*, cols, list_rows);
+    defer gpa.free(layout.rows);
+    scroll.* = layout.scroll;
 
     var out = std.ArrayList(u8).empty;
     defer out.deinit(gpa);
-    try out.appendSlice(gpa, "\x1b[H");
+    var line_buf: [32]u8 = undefined;
+
+    const shown_query = try sanitize(gpa, query);
+    defer gpa.free(shown_query);
 
     const prompt_label = "fuzzy history> ";
+    try out.appendSlice(gpa, try std.fmt.bufPrint(&line_buf, "\x1b[{d};1H", .{top_row}));
     const label_shown = @min(prompt_label.len, cols);
     try out.appendSlice(gpa, "\x1b[0;1m");
     try out.appendSlice(gpa, prompt_label[0..label_shown]);
     try out.appendSlice(gpa, "\x1b[0m");
     const remaining = cols - label_shown;
     var q_start: usize = 0;
-    var q_width = displayWidth(query);
-    while (q_width > remaining and q_start < query.len) {
-        q_start += utf8SeqLen(query, q_start);
+    var q_width = displayWidth(shown_query);
+    while (q_width > remaining and q_start < shown_query.len) {
+        q_start += utf8SeqLen(shown_query, q_start);
         q_width -= 1;
     }
-    try appendClipped(gpa, &out, query[q_start..], remaining);
-    try out.appendSlice(gpa, "\x1b[0m\x1b[K\r\n");
+    try appendClipped(gpa, &out, shown_query[q_start..], remaining);
+    try out.appendSlice(gpa, "\x1b[0m\x1b[K");
 
     var j: usize = 0;
     while (j < list_rows) : (j += 1) {
-        const mi = scroll.* + j;
-        if (mi >= matches.len) {
-            try out.appendSlice(gpa, "\x1b[0m\x1b[K");
-        } else {
-            const m = matches[mi];
-            const selected = mi == sel;
+        try out.appendSlice(gpa, try std.fmt.bufPrint(&line_buf, "\x1b[{d};1H", .{top_row + 1 + j}));
+        if (j < layout.rows.len) {
+            const r = layout.rows[j];
+            const m = matches[r.match];
             try renderRow(gpa, &out, entries[m.index].text, .{
                 .query = query,
                 .fold = m.fold,
                 .matched = true,
-                .selected = selected,
-                .prefix = if (selected) "> " else "  ",
-                .max_width = cols,
+                .selected = r.selected,
+                .prefix = if (r.selected and r.start == 0) selection_prefix else plain_prefix,
+                .max_width = if (r.clipped) cols else null,
+                .start = r.start,
+                .end = r.end,
             });
-            try out.appendSlice(gpa, "\x1b[K");
         }
-        try out.appendSlice(gpa, "\r\n");
+        try out.appendSlice(gpa, "\x1b[K");
     }
-
-    try out.appendSlice(gpa, "\x1b[0;2m");
-    try appendClipped(gpa, &out, "Enter pick | Esc/Ctrl-C/Ctrl-G cancel | Up/Down, Ctrl-R/Ctrl-S, Tab/Shift-Tab select | Ctrl-U clear | Ctrl-W/Ctrl-Backspace/Alt-Backspace delete word", cols);
-    try out.appendSlice(gpa, "\x1b[0m\x1b[K\x1b[J");
     try writeAll(tty, out.items);
+}
+
+/// Erases the bottom box and restores the cursor saved by the startup sequence, leaving the screen above untouched.
+fn clearBox(tty: posix.fd_t) void {
+    const ws = getWinsize(tty);
+    const rows: usize = @max(ws.row, 2);
+    const box_rows = @min(max_box_rows, rows);
+    const top_row = rows - box_rows + 1;
+    var buf: [48]u8 = undefined;
+    const seq = std.fmt.bufPrint(&buf, "\x1b[0m\x1b[{d};1H\x1b[J\x1b8\x1b[?25h", .{top_row}) catch return;
+    writeAll(tty, seq) catch {};
 }
 
 /// Length of `query` after deleting one character, keeping a UTF-8 sequence whole.
@@ -511,24 +630,13 @@ fn backspaceLen(query: []const u8) usize {
     return n;
 }
 
-/// Length of `query` after deleting the word before the cursor. Spaces and tabs at the end are deleted with the word they follow, so "git commit " becomes "git ", and repeated deletes walk back to the start.
-fn wordDeleteLen(query: []const u8) usize {
-    var n = query.len;
-    while (n > 0 and (query[n - 1] == ' ' or query[n - 1] == '\t')) n -= 1;
-    while (n > 0 and query[n - 1] != ' ' and query[n - 1] != '\t') n -= 1;
-    return n;
-}
-
 const Key = union(enum) {
     char: u8,
     backspace,
-    delete_word,
-    clear_query,
     up,
     down,
     accept,
     cancel,
-    redraw,
     ignore,
     eof,
 };
@@ -549,56 +657,11 @@ fn pollReadable(fd: posix.fd_t, timeout_ms: i32) !bool {
     return n > 0;
 }
 
-/// Backspace with a modifier, as CSI `params` `final` sequences: xterm's CSI form sends `3;5~` for Ctrl-Backspace and `3;3~` for Alt-Backspace, modifyOtherKeys sends `27;5;127~` and `27;3;127~` (or key 8), and kitty's CSI-u form sends `127;5u`, `127;3u`, `8;5u` and `8;3u`.
-const word_delete_seqs = [_][]const u8{
-    "3;5~",
-    "3;3~",
-    "27;5;127~",
-    "27;3;127~",
-    "27;5;8~",
-    "27;3;8~",
-    "127;5u",
-    "127;3u",
-    "8;5u",
-    "8;3u",
-};
-
-/// A byte arriving right after ESC that is not '[' or 'O'. Terminals send Alt-Backspace as ESC then 0x7f, and several send Ctrl-Backspace the same way, so this is a key press and not a cancelled ESC.
-fn escapeFollow(b: u8) Key {
-    return switch (b) {
-        0x7f, 0x08 => .delete_word,
-        else => .ignore,
-    };
-}
-
-fn csiKey(params: []const u8, final: u8) Key {
-    var buf: [16]u8 = undefined;
-    if (params.len + 1 <= buf.len) {
-        @memcpy(buf[0..params.len], params);
-        buf[params.len] = final;
-        for (word_delete_seqs) |seq| {
-            if (std.mem.eql(u8, buf[0 .. params.len + 1], seq)) return .delete_word;
-        }
-    }
-    return switch (final) {
-        'A', 'Z' => .up,
-        'B' => .down,
-        '~' => if (params.len > 0 and params[0] == '5')
-            .up
-        else if (params.len > 0 and params[0] == '6')
-            .down
-        else
-            .ignore,
-        else => .ignore,
-    };
-}
-
+/// A bare ESC cancels once no more bytes arrive within the timeout. ESC followed by a non-CSI byte is an Alt-key sequence and is ignored, not treated as a cancel.
 fn parseEscape(fd: posix.fd_t) !Key {
     if (!(try pollReadable(fd, 30))) return .cancel;
     const b = (try readByte(fd)) orelse return .cancel;
-    if (b != '[' and b != 'O') return escapeFollow(b);
-    var params: [8]u8 = undefined;
-    var n: usize = 0;
+    if (b != '[' and b != 'O') return .ignore;
     var final: u8 = 0;
     while (true) {
         if (!(try pollReadable(fd, 30))) return .ignore;
@@ -607,12 +670,7 @@ fn parseEscape(fd: posix.fd_t) !Key {
             final = c;
             break;
         }
-        if (n < params.len) {
-            params[n] = c;
-            n += 1;
-        }
     }
-    if (b == '[') return csiKey(params[0..n], final);
     return switch (final) {
         'A' => .up,
         'B' => .down,
@@ -623,16 +681,9 @@ fn parseEscape(fd: posix.fd_t) !Key {
 fn readKey(fd: posix.fd_t) !Key {
     const b = (try readByte(fd)) orelse return .eof;
     switch (b) {
-        0x03, 0x07 => return .cancel,
+        0x03 => return .cancel,
         0x0d, 0x0a => return .accept,
-        0x7f => return .backspace,
-        0x08 => return .delete_word,
-        0x15 => return .clear_query,
-        0x17 => return .delete_word,
-        0x0c => return .redraw,
-        0x12 => return .down,
-        0x13 => return .up,
-        0x09 => return .down,
+        0x7f, 0x08 => return .backspace,
         0x1b => return parseEscape(fd),
         else => {
             if (b >= 0x20) return .{ .char = b };
@@ -641,7 +692,7 @@ fn readKey(fd: posix.fd_t) !Key {
     }
 }
 
-fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) !?[]const u8 {
+fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry, initial_query: []const u8) !?[]const u8 {
     const tty = posix.openat(posix.AT.FDCWD, "/dev/tty", .{ .ACCMODE = .RDWR }, 0) catch return error.NoTerminal;
     const orig = posix.tcgetattr(tty) catch {
         _ = posix.system.close(tty);
@@ -654,23 +705,24 @@ fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) !?[]const u8 {
     raw.lflag.IEXTEN = false;
     raw.iflag.IXON = false;
     raw.iflag.ICRNL = false;
-    raw.cc[@intCast(@intFromEnum(posix.V.MIN))] = 1;
-    raw.cc[@intCast(@intFromEnum(posix.V.TIME))] = 0;
+    raw.cc[@intCast(@backingInt(posix.V.MIN))] = 1;
+    raw.cc[@intCast(@backingInt(posix.V.TIME))] = 0;
     posix.tcsetattr(tty, .FLUSH, raw) catch {
         _ = posix.system.close(tty);
         return error.NoTerminal;
     };
 
     defer {
+        clearBox(tty);
         posix.tcsetattr(tty, .FLUSH, orig) catch {};
-        writeAll(tty, "\x1b[0m\x1b[?25h\x1b[?1049l") catch {};
         _ = posix.system.close(tty);
     }
 
-    try writeAll(tty, "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
+    try writeAll(tty, "\x1b7\x1b[?25l");
 
     var query = std.ArrayList(u8).empty;
     defer query.deinit(gpa);
+    try query.appendSlice(gpa, initial_query);
     var matches = std.ArrayList(Match).empty;
     defer matches.deinit(gpa);
     var sel: usize = 0;
@@ -712,19 +764,6 @@ fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) !?[]const u8 {
                     dirty_rank = true;
                 }
             },
-            .clear_query => {
-                if (query.items.len > 0) {
-                    query.clearRetainingCapacity();
-                    dirty_rank = true;
-                }
-            },
-            .delete_word => {
-                const n = wordDeleteLen(query.items);
-                if (n < query.items.len) {
-                    query.shrinkRetainingCapacity(n);
-                    dirty_rank = true;
-                }
-            },
             .up => {
                 if (matches.items.len > 0) {
                     sel = if (sel == 0) matches.items.len - 1 else sel - 1;
@@ -737,7 +776,6 @@ fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) !?[]const u8 {
                     dirty_draw = true;
                 }
             },
-            .redraw => dirty_draw = true,
             .ignore => {},
         }
     }
@@ -792,13 +830,16 @@ fn readInput(gpa: std.mem.Allocator, file: ?[]const u8) ![]u8 {
 fn printUsage() !void {
     try writeAll(posix.STDOUT_FILENO,
         \\Usage:
-        \\  history | fzhist               interactive fuzzy history picker
-        \\  fzhist FILE                    pick from a file of history lines
-        \\  fzhist --dump [QUERY] [FILE]   print ranked, highlighted matches and exit
+        \\  history | fzhist [--query TEXT]       interactive fuzzy history picker
+        \\  fzhist [--query TEXT] FILE            pick from a file of history lines
+        \\  fzhist --dump [QUERY] [FILE]          print ranked, highlighted matches and exit
+        \\  fzhist --dump --query TEXT [FILE]     dump matches for TEXT
         \\
-        \\Keys: type to filter; Up/Down, Ctrl-R/Ctrl-S, Tab/Shift-Tab select;
-        \\Enter pick; Esc/Ctrl-C/Ctrl-G cancel; Backspace delete; Ctrl-U clear;
-        \\Ctrl-W, Ctrl-Backspace, Alt-Backspace delete word; Ctrl-L redraw.
+        \\Options:
+        \\  --query TEXT   start with TEXT in the search box
+        \\
+        \\Keys: type to edit the query, Backspace deletes, Up/Down select, Enter picks, Esc or Ctrl-C cancels.
+        \\The picker draws in a 10-line box at the bottom of the terminal and soft-wraps the selected command.
         \\
     );
 }
@@ -807,6 +848,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const gpa = std.heap.smp_allocator;
 
     var dump = false;
+    var query: []const u8 = "";
+    var query_set = false;
     var pos_count: usize = 0;
     var pos: [2][]const u8 = undefined;
     var it = init.args.iterate();
@@ -814,6 +857,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
     while (it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--dump")) {
             dump = true;
+        } else if (std.mem.eql(u8, arg, "--query")) {
+            query = it.next() orelse {
+                writeAll(posix.STDERR_FILENO, "fzhist: --query needs a value\n") catch {};
+                std.process.exit(2);
+            };
+            query_set = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             printUsage() catch {};
             std.process.exit(0);
@@ -830,12 +879,23 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     var history_file: ?[]const u8 = null;
-    var query: []const u8 = "";
     if (dump) {
-        if (pos_count >= 1) query = pos[0];
-        if (pos_count >= 2) history_file = pos[1];
-    } else if (pos_count >= 1) {
-        history_file = pos[0];
+        if (query_set) {
+            if (pos_count > 1) {
+                writeAll(posix.STDERR_FILENO, "fzhist: too many arguments\n") catch {};
+                std.process.exit(2);
+            }
+            if (pos_count == 1) history_file = pos[0];
+        } else {
+            if (pos_count >= 1) query = pos[0];
+            if (pos_count >= 2) history_file = pos[1];
+        }
+    } else {
+        if (pos_count > 1) {
+            writeAll(posix.STDERR_FILENO, "fzhist: too many arguments\n") catch {};
+            std.process.exit(2);
+        }
+        if (pos_count == 1) history_file = pos[0];
     }
 
     const input = readInput(gpa, history_file) catch |err| {
@@ -868,7 +928,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         return;
     }
 
-    const chosen = runInteractive(gpa, entries) catch |err| {
+    const chosen = runInteractive(gpa, entries, query) catch |err| {
         const msg = switch (err) {
             error.NoTerminal => "fzhist: cannot open /dev/tty; run this from a terminal\n",
             else => "fzhist: terminal error\n",
@@ -994,17 +1054,115 @@ test "syntax and match highlighting escape runs" {
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[0;36m$HOME") != null);
 }
 
-test "render truncates by column and strips control bytes" {
+test "render truncates with an ellipsis and strips control bytes" {
     const gpa = std.testing.allocator;
     var out = std.ArrayList(u8).empty;
     defer out.deinit(gpa);
 
     try renderRow(gpa, &out, "ls hello world", .{ .max_width = 5 });
-    try std.testing.expectEqualStrings("\x1b[0;1;32mls\x1b[0m he\x1b[0m", out.items);
+    try std.testing.expectEqualStrings("\x1b[0;1;32mls\x1b[0m h…\x1b[0m", out.items);
+
+    out.clearRetainingCapacity();
+    try renderRow(gpa, &out, "ls hello", .{ .max_width = 9 });
+    try std.testing.expectEqualStrings("\x1b[0;1;32mls\x1b[0m hello\x1b[0m", out.items);
 
     out.clearRetainingCapacity();
     try renderRow(gpa, &out, "ls \x1b[31mred", .{});
     try std.testing.expect(std.mem.indexOf(u8, out.items, "  [31mred") != null);
+}
+
+test "highlighting carries across wrapped segments" {
+    const gpa = std.testing.allocator;
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(gpa);
+
+    // Query "hw" matches the command's "h" (index 2) and the "w" (index 11).
+    try renderRow(gpa, &out, "echo hello world", .{ .query = "hw", .matched = true, .start = 0, .end = 8 });
+    try std.testing.expectEqualStrings(
+        "\x1b[0;1;32mec\x1b[0;1;4;32mh\x1b[0;1;32mo\x1b[0m hel\x1b[0m",
+        out.items,
+    );
+
+    out.clearRetainingCapacity();
+    try renderRow(gpa, &out, "echo hello world", .{ .query = "hw", .matched = true, .start = 8, .end = 16 });
+    try std.testing.expectEqualStrings("\x1b[0mlo \x1b[0;1;4mw\x1b[0morld\x1b[0m", out.items);
+
+    out.clearRetainingCapacity();
+    try renderRow(gpa, &out, "abcabc", .{ .selected = true, .start = 3, .end = 6, .prefix = plain_prefix });
+    try std.testing.expectEqualStrings("\x1b[0;7m  \x1b[0;1;7;32mabc\x1b[0m", out.items);
+}
+
+test "wrapEnds splits at character boundaries" {
+    const gpa = std.testing.allocator;
+
+    const empty = try wrapEnds(gpa, "", 5);
+    defer gpa.free(empty);
+    try std.testing.expectEqualSlices(usize, &[_]usize{0}, empty);
+
+    const exact = try wrapEnds(gpa, "abcdefgh", 4);
+    defer gpa.free(exact);
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 4, 8 }, exact);
+
+    const short = try wrapEnds(gpa, "abc", 5);
+    defer gpa.free(short);
+    try std.testing.expectEqualSlices(usize, &[_]usize{3}, short);
+
+    const utf8 = try wrapEnds(gpa, "éxé", 2);
+    defer gpa.free(utf8);
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 3, 5 }, utf8);
+
+    const zero_width = try wrapEnds(gpa, "abc", 0);
+    defer gpa.free(zero_width);
+    try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 2, 3 }, zero_width);
+}
+
+test "layout wraps only the selected row and scrolls it into view" {
+    const gpa = std.testing.allocator;
+    const input = "short\n0123456789abcdefghij\nother\n";
+    const entries = try parseHistory(gpa, input);
+    defer gpa.free(entries);
+    const matches = try computeMatches(gpa, entries, "");
+    defer gpa.free(matches);
+    // Newest first: matches[0]="other", matches[1]=long line, matches[2]="short".
+
+    // cols 12 leaves 10 columns of content; the 20-char line wraps into two lines.
+    const layout1 = try layoutRows(gpa, entries, matches, 1, 0, 12, 2);
+    defer gpa.free(layout1.rows);
+    try std.testing.expectEqual(@as(usize, 1), layout1.scroll);
+    try std.testing.expectEqual(@as(usize, 2), layout1.rows.len);
+    try std.testing.expectEqual(@as(usize, 0), layout1.rows[0].start);
+    try std.testing.expectEqual(@as(usize, 10), layout1.rows[0].end);
+    try std.testing.expect(layout1.rows[0].selected);
+    try std.testing.expectEqual(@as(usize, 10), layout1.rows[1].start);
+    try std.testing.expectEqual(@as(usize, 20), layout1.rows[1].end);
+    try std.testing.expect(layout1.rows[1].selected);
+
+    // Selecting the last row scrolls down just enough to fit it after the long entry.
+    const layout2 = try layoutRows(gpa, entries, matches, 2, 0, 12, 2);
+    defer gpa.free(layout2.rows);
+    try std.testing.expectEqual(@as(usize, 1), layout2.scroll);
+    try std.testing.expectEqual(@as(usize, 2), layout2.rows.len);
+    try std.testing.expect(!layout2.rows[0].selected);
+    try std.testing.expectEqual(@as(usize, 1), layout2.rows[0].match);
+    try std.testing.expect(layout2.rows[0].clipped);
+    try std.testing.expectEqual(@as(usize, 2), layout2.rows[1].match);
+    try std.testing.expect(layout2.rows[1].selected);
+    try std.testing.expect(!layout2.rows[1].clipped);
+
+    // A selected row taller than the list shows its first lines only.
+    const layout3 = try layoutRows(gpa, entries, matches, 1, 0, 6, 2);
+    defer gpa.free(layout3.rows);
+    try std.testing.expectEqual(@as(usize, 1), layout3.scroll);
+    try std.testing.expectEqual(@as(usize, 2), layout3.rows.len);
+    try std.testing.expectEqual(@as(usize, 4), layout3.rows[0].end);
+    try std.testing.expectEqual(@as(usize, 8), layout3.rows[1].end);
+
+    // No matches produces no rows.
+    const empty_matches = try computeMatches(gpa, entries, "zzz");
+    defer gpa.free(empty_matches);
+    const layout4 = try layoutRows(gpa, entries, empty_matches, 0, 0, 12, 9);
+    defer gpa.free(layout4.rows);
+    try std.testing.expectEqual(@as(usize, 0), layout4.rows.len);
 }
 
 fn expectKey(want: Key, got: Key) !void {
@@ -1021,70 +1179,39 @@ fn readKeysFromBytes(bytes: []const u8, keys: []Key) !void {
     for (keys) |*k| k.* = try readKey(fds[0]);
 }
 
-test "backspace deletes one character and word delete removes the word and its trailing spaces" {
+test "backspace deletes one character" {
     try std.testing.expectEqualStrings("git commit --amend -m wi", "git commit --amend -m wip"[0..backspaceLen("git commit --amend -m wip")]);
     try std.testing.expectEqualStrings("é", "éx"[0..backspaceLen("éx")]);
     try std.testing.expectEqualStrings("", "x"[0..backspaceLen("x")]);
     try std.testing.expectEqualStrings("", ""[0..backspaceLen("")]);
-
-    try std.testing.expectEqualStrings("git commit --amend -m ", "git commit --amend -m wip"[0..wordDeleteLen("git commit --amend -m wip")]);
-    try std.testing.expectEqualStrings("git ", "git commit "[0..wordDeleteLen("git commit ")]);
-    try std.testing.expectEqualStrings("", "git   "[0..wordDeleteLen("git   ")]);
-    try std.testing.expectEqualStrings("", "wip"[0..wordDeleteLen("wip")]);
-    try std.testing.expectEqualStrings("", ""[0..wordDeleteLen("")]);
 }
 
-test "Ctrl-W, Ctrl-Backspace and Alt-Backspace all delete a word" {
-    var keys: [3]Key = undefined;
-    try readKeysFromBytes("\x17\x08\x1b\x7f", keys[0..3]);
-    try expectKey(.delete_word, keys[0]);
-    try expectKey(.delete_word, keys[1]);
-    try expectKey(.delete_word, keys[2]);
+test "typing, backspace, arrows, enter, Esc and Ctrl-C" {
+    var keys: [8]Key = undefined;
+    try readKeysFromBytes("a\x7f\x08\x1b[A\x1b[B\x0d\x0a\x03", &keys);
+    try expectKey(.{ .char = 'a' }, keys[0]);
+    try expectKey(.backspace, keys[1]);
+    try expectKey(.backspace, keys[2]);
+    try expectKey(.up, keys[3]);
+    try expectKey(.down, keys[4]);
+    try expectKey(.accept, keys[5]);
+    try expectKey(.accept, keys[6]);
+    try expectKey(.cancel, keys[7]);
+
+    var app: [2]Key = undefined;
+    try readKeysFromBytes("\x1bOA\x1bOB", &app);
+    try expectKey(.up, app[0]);
+    try expectKey(.down, app[1]);
 }
 
-test "Esc followed by 0x08 deletes a word" {
-    var key: [1]Key = undefined;
-    try readKeysFromBytes("\x1b\x08", &key);
-    try expectKey(.delete_word, key[0]);
-}
+test "removed keys are ignored" {
+    var keys: [10]Key = undefined;
+    try readKeysFromBytes("\t\x17\x15\x0c\x13\x12\x07\x1b[Z\x1b[5~\x1b[6~", &keys);
+    for (keys) |k| try expectKey(.ignore, k);
 
-test "plain Backspace stays a single-character delete" {
-    var keys: [1]Key = undefined;
-    try readKeysFromBytes("\x7f", &keys);
-    try expectKey(.backspace, keys[0]);
-}
-
-test "CSI, modifyOtherKeys and kitty word-delete sequences" {
-    const seqs = [_][]const u8{
-        "\x1b[3;5~",
-        "\x1b[3;3~",
-        "\x1b[27;5;127~",
-        "\x1b[27;3;127~",
-        "\x1b[27;5;8~",
-        "\x1b[27;3;8~",
-        "\x1b[127;5u",
-        "\x1b[127;3u",
-        "\x1b[8;5u",
-        "\x1b[8;3u",
-    };
-    for (seqs) |seq| {
-        var key: [1]Key = undefined;
-        try readKeysFromBytes(seq, &key);
-        try expectKey(.delete_word, key[0]);
-    }
-
-    var keys: [3]Key = undefined;
-    try readKeysFromBytes("\x1b[3;5u\x1b[3~\x1b[1;5C", keys[0..3]);
-    for (keys[0..3]) |k| try expectKey(.ignore, k);
-}
-
-test "arrow and page keys still select" {
-    var keys: [4]Key = undefined;
-    try readKeysFromBytes("\x1b[A\x1b[B\x1b[5~\x1b[6~", &keys);
-    try expectKey(.up, keys[0]);
-    try expectKey(.down, keys[1]);
-    try expectKey(.up, keys[2]);
-    try expectKey(.down, keys[3]);
+    var seqs: [4]Key = undefined;
+    try readKeysFromBytes("\x1b[3~\x1b[127;5u\x1b\x7f\x1b\x08", &seqs);
+    for (seqs) |k| try expectKey(.ignore, k);
 }
 
 test "bare Esc cancels after the timeout while Esc plus a byte is not a cancel" {

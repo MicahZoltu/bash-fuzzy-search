@@ -2,6 +2,8 @@
 
 A tiny fuzzy search for bash history that replaces bash's built-in Ctrl-R. You type a few letters; fzhist shows the matching commands with the matched letters highlighted, best match first. Press Enter to put the chosen command on your prompt.
 
+fzhist draws a compact 10-line box at the bottom of the terminal, so your previous output stays visible above it. The selected command soft-wraps inside the box so long commands stay readable in full.
+
 ## Build
 
 ```bash
@@ -19,7 +21,7 @@ Add these lines to the end of `~/.bashrc`:
 # --- fzhist: fuzzy Ctrl-R history search ---
 fzhist-widget() {
   local line
-  line=$(HISTTIMEFORMAT= history | fzhist) || return
+  line=$(HISTTIMEFORMAT= history | fzhist --query "$READLINE_LINE") || return
   READLINE_LINE="$line"
   READLINE_POINT=${#READLINE_LINE}
 }
@@ -32,7 +34,7 @@ Reload your shell configuration (or open a new terminal):
 source ~/.bashrc
 ```
 
-Now press Ctrl-R at the prompt, type part of a past command, and press Enter. The command is placed on your prompt; press Enter again to run it, or edit it first.
+Now press Ctrl-R at the prompt, type part of a past command, and press Enter. Anything already typed on the prompt becomes the initial search text. The command is placed on your prompt; press Enter again to run it, or edit it first. Cancelling leaves your prompt exactly as you typed it.
 
 ## Keys
 
@@ -40,16 +42,26 @@ Now press Ctrl-R at the prompt, type part of a past command, and press Enter. Th
 | --- | --- |
 | Type | Add to the search text |
 | Backspace | Delete the last character |
-| Ctrl-U | Clear the search text |
-| Ctrl-W, Ctrl-Backspace, Alt-Backspace | Delete the last word |
-| Up, Ctrl-S, Shift-Tab | Move selection to the previous result |
-| Down, Ctrl-R, Tab | Move selection to the next result |
-| PageUp / PageDown | Move selection up / down |
+| Up | Move selection to the previous result |
+| Down | Move selection to the next result |
 | Enter | Put the selected command on the prompt |
-| Esc, Ctrl-C, Ctrl-G | Cancel (leaves your prompt unchanged) |
-| Ctrl-L | Redraw the screen |
+| Esc, Ctrl-C | Cancel (leaves your prompt unchanged) |
 
-## Preview without the full screen
+If the search has no matches, Enter does nothing (fzhist exits non-zero so your prompt is left unchanged) and Esc or Ctrl-C cancels as usual.
+
+## Starting with a search text
+
+`--query TEXT` starts the picker with `TEXT` already in the search box, and works with `--dump` too:
+
+```bash
+history | fzhist --query "git c"
+fzhist --query "docker" history.txt
+history | fzhist --dump --query "git c"
+```
+
+With `--dump`, the positional query form still works as well: `fzhist --dump apple history.txt`.
+
+## Preview matches
 
 `--dump` prints the ranked, highlighted matches to standard output, which is handy for checking the ordering (pipe through `less -R` to see the colours):
 
@@ -59,6 +71,10 @@ fzhist --dump apple history.txt | less -R
 ```
 
 You can also pass a history file to the interactive picker: `fzhist history.txt`.
+
+## Screen layout
+
+The picker occupies at most 10 rows at the bottom of the terminal (fewer if the terminal is shorter): one search line followed by up to 9 result lines. It saves and restores the cursor and erases its box on exit, so the rest of your screen and your shell prompt are left as they were. The selected result soft-wraps at character boundaries across as many result lines as it needs, scrolling the list to keep it in view; if it wraps to more lines than fit, the first lines that fit are shown. Other results stay on one line and are truncated with `…` when they do not fit. Up and Down move by result, not by visual line.
 
 ## Matching rules
 

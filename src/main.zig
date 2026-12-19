@@ -559,20 +559,44 @@ fn layoutRows(
 
 const BoxGeometry = struct {
     cols: usize,
+    box_rows: usize,
     list_rows: usize,
-    top_row: usize,
 };
 
-/// Geometry of the box at the bottom of the terminal: its usable width, the result rows below the query line, and the 1-based screen row that line sits on.
-fn boxGeometry(tty: posix.fd_t) BoxGeometry {
-    const ws = getWinsize(tty);
-    const rows: usize = @max(ws.row, 2);
-    const cols: usize = @max(ws.col, 8);
-    const box_rows = @min(max_box_rows, rows);
-    return .{ .cols = cols, .list_rows = box_rows - 1, .top_row = rows - box_rows + 1 };
+/// Geometry of the box: its usable width, all of its rows including the query line, and the result rows below that line. The box reserves its own rows below the prompt line, so the terminal's height only limits how tall it may be — `max_box_rows` rows, always leaving the prompt line above them on screen.
+fn boxGeometry(rows: usize, cols: usize) BoxGeometry {
+    const box_rows = @min(max_box_rows, @max(rows, 2) - 1);
+    return .{ .cols = @max(cols, 8), .box_rows = box_rows, .list_rows = box_rows - 1 };
 }
 
-/// How `draw` renders one laid-out row: the segment, the prefix, and the width cap that clips a single-line match.
+fn ttyBoxGeometry(tty: posix.fd_t) BoxGeometry {
+    const ws = getWinsize(tty);
+    return boxGeometry(ws.row, ws.col);
+}
+
+/// Appends a cursor-up move of `lines` rows. Zero emits nothing, because a terminal reads `CSI 0 A` as one row.
+fn appendCursorUp(gpa: std.mem.Allocator, out: *std.ArrayList(u8), lines: usize) !void {
+    if (lines == 0) return;
+    var buf: [16]u8 = undefined;
+    try out.appendSlice(gpa, try std.fmt.bufPrint(&buf, "\x1b[{d}A", .{lines}));
+}
+
+/// Appends the sequence that opens the box: the cursor is hidden and `box_rows` line feeds create fresh rows below the prompt line, scrolling the screen when it is full rather than overwriting what is already there. The cursor ends on the box's last row in column 1, which is the anchor every later move is measured from.
+fn appendBoxOpen(gpa: std.mem.Allocator, out: *std.ArrayList(u8), box_rows: usize) !void {
+    try out.appendSlice(gpa, "\x1b[?25l");
+    for (0..box_rows) |_| try out.appendSlice(gpa, "\r\n");
+}
+
+/// Appends the sequence that closes the box. From the box's last row it erases from the box's first row to the end of the screen — the reserved rows and nothing above them — then steps onto the prompt line above the box, where the shell redraws its prompt.
+fn appendBoxClose(gpa: std.mem.Allocator, out: *std.ArrayList(u8), box_rows: usize) !void {
+    try out.appendSlice(gpa, "\x1b[0m\r");
+    try appendCursorUp(gpa, out, box_rows - 1);
+    try out.appendSlice(gpa, "\x1b[J");
+    try appendCursorUp(gpa, out, 1);
+    try out.appendSlice(gpa, "\x1b[?25h");
+}
+
+/// How `renderFrame` renders one laid-out row: the segment, the prefix, and the width cap that clips a single-line match.
 fn rowOptions(r: UiRow, m: Match, query: []const u8, cols: usize) RenderOptions {
     return .{
         .query = query,
@@ -585,30 +609,29 @@ fn rowOptions(r: UiRow, m: Match, query: []const u8, cols: usize) RenderOptions 
     };
 }
 
-fn draw(
+/// Renders one frame of the box into `out`, moving only relative to the cursor: it starts from the box's last row, walks the box's own rows with line feeds, clears each row before drawing it, and parks the cursor on the last row in column 1. No absolute row is addressed, so the frame lands in the reserved rows wherever the screen has scrolled to.
+fn renderFrame(
     gpa: std.mem.Allocator,
-    tty: posix.fd_t,
+    out: *std.ArrayList(u8),
+    geo: BoxGeometry,
     entries: []const Entry,
     matches: []const Match,
     query: []const u8,
     sel: usize,
     scroll: *usize,
 ) !void {
-    const geo = boxGeometry(tty);
-
     const layout = try layoutRows(gpa, entries, matches, sel, scroll.*, geo.cols, geo.list_rows);
     defer gpa.free(layout.rows);
     scroll.* = layout.scroll;
 
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(gpa);
-    var line_buf: [32]u8 = undefined;
-
     const shown_query = try sanitize(gpa, query);
     defer gpa.free(shown_query);
 
+    try out.appendSlice(gpa, "\r");
+    try appendCursorUp(gpa, out, geo.box_rows - 1);
+    try out.appendSlice(gpa, "\x1b[2K");
+
     const prompt_label = "fuzzy history> ";
-    try out.appendSlice(gpa, try std.fmt.bufPrint(&line_buf, "\x1b[{d};1H", .{geo.top_row}));
     const label_shown = @min(prompt_label.len, geo.cols);
     try out.appendSlice(gpa, "\x1b[0;1m");
     try out.appendSlice(gpa, prompt_label[0..label_shown]);
@@ -616,25 +639,41 @@ fn draw(
     // The label shares the query line, so a query wider than what is left drops its leading columns instead of wrapping.
     const remaining = geo.cols - label_shown;
     try out.appendSlice(gpa, shown_query[columnOffset(shown_query, displayWidth(shown_query) -| remaining)..]);
-    try out.appendSlice(gpa, "\x1b[0m\x1b[K");
+    try out.appendSlice(gpa, "\x1b[0m");
 
     var j: usize = 0;
     while (j < geo.list_rows) : (j += 1) {
-        try out.appendSlice(gpa, try std.fmt.bufPrint(&line_buf, "\x1b[{d};1H", .{geo.top_row + 1 + j}));
+        try out.appendSlice(gpa, "\r\n\x1b[2K");
         if (j < layout.rows.len) {
             const r = layout.rows[j];
-            try renderRow(gpa, &out, entries[matches[r.match].index].text, rowOptions(r, matches[r.match], query, geo.cols));
+            try renderRow(gpa, out, entries[matches[r.match].index].text, rowOptions(r, matches[r.match], query, geo.cols));
         }
-        try out.appendSlice(gpa, "\x1b[K");
     }
+    try out.appendSlice(gpa, "\r");
+}
+
+fn draw(
+    gpa: std.mem.Allocator,
+    tty: posix.fd_t,
+    geo: BoxGeometry,
+    entries: []const Entry,
+    matches: []const Match,
+    query: []const u8,
+    sel: usize,
+    scroll: *usize,
+) !void {
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(gpa);
+    try renderFrame(gpa, &out, geo, entries, matches, query, sel, scroll);
     try writeAll(tty, out.items);
 }
 
-/// Erases the bottom box and restores the cursor saved by the startup sequence, leaving the screen above untouched.
-fn clearBox(tty: posix.fd_t) void {
-    var buf: [48]u8 = undefined;
-    const seq = std.fmt.bufPrint(&buf, "\x1b[0m\x1b[{d};1H\x1b[J\x1b8\x1b[?25h", .{boxGeometry(tty).top_row}) catch return;
-    writeAll(tty, seq) catch {};
+/// Erases the rows the box reserved and leaves the cursor on the prompt line above them, so whatever was on screen before the picker opened stays there.
+fn clearBox(gpa: std.mem.Allocator, tty: posix.fd_t, geo: BoxGeometry) void {
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(gpa);
+    appendBoxClose(gpa, &out, geo.box_rows) catch return;
+    writeAll(tty, out.items) catch {};
 }
 
 /// Length of `query` after deleting one character, keeping a UTF-8 sequence whole.
@@ -645,9 +684,18 @@ fn backspaceLen(query: []const u8) usize {
     return n;
 }
 
+/// Length of `query` after deleting the last word, keeping a UTF-8 sequence whole. Spaces and tabs after the word go with it, so `git commit --amend -m wip` becomes `git commit --amend -m ` and the next call removes `-m`. An empty query, or one of spaces and tabs only, yields 0.
+fn wordDeleteLen(query: []const u8) usize {
+    var end = query.len;
+    while (end > 0 and (query[end - 1] == ' ' or query[end - 1] == '\t')) end -= 1;
+    while (end > 0 and query[end - 1] != ' ' and query[end - 1] != '\t') end -= 1;
+    return end;
+}
+
 const Key = union(enum) {
     char: u8,
     backspace,
+    delete_word,
     up,
     down,
     accept,
@@ -669,11 +717,17 @@ fn pollReadable(fd: posix.fd_t, timeout_ms: i32) !bool {
     return n > 0;
 }
 
-/// A bare ESC cancels once no more bytes arrive within the timeout. ESC followed by a non-CSI byte is an Alt-key sequence and is ignored, not treated as a cancel.
+/// CSI parameter strings that terminals send for Ctrl-Backspace or Alt-Backspace: xterm's modifyOtherKeys and the kitty keyboard protocol report the deleted key as 3, 8 or 127 with the Ctrl (5) or Alt (3) modifier.
+const word_delete_params = [_][]const u8{ "3;5", "3;3", "127;5", "127;3", "8;5" };
+
+/// A bare ESC cancels once no more bytes arrive within the timeout. ESC followed by an ordinary byte is an Alt-key sequence and is ignored, not treated as a cancel, except `ESC 0x7f` and `ESC 0x08`, which are Alt-Backspace.
 fn parseEscape(fd: posix.fd_t) !Key {
     if (!(try pollReadable(fd, 30))) return .cancel;
     const b = (try readByte(fd)) orelse return .cancel;
+    if (b == 0x7f or b == 0x08) return .delete_word;
     if (b != '[' and b != 'O') return .ignore;
+    var params: [16]u8 = undefined;
+    var n: usize = 0;
     var final: u8 = 0;
     while (true) {
         if (!(try pollReadable(fd, 30))) return .ignore;
@@ -682,12 +736,20 @@ fn parseEscape(fd: posix.fd_t) !Key {
             final = c;
             break;
         }
+        if (c >= 0x30 and c <= 0x3f and n < params.len) {
+            params[n] = c;
+            n += 1;
+        }
     }
-    return switch (final) {
+    if (final != '~' and final != 'u') return switch (final) {
         'A' => .up,
         'B' => .down,
         else => .ignore,
     };
+    for (word_delete_params) |p| {
+        if (std.mem.eql(u8, params[0..n], p)) return .delete_word;
+    }
+    return .ignore;
 }
 
 fn readKey(fd: posix.fd_t) !Key {
@@ -695,7 +757,8 @@ fn readKey(fd: posix.fd_t) !Key {
     switch (b) {
         0x03 => return .cancel,
         0x0d, 0x0a => return .accept,
-        0x7f, 0x08 => return .backspace,
+        0x7f => return .backspace,
+        0x08 => return .delete_word,
         0x1b => return parseEscape(fd),
         else => {
             if (b >= 0x20) return .{ .char = b };
@@ -724,13 +787,18 @@ fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry, initial_query:
         return error.NoTerminal;
     };
 
+    const geo = ttyBoxGeometry(tty);
+
     defer {
-        clearBox(tty);
+        clearBox(gpa, tty, geo);
         posix.tcsetattr(tty, .FLUSH, orig) catch {};
         _ = posix.system.close(tty);
     }
 
-    try writeAll(tty, "\x1b7\x1b[?25l");
+    var open = std.ArrayList(u8).empty;
+    defer open.deinit(gpa);
+    try appendBoxOpen(gpa, &open, geo.box_rows);
+    try writeAll(tty, open.items);
 
     var query = std.ArrayList(u8).empty;
     defer query.deinit(gpa);
@@ -754,7 +822,7 @@ fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry, initial_query:
             dirty_draw = true;
         }
         if (dirty_draw) {
-            try draw(gpa, tty, entries, matches.items, query.items, sel, &scroll);
+            try draw(gpa, tty, geo, entries, matches.items, query.items, sel, &scroll);
             dirty_draw = false;
         }
 
@@ -771,6 +839,13 @@ fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry, initial_query:
             },
             .backspace => {
                 const n = backspaceLen(query.items);
+                if (n < query.items.len) {
+                    query.shrinkRetainingCapacity(n);
+                    dirty_rank = true;
+                }
+            },
+            .delete_word => {
+                const n = wordDeleteLen(query.items);
                 if (n < query.items.len) {
                     query.shrinkRetainingCapacity(n);
                     dirty_rank = true;
@@ -857,8 +932,8 @@ fn printUsage() !void {
         \\Options:
         \\  --query TEXT   start with TEXT in the search box
         \\
-        \\Keys: type to edit the query, Backspace deletes, Up/Down select, Enter picks, Esc or Ctrl-C cancels.
-        \\The picker draws in a 10-line box at the bottom of the terminal and soft-wraps the selected command.
+        \\Keys: type to edit the query, Backspace deletes a character, Ctrl-Backspace or Alt-Backspace deletes a word, Up/Down select, Enter picks, Esc or Ctrl-C cancels.
+        \\The picker opens a 10-line box below the prompt, scrolling the screen if it must, and soft-wraps the selected command. On exit it erases only that box, leaving earlier output intact.
         \\
     );
 }
@@ -1330,16 +1405,15 @@ test "backspace deletes one character" {
 }
 
 test "typing, backspace, arrows, enter, Esc and Ctrl-C" {
-    var keys: [8]Key = undefined;
-    try readKeysFromBytes("a\x7f\x08\x1b[A\x1b[B\x0d\x0a\x03", &keys);
+    var keys: [7]Key = undefined;
+    try readKeysFromBytes("a\x7f\x1b[A\x1b[B\x0d\x0a\x03", &keys);
     try expectKey(.{ .char = 'a' }, keys[0]);
     try expectKey(.backspace, keys[1]);
-    try expectKey(.backspace, keys[2]);
-    try expectKey(.up, keys[3]);
-    try expectKey(.down, keys[4]);
+    try expectKey(.up, keys[2]);
+    try expectKey(.down, keys[3]);
+    try expectKey(.accept, keys[4]);
     try expectKey(.accept, keys[5]);
-    try expectKey(.accept, keys[6]);
-    try expectKey(.cancel, keys[7]);
+    try expectKey(.cancel, keys[6]);
 
     var app: [2]Key = undefined;
     try readKeysFromBytes("\x1bOA\x1bOB", &app);
@@ -1352,8 +1426,8 @@ test "removed keys are ignored" {
     try readKeysFromBytes("\t\x17\x15\x0c\x13\x12\x07\x1b[Z\x1b[5~\x1b[6~", &keys);
     for (keys) |k| try expectKey(.ignore, k);
 
-    var seqs: [4]Key = undefined;
-    try readKeysFromBytes("\x1b[3~\x1b[127;5u\x1b\x7f\x1b\x08", &seqs);
+    var seqs: [3]Key = undefined;
+    try readKeysFromBytes("\x1b[3~\x1b[1;5~\x1b[3;2~", &seqs);
     for (seqs) |k| try expectKey(.ignore, k);
 }
 
@@ -1367,4 +1441,119 @@ test "bare Esc cancels after the timeout while Esc plus a byte is not a cancel" 
 
     try readKeysFromBytes("\x1b\x1b", &keys);
     try expectKey(.ignore, keys[0]);
+}
+
+test "word deletion removes the last word and its trailing whitespace" {
+    const query = "git commit --amend -m wip";
+    const one = query[0..wordDeleteLen(query)];
+    try std.testing.expectEqualStrings("git commit --amend -m ", one);
+    const two = one[0..wordDeleteLen(one)];
+    try std.testing.expectEqualStrings("git commit --amend ", two);
+    const three = two[0..wordDeleteLen(two)];
+    try std.testing.expectEqualStrings("git commit ", three);
+    const four = three[0..wordDeleteLen(three)];
+    try std.testing.expectEqualStrings("git ", four);
+    try std.testing.expectEqualStrings("", four[0..wordDeleteLen(four)]);
+
+    try std.testing.expectEqualStrings("echo hi ", "echo hi there   "[0..wordDeleteLen("echo hi there   ")]);
+    try std.testing.expectEqualStrings("ls\t", "ls\t\xc3\xa9"[0..wordDeleteLen("ls\t\xc3\xa9")]);
+    try std.testing.expectEqualStrings("", "  \t "[0..wordDeleteLen("  \t ")]);
+    try std.testing.expectEqual(@as(usize, 0), wordDeleteLen(""));
+}
+
+test "word deletion keys" {
+    var keys: [8]Key = undefined;
+    try readKeysFromBytes("\x08\x1b\x7f\x1b\x08\x1b[3;5~\x1b[3;3~\x1b[127;5u\x1b[127;3u\x1b[8;5u", &keys);
+    for (keys) |k| try expectKey(.delete_word, k);
+}
+
+test "box geometry clamps to the terminal and leaves the prompt line above the box" {
+    const full = boxGeometry(24, 80);
+    try std.testing.expectEqual(@as(usize, 10), full.box_rows);
+    try std.testing.expectEqual(@as(usize, 9), full.list_rows);
+    try std.testing.expectEqual(@as(usize, 80), full.cols);
+
+    // A short terminal loses result rows, never the prompt line above the box.
+    const short = boxGeometry(5, 40);
+    try std.testing.expectEqual(@as(usize, 4), short.box_rows);
+    try std.testing.expectEqual(@as(usize, 3), short.list_rows);
+
+    const two = boxGeometry(2, 40);
+    try std.testing.expectEqual(@as(usize, 1), two.box_rows);
+    try std.testing.expectEqual(@as(usize, 0), two.list_rows);
+
+    const one = boxGeometry(1, 40);
+    try std.testing.expectEqual(@as(usize, 1), one.box_rows);
+    try std.testing.expectEqual(@as(usize, 0), one.list_rows);
+
+    const narrow = boxGeometry(24, 3);
+    try std.testing.expectEqual(@as(usize, 8), narrow.cols);
+}
+
+test "opening reserves rows with line feeds and closing erases only the reserved rows" {
+    const gpa = std.testing.allocator;
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(gpa);
+
+    try appendBoxOpen(gpa, &out, 4);
+    try std.testing.expectEqualStrings("\x1b[?25l\r\n\r\n\r\n\r\n", out.items);
+
+    // From the box's last row: up to its first row, erase to the end of the screen, then up onto the prompt line.
+    out.clearRetainingCapacity();
+    try appendBoxClose(gpa, &out, 4);
+    try std.testing.expectEqualStrings("\x1b[0m\r\x1b[3A\x1b[J\x1b[1A\x1b[?25h", out.items);
+
+    // A one-row box emits no cursor-up count, because a terminal reads `CSI 0 A` as one row up.
+    out.clearRetainingCapacity();
+    try appendBoxClose(gpa, &out, 1);
+    try std.testing.expectEqualStrings("\x1b[0m\r\x1b[J\x1b[1A\x1b[?25h", out.items);
+}
+
+/// Whether `rendered` contains a CSI sequence ending in a cursor-position final byte, which would place the box at an absolute screen row instead of in its own reserved rows.
+fn hasAbsoluteRow(rendered: []const u8) bool {
+    var i: usize = 0;
+    while (i < rendered.len) {
+        if (rendered[i] == 0x1b and i + 1 < rendered.len and rendered[i + 1] == '[') {
+            i += 2;
+            while (i < rendered.len and !(rendered[i] >= 0x40 and rendered[i] <= 0x7e)) i += 1;
+            if (i < rendered.len and (rendered[i] == 'H' or rendered[i] == 'f')) return true;
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+test "a frame addresses no absolute row and leaves the cursor on the box's last row" {
+    const gpa = std.testing.allocator;
+    const input = "short\n0123456789abcdefghij\nother\n";
+    const entries = try parseHistory(gpa, input);
+    defer gpa.free(entries);
+    const matches = try computeMatches(gpa, entries, "");
+    defer gpa.free(matches);
+
+    const geo = boxGeometry(12, 20);
+    try std.testing.expectEqual(@as(usize, 10), geo.box_rows);
+
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(gpa);
+    var scroll: usize = 0;
+    try renderFrame(gpa, &out, geo, entries, matches, "", 1, &scroll);
+
+    try std.testing.expect(!hasAbsoluteRow(out.items));
+    // The frame rises from the box's last row to its first, then walks the box's own rows with line feeds.
+    try std.testing.expect(std.mem.startsWith(u8, out.items, "\r\x1b[9A\x1b[2K"));
+    try std.testing.expect(std.mem.endsWith(u8, out.items, "\r"));
+    try std.testing.expectEqual(@as(usize, geo.box_rows - 1), std.mem.count(u8, out.items, "\r\n"));
+    try std.testing.expectEqual(@as(usize, geo.box_rows), std.mem.count(u8, out.items, "\x1b[2K"));
+    // The long selected row wraps inside the box: 18 content columns per line at this width.
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "0123456789abcdefgh") != null);
+
+    // Closing the box reaches only the reserved rows: up to their first row, then erase to the end of the screen.
+    out.clearRetainingCapacity();
+    try appendBoxClose(gpa, &out, geo.box_rows);
+    try std.testing.expect(!hasAbsoluteRow(out.items));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, "\x1b[J"));
+    try std.testing.expect(std.mem.startsWith(u8, out.items, "\x1b[0m\r\x1b[9A\x1b[J"));
 }

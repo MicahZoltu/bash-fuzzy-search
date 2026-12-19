@@ -2,7 +2,7 @@
 
 A tiny fuzzy search for bash history that replaces bash's built-in Ctrl-R. You type a few letters; fzhist shows the matching commands with the matched letters highlighted, best match first. Press Enter to put the chosen command on your prompt.
 
-fzhist draws a compact 10-line box at the bottom of the terminal, so your previous output stays visible above it. The selected command soft-wraps inside the box so long commands stay readable in full.
+fzhist opens a compact 10-line box below your prompt, scrolling the screen if it must, so your previous output stays visible above it. The selected command soft-wraps inside the box so long commands stay readable in full.
 
 ## Build
 
@@ -42,6 +42,7 @@ Now press Ctrl-R at the prompt, type part of a past command, and press Enter. An
 | --- | --- |
 | Type | Add to the search text |
 | Backspace | Delete the last character |
+| Ctrl-Backspace, Alt-Backspace | Delete the last word |
 | Up | Move selection to the previous result |
 | Down | Move selection to the next result |
 | Enter | Put the selected command on the prompt |
@@ -74,7 +75,7 @@ You can also pass a history file to the interactive picker: `fzhist history.txt`
 
 ## Screen layout
 
-The picker occupies at most 10 rows at the bottom of the terminal (fewer if the terminal is shorter): one search line followed by up to 9 result lines. It stays on the normal screen, so the rows above the box are left untouched while it is open. On exit — Enter, Esc, Ctrl-C, or Enter with no matches — it erases the rows the box occupied, which means any output that had scrolled under the box is gone, and restores the cursor; bash then redraws your prompt on its original row with the chosen command, or with what you had typed if you cancelled. The selected result soft-wraps at character boundaries across as many result lines as it needs, scrolling the list to keep it in view; if it wraps to more lines than fit, the first lines that fit are shown. Other results stay on one line and are truncated with `…` when they do not fit. Up and Down move by result, not by visual line.
+The picker opens at most 10 rows (fewer if the terminal is shorter): one search line followed by up to 9 result lines. It stays on the normal screen and reserves its own rows below your prompt instead of painting over existing output, so if the screen is already full the top lines scroll up into the terminal's scrollback. On exit — Enter, Esc, Ctrl-C, or Enter with no matches — it erases only the rows the box reserved and returns the cursor to the prompt line, where bash redraws your prompt with the chosen command, or with what you had typed if you cancelled. Output that was on screen before you pressed Ctrl-R is never erased. The selected result soft-wraps at character boundaries across as many result lines as it needs, scrolling the list to keep it in view; if it wraps to more lines than fit, the first lines that fit are shown. Other results stay on one line and are truncated with `…` when they do not fit. Up and Down move by result, not by visual line.
 
 ## Matching rules
 

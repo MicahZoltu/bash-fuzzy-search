@@ -330,30 +330,54 @@ fn applySyntax(line: []const u8, styles: []Style) void {
     }
 }
 
+/// Byte length of the valid UTF-8 character starting at `s[i..]`, or null when no valid character starts there.
+fn utf8SeqAt(s: []const u8, i: usize) ?usize {
+    const n: usize = std.unicode.utf8ByteSequenceLength(s[i]) catch return null;
+    if (i + n > s.len) return null;
+    _ = std.unicode.utf8Decode(s[i..][0..n]) catch return null;
+    return n;
+}
+
+/// Whether the valid UTF-8 character at `s[i..][0..n]` must not reach the terminal: the 8-bit C1 controls (U+0080-U+009F) and the bidirectional overrides and isolates (U+202A-U+202E, U+2066-U+2069).
+fn isUnsafeChar(s: []const u8, i: usize, n: usize) bool {
+    if (n == 2) return s[i] == 0xc2 and s[i + 1] >= 0x80 and s[i + 1] <= 0x9f;
+    if (n == 3 and s[i] == 0xe2) {
+        if (s[i + 1] == 0x80 and s[i + 2] >= 0xaa and s[i + 2] <= 0xae) return true;
+        return s[i + 1] == 0x81 and s[i + 2] >= 0xa6 and s[i + 2] <= 0xa9;
+    }
+    return false;
+}
+
+/// Replaces control and bidi bytes with spaces: a valid UTF-8 character in a forbidden range, and any byte that starts no valid character and is a C0 control, DEL, or a raw 0x80-0x9F byte that an 8-bit terminal would read as a control such as CSI. The result keeps the byte length of `line`, so byte offsets into it still address the raw line, but a neutralised multi-byte character becomes several spaces and so gains display columns: code that measures what is drawn must measure the sanitised text.
 fn sanitize(gpa: std.mem.Allocator, line: []const u8) ![]u8 {
     const out = try gpa.alloc(u8, line.len);
-    for (line, 0..) |c, i| {
-        out[i] = if (c < 0x20 or c == 0x7f) ' ' else c;
+    var i: usize = 0;
+    while (i < line.len) {
+        const n = utf8SeqAt(line, i) orelse 1;
+        const unsafe = if (n > 1) isUnsafeChar(line, i, n) else line[i] < 0x20 or line[i] == 0x7f or (line[i] >= 0x80 and line[i] <= 0x9f);
+        if (unsafe) {
+            for (out[i..][0..n]) |*b| b.* = ' ';
+        } else {
+            @memcpy(out[i..][0..n], line[i..][0..n]);
+        }
+        i += n;
     }
     return out;
 }
 
-fn markMatches(line: []const u8, query: []const u8, fold: bool, styles: []Style, positions: []usize) bool {
-    if (query.len == 0) return false;
-    if (findMatch(line, query, fold, positions) == null) return false;
+fn markMatches(line: []const u8, query: []const u8, fold: bool, styles: []Style, positions: []usize) void {
+    if (findMatch(line, query, fold, positions) == null) return;
     for (positions) |pos| {
         if (pos < styles.len) {
             styles[pos].bold = true;
             styles[pos].underline = true;
         }
     }
-    return true;
 }
 
 const RenderOptions = struct {
     query: []const u8 = "",
     fold: bool = false,
-    matched: bool = false,
     selected: bool = false,
     prefix: []const u8 = "",
     max_width: ?usize = null,
@@ -370,46 +394,39 @@ fn renderRow(gpa: std.mem.Allocator, out: *std.ArrayList(u8), raw_line: []const 
     for (styles) |*s| s.* = .{};
     applySyntax(line, styles);
 
-    if (opts.matched and opts.query.len > 0) {
+    if (opts.query.len > 0) {
         const positions = try gpa.alloc(usize, opts.query.len);
         defer gpa.free(positions);
-        _ = markMatches(line, opts.query, opts.fold, styles, positions);
+        markMatches(line, opts.query, opts.fold, styles, positions);
     }
     if (opts.selected) {
         for (styles) |*s| s.reverse = true;
     }
 
     var buf: [16]u8 = undefined;
-    const pfx = if (opts.max_width) |mw| opts.prefix[0..@min(opts.prefix.len, mw)] else opts.prefix;
-    if (pfx.len > 0) {
+    if (opts.prefix.len > 0) {
         try out.appendSlice(gpa, escapeStyle(.{ .reverse = opts.selected }, &buf));
-        try out.appendSlice(gpa, pfx);
+        try out.appendSlice(gpa, opts.prefix);
     }
 
     const seg_start = @min(opts.start, line.len);
-    const seg_end = @min(opts.end orelse line.len, line.len);
-    const content_width = displayWidth(line[seg_start..seg_end]);
+    var seg_end = @min(opts.end orelse line.len, line.len);
+    if (seg_end < seg_start) seg_end = seg_start;
 
-    var max_chars: ?usize = null;
+    var emit_end = seg_end;
     var show_ellipsis = false;
     if (opts.max_width) |mw| {
-        const pfx_width = displayWidth(pfx);
+        const pfx_width = displayWidth(opts.prefix);
         const avail = if (mw > pfx_width) mw - pfx_width else 0;
-        if (content_width > avail) {
-            max_chars = if (avail > 0) avail - 1 else 0;
+        if (displayWidth(line[seg_start..seg_end]) > avail) {
+            emit_end = seg_start + columnOffset(line[seg_start..seg_end], if (avail > 0) avail - 1 else 0);
             show_ellipsis = avail > 0;
-        } else {
-            max_chars = avail;
         }
     }
 
     var cur: ?Style = null;
-    var emitted: usize = 0;
     var i: usize = seg_start;
-    while (i < seg_end) {
-        if (max_chars) |mc| {
-            if (emitted >= mc) break;
-        }
+    while (i < emit_end) {
         const seq_len = utf8SeqLen(line, i);
         var k: usize = 0;
         while (k < seq_len) : (k += 1) {
@@ -421,7 +438,6 @@ fn renderRow(gpa: std.mem.Allocator, out: *std.ArrayList(u8), raw_line: []const 
             }
             try out.append(gpa, line[i + k]);
         }
-        emitted += 1;
         i += seq_len;
     }
     if (show_ellipsis) {
@@ -453,15 +469,14 @@ fn getWinsize(fd: posix.fd_t) posix.winsize {
     return ws;
 }
 
-fn appendClipped(gpa: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8, max_cols: usize) !void {
-    var width: usize = 0;
+/// Byte offset just past the first `max_cols` display columns of `text`, landing on a character boundary so a UTF-8 sequence is never split.
+fn columnOffset(text: []const u8, max_cols: usize) usize {
     var i: usize = 0;
-    while (i < text.len and width < max_cols) {
-        const len = utf8SeqLen(text, i);
-        try out.appendSlice(gpa, text[i..][0..len]);
-        width += 1;
-        i += len;
+    var width: usize = 0;
+    while (i < text.len and width < max_cols) : (width += 1) {
+        i += utf8SeqLen(text, i);
     }
+    return i;
 }
 
 const max_box_rows: usize = 10;
@@ -479,14 +494,8 @@ fn wrapEnds(gpa: std.mem.Allocator, text: []const u8, width: usize) ![]usize {
     const w = @max(width, 1);
     var start: usize = 0;
     while (start < text.len) {
-        var i = start;
-        var n: usize = 0;
-        while (i < text.len and n < w) {
-            i += utf8SeqLen(text, i);
-            n += 1;
-        }
-        try ends.append(gpa, i);
-        start = i;
+        start += columnOffset(text[start..], w);
+        try ends.append(gpa, start);
     }
     return ends.toOwnedSlice(gpa);
 }
@@ -504,7 +513,7 @@ const Layout = struct {
     rows: []UiRow,
 };
 
-/// Lays out the visible result rows for a `cols`-wide terminal with `list_rows` result lines. The selected match soft-wraps at character boundaries to `cols - 2` characters per line; other matches occupy one truncated line. `scroll_in` is the previous top match index and the returned `scroll` keeps the selected match in view. When the selected match wraps to more lines than fit, its first `list_rows` visual lines are shown.
+/// Lays out the visible result rows for a `cols`-wide terminal with `list_rows` result lines. The selected match soft-wraps at character boundaries to `cols - 2` characters per line; other matches occupy one truncated line. `scroll_in` is the previous top match index and the returned `scroll` keeps the selected match in view. When the selected match wraps to more lines than fit, its first `list_rows` visual lines are shown. Segments are measured on the sanitised text, because that is what the rows draw and sanitisation can widen a character.
 fn layoutRows(
     gpa: std.mem.Allocator,
     entries: []const Entry,
@@ -519,7 +528,9 @@ fn layoutRows(
     }
     const s = @min(sel, matches.len - 1);
     const content_width = if (cols > 2) cols - 2 else 1;
-    const ends = try wrapEnds(gpa, entries[matches[s].index].text, content_width);
+    const shown = try sanitize(gpa, entries[matches[s].index].text);
+    defer gpa.free(shown);
+    const ends = try wrapEnds(gpa, shown, content_width);
     defer gpa.free(ends);
 
     var top = @min(scroll_in, s);
@@ -546,6 +557,34 @@ fn layoutRows(
     return .{ .scroll = top, .rows = try rows.toOwnedSlice(gpa) };
 }
 
+const BoxGeometry = struct {
+    cols: usize,
+    list_rows: usize,
+    top_row: usize,
+};
+
+/// Geometry of the box at the bottom of the terminal: its usable width, the result rows below the query line, and the 1-based screen row that line sits on.
+fn boxGeometry(tty: posix.fd_t) BoxGeometry {
+    const ws = getWinsize(tty);
+    const rows: usize = @max(ws.row, 2);
+    const cols: usize = @max(ws.col, 8);
+    const box_rows = @min(max_box_rows, rows);
+    return .{ .cols = cols, .list_rows = box_rows - 1, .top_row = rows - box_rows + 1 };
+}
+
+/// How `draw` renders one laid-out row: the segment, the prefix, and the width cap that clips a single-line match.
+fn rowOptions(r: UiRow, m: Match, query: []const u8, cols: usize) RenderOptions {
+    return .{
+        .query = query,
+        .fold = m.fold,
+        .selected = r.selected,
+        .prefix = if (r.selected and r.start == 0) selection_prefix else plain_prefix,
+        .max_width = if (r.clipped) cols else null,
+        .start = r.start,
+        .end = r.end,
+    };
+}
+
 fn draw(
     gpa: std.mem.Allocator,
     tty: posix.fd_t,
@@ -555,14 +594,9 @@ fn draw(
     sel: usize,
     scroll: *usize,
 ) !void {
-    const ws = getWinsize(tty);
-    const rows: usize = @max(ws.row, 2);
-    const cols: usize = @max(ws.col, 8);
-    const box_rows = @min(max_box_rows, rows);
-    const list_rows = box_rows - 1;
-    const top_row = rows - box_rows + 1;
+    const geo = boxGeometry(tty);
 
-    const layout = try layoutRows(gpa, entries, matches, sel, scroll.*, cols, list_rows);
+    const layout = try layoutRows(gpa, entries, matches, sel, scroll.*, geo.cols, geo.list_rows);
     defer gpa.free(layout.rows);
     scroll.* = layout.scroll;
 
@@ -574,37 +608,22 @@ fn draw(
     defer gpa.free(shown_query);
 
     const prompt_label = "fuzzy history> ";
-    try out.appendSlice(gpa, try std.fmt.bufPrint(&line_buf, "\x1b[{d};1H", .{top_row}));
-    const label_shown = @min(prompt_label.len, cols);
+    try out.appendSlice(gpa, try std.fmt.bufPrint(&line_buf, "\x1b[{d};1H", .{geo.top_row}));
+    const label_shown = @min(prompt_label.len, geo.cols);
     try out.appendSlice(gpa, "\x1b[0;1m");
     try out.appendSlice(gpa, prompt_label[0..label_shown]);
     try out.appendSlice(gpa, "\x1b[0m");
-    const remaining = cols - label_shown;
-    var q_start: usize = 0;
-    var q_width = displayWidth(shown_query);
-    while (q_width > remaining and q_start < shown_query.len) {
-        q_start += utf8SeqLen(shown_query, q_start);
-        q_width -= 1;
-    }
-    try appendClipped(gpa, &out, shown_query[q_start..], remaining);
+    // The label shares the query line, so a query wider than what is left drops its leading columns instead of wrapping.
+    const remaining = geo.cols - label_shown;
+    try out.appendSlice(gpa, shown_query[columnOffset(shown_query, displayWidth(shown_query) -| remaining)..]);
     try out.appendSlice(gpa, "\x1b[0m\x1b[K");
 
     var j: usize = 0;
-    while (j < list_rows) : (j += 1) {
-        try out.appendSlice(gpa, try std.fmt.bufPrint(&line_buf, "\x1b[{d};1H", .{top_row + 1 + j}));
+    while (j < geo.list_rows) : (j += 1) {
+        try out.appendSlice(gpa, try std.fmt.bufPrint(&line_buf, "\x1b[{d};1H", .{geo.top_row + 1 + j}));
         if (j < layout.rows.len) {
             const r = layout.rows[j];
-            const m = matches[r.match];
-            try renderRow(gpa, &out, entries[m.index].text, .{
-                .query = query,
-                .fold = m.fold,
-                .matched = true,
-                .selected = r.selected,
-                .prefix = if (r.selected and r.start == 0) selection_prefix else plain_prefix,
-                .max_width = if (r.clipped) cols else null,
-                .start = r.start,
-                .end = r.end,
-            });
+            try renderRow(gpa, &out, entries[matches[r.match].index].text, rowOptions(r, matches[r.match], query, geo.cols));
         }
         try out.appendSlice(gpa, "\x1b[K");
     }
@@ -613,12 +632,8 @@ fn draw(
 
 /// Erases the bottom box and restores the cursor saved by the startup sequence, leaving the screen above untouched.
 fn clearBox(tty: posix.fd_t) void {
-    const ws = getWinsize(tty);
-    const rows: usize = @max(ws.row, 2);
-    const box_rows = @min(max_box_rows, rows);
-    const top_row = rows - box_rows + 1;
     var buf: [48]u8 = undefined;
-    const seq = std.fmt.bufPrint(&buf, "\x1b[0m\x1b[{d};1H\x1b[J\x1b8\x1b[?25h", .{top_row}) catch return;
+    const seq = std.fmt.bufPrint(&buf, "\x1b[0m\x1b[{d};1H\x1b[J\x1b8\x1b[?25h", .{boxGeometry(tty).top_row}) catch return;
     writeAll(tty, seq) catch {};
 }
 
@@ -643,10 +658,7 @@ const Key = union(enum) {
 
 fn readByte(fd: posix.fd_t) !?u8 {
     var buf: [1]u8 = undefined;
-    const n = posix.read(fd, &buf) catch |err| switch (err) {
-        error.WouldBlock => return null,
-        else => return err,
-    };
+    const n = try posix.read(fd, &buf);
     if (n == 0) return null;
     return buf[0];
 }
@@ -791,7 +803,6 @@ fn runDump(gpa: std.mem.Allocator, entries: []const Entry, query: []const u8) !v
         try renderRow(gpa, &out, entries[m.index].text, .{
             .query = query,
             .fold = m.fold,
-            .matched = true,
             .selected = false,
             .prefix = "",
             .max_width = null,
@@ -799,6 +810,22 @@ fn runDump(gpa: std.mem.Allocator, entries: []const Entry, query: []const u8) !v
         try out.append(gpa, '\n');
         try writeAll(posix.STDOUT_FILENO, out.items);
     }
+}
+
+const max_input_bytes: usize = 64 * 1024 * 1024;
+
+/// Reads `fd` to end of file, refusing input larger than `max_bytes`.
+fn readAllBounded(gpa: std.mem.Allocator, fd: posix.fd_t, max_bytes: usize) ![]u8 {
+    var list = std.ArrayList(u8).empty;
+    errdefer list.deinit(gpa);
+    var buf: [65536]u8 = undefined;
+    while (true) {
+        const n = posix.read(fd, &buf) catch return error.ReadFailed;
+        if (n == 0) break;
+        if (n > max_bytes - list.items.len) return error.InputTooLarge;
+        try list.appendSlice(gpa, buf[0..n]);
+    }
+    return list.toOwnedSlice(gpa);
 }
 
 fn readInput(gpa: std.mem.Allocator, file: ?[]const u8) ![]u8 {
@@ -816,15 +843,7 @@ fn readInput(gpa: std.mem.Allocator, file: ?[]const u8) ![]u8 {
         _ = posix.system.close(fd);
     };
 
-    var list = std.ArrayList(u8).empty;
-    errdefer list.deinit(gpa);
-    var buf: [65536]u8 = undefined;
-    while (true) {
-        const n = posix.read(fd, &buf) catch return error.ReadFailed;
-        if (n == 0) break;
-        try list.appendSlice(gpa, buf[0..n]);
-    }
-    return list.toOwnedSlice(gpa);
+    return readAllBounded(gpa, fd, max_input_bytes);
 }
 
 fn printUsage() !void {
@@ -1033,14 +1052,14 @@ test "syntax and match highlighting escape runs" {
     );
 
     out.clearRetainingCapacity();
-    try renderRow(gpa, &out, "ls hi", .{ .query = "hi", .matched = true });
+    try renderRow(gpa, &out, "ls hi", .{ .query = "hi" });
     try std.testing.expectEqualStrings(
         "\x1b[0;1;32mls\x1b[0m \x1b[0;1;4mhi\x1b[0m",
         out.items,
     );
 
     out.clearRetainingCapacity();
-    try renderRow(gpa, &out, "echo hi", .{ .query = "hi", .matched = true });
+    try renderRow(gpa, &out, "echo hi", .{ .query = "hi" });
     try std.testing.expectEqualStrings(
         "\x1b[0;1;32mec\x1b[0;1;4;32mh\x1b[0;1;32mo\x1b[0m h\x1b[0;1;4mi\x1b[0m",
         out.items,
@@ -1069,6 +1088,118 @@ test "render truncates with an ellipsis and strips control bytes" {
     out.clearRetainingCapacity();
     try renderRow(gpa, &out, "ls \x1b[31mred", .{});
     try std.testing.expect(std.mem.indexOf(u8, out.items, "  [31mred") != null);
+
+    // Truncation budgets the sanitised width, so a bidi override that widens to two columns still fits the cap.
+    out.clearRetainingCapacity();
+    try renderRow(gpa, &out, "\xe2\x80\xae\xe2\x80\xae\xe2\x80\xae", .{ .max_width = 5 });
+    try std.testing.expect(renderedWidth(out.items) <= 5);
+    try std.testing.expect(std.mem.endsWith(u8, out.items, "…\x1b[0m"));
+}
+
+/// Display columns of `rendered`, a row with SGR escape sequences removed.
+fn renderedWidth(rendered: []const u8) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < rendered.len) {
+        if (rendered[i] == 0x1b and i + 1 < rendered.len and rendered[i + 1] == '[') {
+            i += 2;
+            while (i < rendered.len and rendered[i] != 'm') i += 1;
+            i += 1;
+            continue;
+        }
+        i += utf8SeqLen(rendered, i);
+        n += 1;
+    }
+    return n;
+}
+
+test "sanitize neutralises C1 controls and bidi overrides" {
+    const gpa = std.testing.allocator;
+
+    const c1_raw = "ls \xc2\x9b" ++ "31mred\xc2\x9d0;title";
+    const c1 = try sanitize(gpa, c1_raw);
+    defer gpa.free(c1);
+    try std.testing.expectEqual(c1_raw.len, c1.len);
+    try std.testing.expectEqualStrings("ls   31mred  0;title", c1);
+
+    const bidi_raw = "a\xe2\x80\xaeb\xe2\x80\xacc\xe2\x81\xa6d\xe2\x81\xa9e";
+    const bidi = try sanitize(gpa, bidi_raw);
+    defer gpa.free(bidi);
+    try std.testing.expectEqual(bidi_raw.len, bidi.len);
+    try std.testing.expectEqualStrings("a   b   c   d   e", bidi);
+
+    // A raw C1 byte that starts no valid sequence is neutralised on its own.
+    const raw_c1 = try sanitize(gpa, "ls \x9b" ++ "31m\x9dred");
+    defer gpa.free(raw_c1);
+    try std.testing.expectEqualStrings("ls  31m red", raw_c1);
+    try std.testing.expectEqual(@as(usize, ("ls \x9b" ++ "31m\x9dred").len), raw_c1.len);
+
+    // Continuation bytes in the same range belong to legitimate characters, such as U+2013, U+201B and U+00E9.
+    const keep_raw = "\xe2\x80\x93 \xe2\x80\x9b \xc3\xa9";
+    const keep = try sanitize(gpa, keep_raw);
+    defer gpa.free(keep);
+    try std.testing.expectEqualStrings(keep_raw, keep);
+
+    // A truncated sequence leaves the lead byte alone and neutralises the orphaned continuation byte.
+    const trunc_raw = "a\xe2\x80";
+    const trunc = try sanitize(gpa, trunc_raw);
+    defer gpa.free(trunc);
+    try std.testing.expectEqualStrings("a\xe2 ", trunc);
+    try std.testing.expectEqual(trunc_raw.len, trunc.len);
+    const trunc_again = try sanitize(gpa, trunc);
+    defer gpa.free(trunc_again);
+    try std.testing.expectEqualStrings(trunc, trunc_again);
+
+    // Sanitising an already sanitised line changes nothing.
+    const again = try sanitize(gpa, c1);
+    defer gpa.free(again);
+    try std.testing.expectEqualStrings(c1, again);
+}
+
+test "wrapping measures the sanitised text so rows stay within the box" {
+    const gpa = std.testing.allocator;
+    const input = "\xc2\x9b\xc2\x9b\xc2\x9b\xc2\x9b\n";
+    const entries = try parseHistory(gpa, input);
+    defer gpa.free(entries);
+    const matches = try computeMatches(gpa, entries, "");
+    defer gpa.free(matches);
+    try std.testing.expectEqual(@as(usize, 1), matches.len);
+
+    // Four C1 controls are four characters raw but eight spaces once sanitised, so a 6-column box needs two lines of 4 content columns.
+    const cols: usize = 6;
+    const layout = try layoutRows(gpa, entries, matches, 0, 0, cols, 4);
+    defer gpa.free(layout.rows);
+    try std.testing.expectEqual(@as(usize, 2), layout.rows.len);
+    try std.testing.expectEqual(@as(usize, 4), layout.rows[0].end);
+    try std.testing.expectEqual(@as(usize, 8), layout.rows[1].end);
+
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(gpa);
+    for (layout.rows) |r| {
+        out.clearRetainingCapacity();
+        try renderRow(gpa, &out, entries[matches[r.match].index].text, rowOptions(r, matches[r.match], "", cols));
+        try std.testing.expect(renderedWidth(out.items) <= cols);
+    }
+}
+
+test "reading input refuses more than the byte cap" {
+    const gpa = std.testing.allocator;
+
+    var over: [2]posix.fd_t = undefined;
+    if (posix.errno(posix.system.pipe(&over)) != .SUCCESS) return error.PipeFailed;
+    defer _ = posix.system.close(over[0]);
+    try writeAll(over[1], "01234567");
+    _ = posix.system.close(over[1]);
+    try std.testing.expectError(error.InputTooLarge, readAllBounded(gpa, over[0], 4));
+
+    var exact: [2]posix.fd_t = undefined;
+    if (posix.errno(posix.system.pipe(&exact)) != .SUCCESS) return error.PipeFailed;
+    defer _ = posix.system.close(exact[0]);
+    try writeAll(exact[1], "0123");
+    _ = posix.system.close(exact[1]);
+    const ok = try readAllBounded(gpa, exact[0], 4);
+    defer gpa.free(ok);
+    try std.testing.expectEqualStrings("0123", ok);
 }
 
 test "highlighting carries across wrapped segments" {
@@ -1077,19 +1208,24 @@ test "highlighting carries across wrapped segments" {
     defer out.deinit(gpa);
 
     // Query "hw" matches the command's "h" (index 2) and the "w" (index 11).
-    try renderRow(gpa, &out, "echo hello world", .{ .query = "hw", .matched = true, .start = 0, .end = 8 });
+    try renderRow(gpa, &out, "echo hello world", .{ .query = "hw", .start = 0, .end = 8 });
     try std.testing.expectEqualStrings(
         "\x1b[0;1;32mec\x1b[0;1;4;32mh\x1b[0;1;32mo\x1b[0m hel\x1b[0m",
         out.items,
     );
 
     out.clearRetainingCapacity();
-    try renderRow(gpa, &out, "echo hello world", .{ .query = "hw", .matched = true, .start = 8, .end = 16 });
+    try renderRow(gpa, &out, "echo hello world", .{ .query = "hw", .start = 8, .end = 16 });
     try std.testing.expectEqualStrings("\x1b[0mlo \x1b[0;1;4mw\x1b[0morld\x1b[0m", out.items);
 
     out.clearRetainingCapacity();
     try renderRow(gpa, &out, "abcabc", .{ .selected = true, .start = 3, .end = 6, .prefix = plain_prefix });
     try std.testing.expectEqualStrings("\x1b[0;7m  \x1b[0;1;7;32mabc\x1b[0m", out.items);
+
+    // An inverted segment renders as an empty segment instead of panicking.
+    out.clearRetainingCapacity();
+    try renderRow(gpa, &out, "abc", .{ .start = 2, .end = 1 });
+    try std.testing.expectEqualStrings("\x1b[0m", out.items);
 }
 
 test "wrapEnds splits at character boundaries" {
@@ -1114,6 +1250,13 @@ test "wrapEnds splits at character boundaries" {
     const zero_width = try wrapEnds(gpa, "abc", 0);
     defer gpa.free(zero_width);
     try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 2, 3 }, zero_width);
+}
+
+test "column budget stops at character boundaries" {
+    try std.testing.expectEqual(@as(usize, 4), columnOffset("abcdef", 4));
+    try std.testing.expectEqual(@as(usize, 6), columnOffset("abcdef", 9));
+    try std.testing.expectEqual(@as(usize, 0), columnOffset("abcdef", 0));
+    try std.testing.expectEqual(@as(usize, 3), columnOffset("éxé", 2));
 }
 
 test "layout wraps only the selected row and scrolls it into view" {

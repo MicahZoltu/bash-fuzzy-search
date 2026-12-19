@@ -41,7 +41,7 @@ Now press Ctrl-R at the prompt, type part of a past command, and press Enter. Th
 | Type | Add to the search text |
 | Backspace | Delete the last character |
 | Ctrl-U | Clear the search text |
-| Ctrl-W | Delete the last word |
+| Ctrl-W, Ctrl-Backspace, Alt-Backspace | Delete the last word |
 | Up, Ctrl-S, Shift-Tab | Move selection to the previous result |
 | Down, Ctrl-R, Tab | Move selection to the next result |
 | PageUp / PageDown | Move selection up / down |

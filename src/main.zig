@@ -503,6 +503,22 @@ fn draw(
     try writeAll(tty, out.items);
 }
 
+/// Length of `query` after deleting one character, keeping a UTF-8 sequence whole.
+fn backspaceLen(query: []const u8) usize {
+    if (query.len == 0) return 0;
+    var n = query.len - 1;
+    while (n > 0 and (query[n] & 0xC0) == 0x80) n -= 1;
+    return n;
+}
+
+/// Length of `query` after deleting the word before the cursor. Spaces and tabs at the end are deleted with the word they follow, so "git commit " becomes "git ", and repeated deletes walk back to the start.
+fn wordDeleteLen(query: []const u8) usize {
+    var n = query.len;
+    while (n > 0 and (query[n - 1] == ' ' or query[n - 1] == '\t')) n -= 1;
+    while (n > 0 and query[n - 1] != ' ' and query[n - 1] != '\t') n -= 1;
+    return n;
+}
+
 const Key = union(enum) {
     char: u8,
     backspace,
@@ -533,10 +549,43 @@ fn pollReadable(fd: posix.fd_t, timeout_ms: i32) !bool {
     return n > 0;
 }
 
+/// Backspace with a modifier, as CSI `params` `final` sequences: `3;5~` is Ctrl-Backspace and `3;3~` is Alt-Backspace (xterm), while `127;5u`, `127;3u` and `8;5u` are the modifyOtherKeys and kitty encodings of the same keys.
+const word_delete_seqs = [_][]const u8{ "3;5~", "3;3~", "127;5u", "127;3u", "8;5u" };
+
+/// A byte arriving right after ESC that is not '[' or 'O'. Terminals send Alt-Backspace as ESC then 0x7f, and several send Ctrl-Backspace the same way, so this is a key press and not a cancelled ESC.
+fn escapeFollow(b: u8) Key {
+    return switch (b) {
+        0x7f, 0x08 => .delete_word,
+        else => .ignore,
+    };
+}
+
+fn csiKey(params: []const u8, final: u8) Key {
+    var buf: [16]u8 = undefined;
+    if (params.len + 1 <= buf.len) {
+        @memcpy(buf[0..params.len], params);
+        buf[params.len] = final;
+        for (word_delete_seqs) |seq| {
+            if (std.mem.eql(u8, buf[0 .. params.len + 1], seq)) return .delete_word;
+        }
+    }
+    return switch (final) {
+        'A', 'Z' => .up,
+        'B' => .down,
+        '~' => if (params.len > 0 and params[0] == '5')
+            .up
+        else if (params.len > 0 and params[0] == '6')
+            .down
+        else
+            .ignore,
+        else => .ignore,
+    };
+}
+
 fn parseEscape(fd: posix.fd_t) !Key {
     if (!(try pollReadable(fd, 30))) return .cancel;
     const b = (try readByte(fd)) orelse return .cancel;
-    if (b != '[' and b != 'O') return .ignore;
+    if (b != '[' and b != 'O') return escapeFollow(b);
     var params: [8]u8 = undefined;
     var n: usize = 0;
     var final: u8 = 0;
@@ -552,19 +601,7 @@ fn parseEscape(fd: posix.fd_t) !Key {
             n += 1;
         }
     }
-    if (b == '[') {
-        switch (final) {
-            'A' => return .up,
-            'B' => return .down,
-            'Z' => return .up,
-            '~' => {
-                if (n > 0 and params[0] == '5') return .up;
-                if (n > 0 and params[0] == '6') return .down;
-                return .ignore;
-            },
-            else => return .ignore,
-        }
-    }
+    if (b == '[') return csiKey(params[0..n], final);
     return switch (final) {
         'A' => .up,
         'B' => .down,
@@ -577,7 +614,8 @@ fn readKey(fd: posix.fd_t) !Key {
     switch (b) {
         0x03, 0x07 => return .cancel,
         0x0d, 0x0a => return .accept,
-        0x7f, 0x08 => return .backspace,
+        0x7f => return .backspace,
+        0x08 => return .delete_word,
         0x15 => return .clear_query,
         0x17 => return .delete_word,
         0x0c => return .redraw,
@@ -657,9 +695,8 @@ fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) !?[]const u8 {
                 dirty_rank = true;
             },
             .backspace => {
-                if (query.items.len > 0) {
-                    var n = query.items.len - 1;
-                    while (n > 0 and (query.items[n] & 0xC0) == 0x80) n -= 1;
+                const n = backspaceLen(query.items);
+                if (n < query.items.len) {
                     query.shrinkRetainingCapacity(n);
                     dirty_rank = true;
                 }
@@ -671,10 +708,8 @@ fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) !?[]const u8 {
                 }
             },
             .delete_word => {
-                if (query.items.len > 0) {
-                    var n = query.items.len;
-                    while (n > 0 and (query.items[n - 1] == ' ' or query.items[n - 1] == '\t')) n -= 1;
-                    while (n > 0 and query.items[n - 1] != ' ' and query.items[n - 1] != '\t') n -= 1;
+                const n = wordDeleteLen(query.items);
+                if (n < query.items.len) {
                     query.shrinkRetainingCapacity(n);
                     dirty_rank = true;
                 }
@@ -959,4 +994,72 @@ test "render truncates by column and strips control bytes" {
     out.clearRetainingCapacity();
     try renderRow(gpa, &out, "ls \x1b[31mred", .{});
     try std.testing.expect(std.mem.indexOf(u8, out.items, "  [31mred") != null);
+}
+
+fn expectKey(want: Key, got: Key) !void {
+    try std.testing.expect(std.meta.eql(want, got));
+}
+
+/// Feeds `bytes` to a pipe and reads one key per slot of `keys` back through `readKey`, leaving the write end open so a trailing ESC runs into the read timeout exactly as it does on a terminal.
+fn readKeysFromBytes(bytes: []const u8, keys: []Key) !void {
+    var fds: [2]posix.fd_t = undefined;
+    if (posix.errno(posix.system.pipe(&fds)) != .SUCCESS) return error.PipeFailed;
+    defer _ = posix.system.close(fds[0]);
+    defer _ = posix.system.close(fds[1]);
+    if (bytes.len > 0) try writeAll(fds[1], bytes);
+    for (keys) |*k| k.* = try readKey(fds[0]);
+}
+
+test "backspace deletes one character and word delete removes the word and its trailing spaces" {
+    try std.testing.expectEqualStrings("git commit --amend -m wi", "git commit --amend -m wip"[0..backspaceLen("git commit --amend -m wip")]);
+    try std.testing.expectEqualStrings("é", "éx"[0..backspaceLen("éx")]);
+    try std.testing.expectEqualStrings("", "x"[0..backspaceLen("x")]);
+    try std.testing.expectEqualStrings("", ""[0..backspaceLen("")]);
+
+    try std.testing.expectEqualStrings("git commit --amend -m ", "git commit --amend -m wip"[0..wordDeleteLen("git commit --amend -m wip")]);
+    try std.testing.expectEqualStrings("git ", "git commit "[0..wordDeleteLen("git commit ")]);
+    try std.testing.expectEqualStrings("", "git   "[0..wordDeleteLen("git   ")]);
+    try std.testing.expectEqualStrings("", "wip"[0..wordDeleteLen("wip")]);
+    try std.testing.expectEqualStrings("", ""[0..wordDeleteLen("")]);
+}
+
+test "Ctrl-W, Ctrl-Backspace and Alt-Backspace all delete a word" {
+    var keys: [3]Key = undefined;
+    try readKeysFromBytes("\x17\x08\x1b\x7f", keys[0..3]);
+    try expectKey(.delete_word, keys[0]);
+    try expectKey(.delete_word, keys[1]);
+    try expectKey(.delete_word, keys[2]);
+}
+
+test "plain Backspace stays a single-character delete" {
+    var keys: [1]Key = undefined;
+    try readKeysFromBytes("\x7f", &keys);
+    try expectKey(.backspace, keys[0]);
+}
+
+test "CSI and modifyOtherKeys word-delete sequences" {
+    var keys: [5]Key = undefined;
+    try readKeysFromBytes("\x1b[3;5~\x1b[3;3~\x1b[127;5u\x1b[127;3u\x1b[8;5u", keys[0..5]);
+    for (keys[0..5]) |k| try expectKey(.delete_word, k);
+
+    try readKeysFromBytes("\x1b[3;5u\x1b[3~\x1b[1;5C", keys[0..3]);
+    for (keys[0..3]) |k| try expectKey(.ignore, k);
+}
+
+test "arrow and page keys still select" {
+    var keys: [4]Key = undefined;
+    try readKeysFromBytes("\x1b[A\x1b[B\x1b[5~\x1b[6~", &keys);
+    try expectKey(.up, keys[0]);
+    try expectKey(.down, keys[1]);
+    try expectKey(.up, keys[2]);
+    try expectKey(.down, keys[3]);
+}
+
+test "bare Esc cancels after the timeout while Esc plus a byte is not a cancel" {
+    var keys: [1]Key = undefined;
+    try readKeysFromBytes("\x1b", &keys);
+    try expectKey(.cancel, keys[0]);
+
+    try readKeysFromBytes("\x1ba", &keys);
+    try expectKey(.ignore, keys[0]);
 }

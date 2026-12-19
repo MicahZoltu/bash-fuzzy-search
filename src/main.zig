@@ -498,7 +498,7 @@ fn draw(
     }
 
     try out.appendSlice(gpa, "\x1b[0;2m");
-    try appendClipped(gpa, &out, "Enter pick | Esc/Ctrl-C/Ctrl-G cancel | Up/Down, Ctrl-R/Ctrl-S, Tab/Shift-Tab select | Ctrl-U clear | Ctrl-W delete word", cols);
+    try appendClipped(gpa, &out, "Enter pick | Esc/Ctrl-C/Ctrl-G cancel | Up/Down, Ctrl-R/Ctrl-S, Tab/Shift-Tab select | Ctrl-U clear | Ctrl-W/Ctrl-Backspace/Alt-Backspace delete word", cols);
     try out.appendSlice(gpa, "\x1b[0m\x1b[K\x1b[J");
     try writeAll(tty, out.items);
 }
@@ -549,8 +549,19 @@ fn pollReadable(fd: posix.fd_t, timeout_ms: i32) !bool {
     return n > 0;
 }
 
-/// Backspace with a modifier, as CSI `params` `final` sequences: `3;5~` is Ctrl-Backspace and `3;3~` is Alt-Backspace (xterm), while `127;5u`, `127;3u` and `8;5u` are the modifyOtherKeys and kitty encodings of the same keys.
-const word_delete_seqs = [_][]const u8{ "3;5~", "3;3~", "127;5u", "127;3u", "8;5u" };
+/// Backspace with a modifier, as CSI `params` `final` sequences: xterm's CSI form sends `3;5~` for Ctrl-Backspace and `3;3~` for Alt-Backspace, modifyOtherKeys sends `27;5;127~` and `27;3;127~` (or key 8), and kitty's CSI-u form sends `127;5u`, `127;3u`, `8;5u` and `8;3u`.
+const word_delete_seqs = [_][]const u8{
+    "3;5~",
+    "3;3~",
+    "27;5;127~",
+    "27;3;127~",
+    "27;5;8~",
+    "27;3;8~",
+    "127;5u",
+    "127;3u",
+    "8;5u",
+    "8;3u",
+};
 
 /// A byte arriving right after ESC that is not '[' or 'O'. Terminals send Alt-Backspace as ESC then 0x7f, and several send Ctrl-Backspace the same way, so this is a key press and not a cancelled ESC.
 fn escapeFollow(b: u8) Key {
@@ -787,7 +798,7 @@ fn printUsage() !void {
         \\
         \\Keys: type to filter; Up/Down, Ctrl-R/Ctrl-S, Tab/Shift-Tab select;
         \\Enter pick; Esc/Ctrl-C/Ctrl-G cancel; Backspace delete; Ctrl-U clear;
-        \\Ctrl-W delete word; Ctrl-L redraw.
+        \\Ctrl-W, Ctrl-Backspace, Alt-Backspace delete word; Ctrl-L redraw.
         \\
     );
 }
@@ -1031,17 +1042,38 @@ test "Ctrl-W, Ctrl-Backspace and Alt-Backspace all delete a word" {
     try expectKey(.delete_word, keys[2]);
 }
 
+test "Esc followed by 0x08 deletes a word" {
+    var key: [1]Key = undefined;
+    try readKeysFromBytes("\x1b\x08", &key);
+    try expectKey(.delete_word, key[0]);
+}
+
 test "plain Backspace stays a single-character delete" {
     var keys: [1]Key = undefined;
     try readKeysFromBytes("\x7f", &keys);
     try expectKey(.backspace, keys[0]);
 }
 
-test "CSI and modifyOtherKeys word-delete sequences" {
-    var keys: [5]Key = undefined;
-    try readKeysFromBytes("\x1b[3;5~\x1b[3;3~\x1b[127;5u\x1b[127;3u\x1b[8;5u", keys[0..5]);
-    for (keys[0..5]) |k| try expectKey(.delete_word, k);
+test "CSI, modifyOtherKeys and kitty word-delete sequences" {
+    const seqs = [_][]const u8{
+        "\x1b[3;5~",
+        "\x1b[3;3~",
+        "\x1b[27;5;127~",
+        "\x1b[27;3;127~",
+        "\x1b[27;5;8~",
+        "\x1b[27;3;8~",
+        "\x1b[127;5u",
+        "\x1b[127;3u",
+        "\x1b[8;5u",
+        "\x1b[8;3u",
+    };
+    for (seqs) |seq| {
+        var key: [1]Key = undefined;
+        try readKeysFromBytes(seq, &key);
+        try expectKey(.delete_word, key[0]);
+    }
 
+    var keys: [3]Key = undefined;
     try readKeysFromBytes("\x1b[3;5u\x1b[3~\x1b[1;5C", keys[0..3]);
     for (keys[0..3]) |k| try expectKey(.ignore, k);
 }
@@ -1061,5 +1093,8 @@ test "bare Esc cancels after the timeout while Esc plus a byte is not a cancel" 
     try expectKey(.cancel, keys[0]);
 
     try readKeysFromBytes("\x1ba", &keys);
+    try expectKey(.ignore, keys[0]);
+
+    try readKeysFromBytes("\x1b\x1b", &keys);
     try expectKey(.ignore, keys[0]);
 }

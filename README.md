@@ -16,6 +16,7 @@ Then build fzhist and install it:
 
 ```bash
 cd /path/to/this/repo
+zig build test
 zig build -Doptimize=ReleaseFast
 mkdir -p ~/.local/bin
 cp zig-out/bin/fzhist ~/.local/bin/fzhist
@@ -58,7 +59,7 @@ Now press Ctrl-R at the prompt, type part of a past command, and press Enter. Th
 | Down, Ctrl-R, Tab | Move selection to the next result |
 | PageUp / PageDown | Move selection up / down |
 | Enter | Put the selected command on the prompt |
-| Esc, Ctrl-C | Cancel (leaves your prompt unchanged) |
+| Esc, Ctrl-C, Ctrl-G | Cancel (leaves your prompt unchanged) |
 | Ctrl-L | Redraw the screen |
 
 ## Preview without the full screen

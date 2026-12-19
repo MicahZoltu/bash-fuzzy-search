@@ -22,54 +22,28 @@ fn fgCode(fg: Fg) []const u8 {
     };
 }
 
-const StyleTable = struct {
-    const cap = 128;
-    styles: [cap]Style = undefined,
-    escapes: [cap][16]u8 = undefined,
-    lens: [cap]u8 = undefined,
-    len: usize = 0,
-
-    fn escapeFor(s: Style, buf: *[16]u8) []const u8 {
-        var n: usize = 0;
-        @memcpy(buf[0..3], "\x1b[0");
-        n = 3;
-        if (s.bold) {
-            @memcpy(buf[n..][0..2], ";1");
-            n += 2;
-        }
-        if (s.underline) {
-            @memcpy(buf[n..][0..2], ";4");
-            n += 2;
-        }
-        if (s.reverse) {
-            @memcpy(buf[n..][0..2], ";7");
-            n += 2;
-        }
-        const fg = fgCode(s.fg);
-        @memcpy(buf[n..][0..fg.len], fg);
-        n += fg.len;
-        buf[n] = 'm';
-        n += 1;
-        return buf[0..n];
+fn escapeStyle(s: Style, buf: *[16]u8) []const u8 {
+    @memcpy(buf[0..3], "\x1b[0");
+    var n: usize = 3;
+    if (s.bold) {
+        @memcpy(buf[n..][0..2], ";1");
+        n += 2;
     }
-
-    fn intern(self: *StyleTable, s: Style) u16 {
-        for (self.styles[0..self.len], 0..) |existing, i| {
-            if (std.meta.eql(existing, s)) return @intCast(i);
-        }
-        if (self.len >= cap) return @intCast(self.len - 1);
-        const idx = self.len;
-        self.styles[idx] = s;
-        const esc = escapeFor(s, &self.escapes[idx]);
-        self.lens[idx] = @intCast(esc.len);
-        self.len += 1;
-        return @intCast(idx);
+    if (s.underline) {
+        @memcpy(buf[n..][0..2], ";4");
+        n += 2;
     }
-
-    fn escape(self: *const StyleTable, id: u16) []const u8 {
-        return self.escapes[id][0..self.lens[id]];
+    if (s.reverse) {
+        @memcpy(buf[n..][0..2], ";7");
+        n += 2;
     }
-};
+    const fg = fgCode(s.fg);
+    @memcpy(buf[n..][0..fg.len], fg);
+    n += fg.len;
+    buf[n] = 'm';
+    n += 1;
+    return buf[0..n];
+}
 
 const Entry = struct {
     text: []const u8,
@@ -403,20 +377,15 @@ fn renderRow(gpa: std.mem.Allocator, out: *std.ArrayList(u8), raw_line: []const 
         for (styles) |*s| s.reverse = true;
     }
 
-    var table: StyleTable = .{};
-    const ids = try gpa.alloc(u16, line.len);
-    defer gpa.free(ids);
-    for (styles, 0..) |s, idx| ids[idx] = table.intern(s);
-
     const pfx = if (opts.max_width) |mw| opts.prefix[0..@min(opts.prefix.len, mw)] else opts.prefix;
+    var buf: [16]u8 = undefined;
     if (pfx.len > 0) {
-        const pfx_style = table.intern(.{ .reverse = opts.selected });
-        try out.appendSlice(gpa, table.escape(pfx_style));
+        try out.appendSlice(gpa, escapeStyle(.{ .reverse = opts.selected }, &buf));
         try out.appendSlice(gpa, pfx);
     }
 
     var width: usize = displayWidth(pfx);
-    var cur: ?u16 = null;
+    var cur: ?Style = null;
     var i: usize = 0;
     while (i < line.len) {
         const seq_len = utf8SeqLen(line, i);
@@ -425,17 +394,18 @@ fn renderRow(gpa: std.mem.Allocator, out: *std.ArrayList(u8), raw_line: []const 
         }
         var k: usize = 0;
         while (k < seq_len) : (k += 1) {
-            const id = ids[i + k];
-            if (cur == null or cur.? != id) {
-                try out.appendSlice(gpa, table.escape(id));
-                cur = id;
+            const s = styles[i + k];
+            const changed = if (cur) |c| !std.meta.eql(c, s) else true;
+            if (changed) {
+                try out.appendSlice(gpa, escapeStyle(s, &buf));
+                cur = s;
             }
             try out.append(gpa, line[i + k]);
         }
         width += 1;
         i += seq_len;
     }
-    try out.appendSlice(gpa, table.escape(table.intern(.{})));
+    try out.appendSlice(gpa, escapeStyle(.{}, &buf));
 }
 
 fn writeAll(fd: posix.fd_t, bytes: []const u8) !void {
@@ -528,7 +498,7 @@ fn draw(
     }
 
     try out.appendSlice(gpa, "\x1b[0;2m");
-    try appendClipped(gpa, &out, "Enter run | Esc/Ctrl-C cancel | Up/Down, Ctrl-R/Ctrl-S, Tab/Shift-Tab select | Ctrl-U clear | Ctrl-W delete word", cols);
+    try appendClipped(gpa, &out, "Enter pick | Esc/Ctrl-C/Ctrl-G cancel | Up/Down, Ctrl-R/Ctrl-S, Tab/Shift-Tab select | Ctrl-U clear | Ctrl-W delete word", cols);
     try out.appendSlice(gpa, "\x1b[0m\x1b[K\x1b[J");
     try writeAll(tty, out.items);
 }
@@ -781,7 +751,7 @@ fn printUsage() !void {
         \\  fzhist --dump [QUERY] [FILE]   print ranked, highlighted matches and exit
         \\
         \\Keys: type to filter; Up/Down, Ctrl-R/Ctrl-S, Tab/Shift-Tab select;
-        \\Enter run; Esc/Ctrl-C cancel; Backspace delete; Ctrl-U clear;
+        \\Enter pick; Esc/Ctrl-C/Ctrl-G cancel; Backspace delete; Ctrl-U clear;
         \\Ctrl-W delete word; Ctrl-L redraw.
         \\
     );
@@ -897,15 +867,18 @@ test "subsequence rejection and ordering" {
 }
 
 test "apple ranking example" {
-    const input = "apple\nappleapple hello\nhello apple world\napp hello\napp hello weird world\n";
+    const input = "apple\napple hello\nhello apple world\napp hello\napp hello weird world\n";
     const entries = try parseHistory(std.testing.allocator, input);
     defer std.testing.allocator.free(entries);
     const matches = try computeMatches(std.testing.allocator, entries, "apple");
     defer std.testing.allocator.free(matches);
-    const expected = [_][]const u8{ "apple", "appleapple hello", "hello apple world", "app hello weird world" };
+    const expected = [_][]const u8{ "apple", "apple hello", "hello apple world", "app hello weird world" };
     try std.testing.expectEqual(expected.len, matches.len);
     for (expected, matches) |want, m| {
         try std.testing.expectEqualStrings(want, entries[m.index].text);
+    }
+    for (matches) |m| {
+        try std.testing.expect(!std.mem.eql(u8, entries[m.index].text, "app hello"));
     }
     try std.testing.expectEqual(@as(usize, 0), matches[0].cost);
     try std.testing.expectEqual(@as(usize, 0), matches[1].cost);

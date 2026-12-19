@@ -47,7 +47,7 @@ Now press Ctrl-R at the prompt, type part of a past command, and press Enter. An
 | Enter | Put the selected command on the prompt |
 | Esc, Ctrl-C | Cancel (leaves your prompt unchanged) |
 
-If the search has no matches, Enter does nothing (fzhist exits non-zero so your prompt is left unchanged) and Esc or Ctrl-C cancels as usual.
+If the search has no matches, Enter closes the picker the same way Esc does: fzhist prints nothing and exits non-zero, so your prompt is left exactly as you typed it.
 
 ## Starting with a search text
 
@@ -74,7 +74,7 @@ You can also pass a history file to the interactive picker: `fzhist history.txt`
 
 ## Screen layout
 
-The picker occupies at most 10 rows at the bottom of the terminal (fewer if the terminal is shorter): one search line followed by up to 9 result lines. It saves and restores the cursor and erases its box on exit, so the rest of your screen and your shell prompt are left as they were. The selected result soft-wraps at character boundaries across as many result lines as it needs, scrolling the list to keep it in view; if it wraps to more lines than fit, the first lines that fit are shown. Other results stay on one line and are truncated with `…` when they do not fit. Up and Down move by result, not by visual line.
+The picker occupies at most 10 rows at the bottom of the terminal (fewer if the terminal is shorter): one search line followed by up to 9 result lines. It stays on the normal screen, so the rows above the box are left untouched while it is open. On exit — Enter, Esc, Ctrl-C, or Enter with no matches — it erases the rows the box occupied, which means any output that had scrolled under the box is gone, and restores the cursor; bash then redraws your prompt on its original row with the chosen command, or with what you had typed if you cancelled. The selected result soft-wraps at character boundaries across as many result lines as it needs, scrolling the list to keep it in view; if it wraps to more lines than fit, the first lines that fit are shown. Other results stay on one line and are truncated with `…` when they do not fit. Up and Down move by result, not by visual line.
 
 ## Matching rules
 

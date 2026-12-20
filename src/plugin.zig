@@ -1,7 +1,9 @@
 //! The fzhist hint plugin, a bash loadable builtin that draws the rest of the newest matching history line in dim text at the prompt.
 //!
-//! It assumes Linux on LP64 with glibc 2.34 or newer, where `dlsym` lives in libc and needs no `libdl`, bash 5.2 or 5.3 with readline 8.2 or 8.3 whose LP64 C struct layouts it mirrors by hand in `WordDesc`, `WordList`, `Builtin` and `HistEntry`, and a load that fails, naming the version it found, unless `rl_readline_version` reports 8.2 or 8.3.
-//! Reading `rl_point`, `rl_end` and `history_length` trusts readline's own in-process invariants instead of validating them, which is the one place in this file where data arriving from outside the plugin is taken on trust; the history walk stops at a null entry as well as at `history_length`, so a desynced length cannot walk past the array's terminator.
+//! It assumes Linux on LP64 with glibc 2.34 or newer, where `dlsym` lives in libc and needs no `libdl`, and bash 5.2 or 5.3 with readline 8.2 or 8.3, whose LP64 C struct layouts it mirrors by hand in `WordDesc`, `WordList`, `Builtin` and `HistEntry`; only readline's version is checked at load, so the bash-side layouts are assumed.
+//! A load under a readline whose `rl_readline_version` reports anything other than 8.2 or 8.3 fails, naming the version it found.
+//! `rl_point`, `rl_end` and `history_length` are read from readline's live state and checked as far as those values allow: `currentLine` returns null when `point <= 0` or `end < point`, `guards` clamps both non-negative, and the history walk stops at the array's null entry as well as at `history_length`, so a desynced length cannot walk past the terminator.
+//! What stays taken on trust is that `rl_line_buffer` holds the `rl_point` bytes readline reports there, which no check inside the process can verify.
 
 const std = @import("std");
 
@@ -16,7 +18,6 @@ comptime {
 /// `void *dlsym (void *handle, const char *name)`: resolves a readline symbol out of the shell that loaded the plugin, so the library links no readline symbol and every readline address arrives by name at load time.
 extern "c" fn dlsym(handle: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
 
-/// `ssize_t write (int fd, const void *buf, size_t count)`, which carries the one diagnostic a failed load writes to stderr.
 extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
 
 /// `size_t fwrite (const void *, size_t, size_t, FILE *)`: writing the hint through readline's own stream keeps it in the same buffered order as readline's redisplay.
@@ -27,8 +28,6 @@ extern "c" fn fflush(stream: *anyopaque) c_int;
 
 /// `char *getenv (const char *)`, read on every redisplay so the hint follows a `TERM` the shell changed.
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
-
-// The bash and readline ABI the plugin mirrors by hand.
 
 /// A word the bash parser hands to a builtin: the text plus the parser's `W_*` flags.
 const WordDesc = extern struct {
@@ -61,10 +60,8 @@ const HistEntry = extern struct {
 /// `RTLD_DEFAULT` as glibc defines it: the null handle makes `dlsym` search the symbols the shell and its dependencies already have.
 const rtld_default: ?*anyopaque = null;
 
-/// `void (*)(void)`, the shape `rl_redisplay_function` and `rl_deprep_term_function` declare.
 const VoidFn = *const fn () callconv(.c) void;
 
-/// `void (*)(int)`, the shape `rl_prep_term_function` declares.
 const IntFn = *const fn (c_int) callconv(.c) void;
 
 /// `rl_command_func_t`, the shape of every readline widget the plugin binds or calls.
@@ -74,19 +71,16 @@ const CommandFn = *const fn (c_int, c_int) callconv(.c) c_int;
 /// `emacs_standard_keymap`, `vi_insertion_keymap` and `vi_movement_keymap` are `KEYMAP_ENTRY_ARRAY` objects, so the address `dlsym` returns for each is the keymap itself, while `rl_executing_keymap` is a `Keymap` pointer variable, so its address is dereferenced.
 const Keymap = *const anyopaque;
 
-/// `rl_get_screen_size (int *rows, int *cols)`.
 const ScreenSizeFn = *const fn (*c_int, *c_int) callconv(.c) void;
 
 /// `history_list ()`, which returns a null-terminated array of entries, or null when the history list is empty.
 const HistoryListFn = *const fn () callconv(.c) ?[*]?*HistEntry;
 
-/// `rl_bind_keyseq_in_map (const char *keyseq, rl_command_func_t *function, Keymap map)`.
 const BindKeyseqFn = *const fn ([*:0]const u8, CommandFn, Keymap) callconv(.c) c_int;
 
 /// `rl_function_of_keyseq (const char *keyseq, Keymap map, int *type)`: the command a key sequence runs, and through `type` whether the entry holds a command at all.
 const FunctionOfKeyseqFn = *const fn ([*:0]const u8, Keymap, ?*c_int) callconv(.c) ?CommandFn;
 
-/// `rl_insert_text (const char *text)`.
 const InsertTextFn = *const fn ([*:0]const u8) callconv(.c) c_int;
 
 /// `char **(*)(const char *, int, int)`, the shape `rl_attempted_completion_function` declares; the match array it returns is forwarded to readline untouched, so only the pointer itself matters here.
@@ -123,7 +117,7 @@ const Raw = struct {
     rl_readline_version: *anyopaque,
 };
 
-/// The same symbols once they carry the types readline declares them with. A field named after a readline variable points at that variable, so the plugin reads and writes the live value; the rest are callable addresses.
+/// The same symbols once they carry the types readline declares them with: a field named after a readline variable points at that variable, so the plugin reads and writes the live value, and a field named after a readline function holds a callable address. The three keymap fields hold the keymap itself rather than a pointer to it, as `Keymap` describes.
 const Syms = struct {
     redisplay_function: *VoidFn,
     prep_term_function: *IntFn,
@@ -154,7 +148,7 @@ const Syms = struct {
     readline_version: *c_int,
 };
 
-/// The readline range this file mirrors, as `rl_readline_version` reports it: readline encodes 8.2 as `0x0802` and 8.3 as `0x0803`. A load accepts the shell's value only inside this range and refuses any other readline before the plugin touches readline state, so the layouts above and the `RL_STATE_*` bits that follow meet only a readline the mirrors were checked against. The range stops at the two releases the mirrors were copied from together: an 8.1 or older readline, and an 8.4, newer major or unknown one, is refused rather than assumed compatible.
+/// The readline range this file mirrors, as `rl_readline_version` reports it: readline encodes 8.2 as `0x0802` and 8.3 as `0x0803`, the two releases the mirrors were copied from together. A load accepts the shell's value only inside this range and refuses any other readline (8.1 or older, 8.4, a newer major, or an unknown value), naming the version it found, so the readline layouts above and the `RL_STATE_*` bits that follow meet only a readline the mirrors were checked against.
 const readline_version_min: c_int = 0x0802;
 const readline_version_max: c_int = 0x0803;
 
@@ -170,8 +164,6 @@ const rl_state_sighandler: c_ulong = 0x0008000;
 const rl_state_vimotion: c_ulong = 0x0100000;
 const rl_state_charsearch: c_ulong = 0x0800000;
 
-// The pure logic: what is hintable, what the ghost says, and how a redisplay may paint it. None of it touches readline, the environment or a stream.
-
 /// Only printable ASCII is hinted: a control byte or a multi-byte character would need display-width accounting the hint does not do, so it is left out of both the typed line and the candidates.
 /// This is deliberately stricter than `src/main.zig`'s `sanitize`/`displayWidth` policy, which neutralises control bytes and measures wide characters so the picker can show them: the hint paints inside the shell's own line, where it can afford neither, so the two files keep one policy each and share no module.
 fn classifyLine(s: []const u8) bool {
@@ -181,14 +173,14 @@ fn classifyLine(s: []const u8) bool {
     return true;
 }
 
-/// The tail `cand` adds to `line`, or null when `cand` is not strictly longer than `line` and does not start with it.
+/// The tail `cand` adds to `line`, or null unless `cand` is strictly longer than `line` and starts with it.
 fn ghostSuffix(line: []const u8, cand: [:0]const u8) ?[:0]const u8 {
     if (cand.len <= line.len) return null;
     if (!std.mem.startsWith(u8, cand, line)) return null;
     return cand[line.len..];
 }
 
-/// The escape vocabulary the hint draws with: `ghost_open` saves the cursor and dims, `ghost_close` restores the attribute and returns the cursor to the start of the hint, and `seq_erase` erases a previous hint from the cursor to the end of the row.
+/// The escape vocabulary the hint draws with: `ghost_open` saves the cursor and dims, `ghost_close` restores the attribute and returns the cursor to the start of the hint, and `seq_erase` erases a hint the previous redisplay left from the cursor to the end of the row.
 const ghost_open = "\x1b7\x1b[2m";
 const ghost_close = "\x1b[0m\x1b8";
 const seq_erase = "\x1b[K";
@@ -207,7 +199,7 @@ fn seqGhost(buf: []u8, suffix: []const u8, avail: usize) []const u8 {
     return buf[0 .. ghost_open.len + text.len + ghost_close.len];
 }
 
-/// The readline state that decides whether a ghost may be drawn, copied into a plain value so the guard table is testable without readline.
+/// The readline state that decides whether a hint may be drawn, copied into a plain value so the guard table is testable without readline.
 /// `prep_depth` counts nested `read -e` readline sessions, `horizontal_scroll` means readline has scrolled the line so the cursor column no longer matches what the prompt shows, and `line_printable` is `classifyLine` over the typed line.
 const Guards = struct {
     done: bool,
@@ -226,7 +218,7 @@ const Guards = struct {
     line_printable: bool,
 };
 
-/// Whether the prompt is in a state a ghost can be drawn in: the point sits at the end of a printable line, readline is idle, and the terminal is one the hint measures correctly.
+/// Whether the prompt is in a state a hint can be drawn in: the point sits at the end of a non-empty printable line, readline is idle, the outermost readline session is the one asking, and the terminal is one the hint measures correctly.
 fn ghostAllowed(g: Guards) bool {
     if (g.done) return false;
     if (g.end == 0 or g.point != g.end) return false;
@@ -247,7 +239,7 @@ fn boundedLine(text: [*:0]const u8, limit: usize) ?[:0]const u8 {
 }
 
 /// Walks `entries` as `history_list` stores them, oldest first, backwards so the newest entry that starts with `line` and is longer supplies the hint; a null entry ends the walk, and an entry readline holds without a line is skipped.
-/// A candidate is rejected on its length and prefix before `classifyLine` looks at a byte of it, so a keystroke that matches nothing classifies nothing, and the entry is read no further than `line.len + ghost_max_bytes + 1` bytes, the longest suffix a ghost can draw plus its sentinel.
+/// A candidate is rejected on its length and prefix before `classifyLine` looks at a byte of it, so a keystroke that matches nothing classifies nothing, and the entry is read no further than `line.len + ghost_max_bytes + 1` bytes, the longest suffix a hint can draw plus its sentinel.
 /// The suffix keeps the entry's own sentinel, so a widget can hand it straight back to readline without copying it.
 fn findHistoryGhost(line: []const u8, entries: []const ?*HistEntry) ?[:0]const u8 {
     const limit = line.len + ghost_max_bytes + 1;
@@ -264,7 +256,7 @@ fn findHistoryGhost(line: []const u8, entries: []const ?*HistEntry) ?[:0]const u
     return null;
 }
 
-/// The readline command a widget runs when no ghost is on the row and the plugin captured no command for the key it took over, named rather than addressed so the binding table holds no readline address.
+/// The readline command a widget runs when no hint is on the row and the plugin captured no command for the key it took over, named rather than addressed so the binding table holds no readline address.
 const ReadlineDefault = enum {
     forward_char,
     end_of_line,
@@ -272,28 +264,27 @@ const ReadlineDefault = enum {
     newline,
 };
 
-/// One key sequence the plugin takes over, with the widget it binds on it and readline's own command for that key.
 const Binding = struct {
     keyseq: [*:0]const u8,
     widget: CommandFn,
     default: ReadlineDefault,
 };
 
-/// The key sequences the widgets go on. Every sequence keeps the command it held before the plugin took it over while no ghost is on the row, so binding them adds nothing but the accept.
+/// The key sequences the widgets go on. Every sequence keeps the command it held before the plugin took it over while no hint is on the row, so binding them adds nothing but the accept.
 const bindings = [_]Binding{
     .{ .keyseq = "\x1b[C", .widget = &acceptForwardChar, .default = .forward_char }, // Right arrow.
     .{ .keyseq = "\x1bOC", .widget = &acceptForwardChar, .default = .forward_char }, // Right arrow in application cursor mode.
     .{ .keyseq = "\x1b[F", .widget = &acceptEndOfLine, .default = .end_of_line }, // End.
     .{ .keyseq = "\x1bOF", .widget = &acceptEndOfLine, .default = .end_of_line }, // End in application cursor mode.
-    .{ .keyseq = "\t", .widget = &acceptComplete, .default = .complete }, // `\C-i`.
-    .{ .keyseq = "\r", .widget = &submitLine, .default = .newline }, // `\C-m`.
-    .{ .keyseq = "\n", .widget = &submitLine, .default = .newline }, // `\C-j`.
+    .{ .keyseq = "\t", .widget = &acceptComplete, .default = .complete }, // Tab (`\C-i`).
+    .{ .keyseq = "\r", .widget = &submitLine, .default = .newline }, // Enter (`\C-m`).
+    .{ .keyseq = "\n", .widget = &submitLine, .default = .newline }, // Line feed (`\C-j`).
 };
 
 /// The number of keymaps the widgets go into: `bindingMaps` returns exactly this many, and `saved_bindings` holds one row per map, so a keymap added to either without the other does not compile.
 const keymap_count = 2;
 
-/// The keymaps the widgets go into: the emacs map for the default editing mode, and vi's insertion map so a vi-mode line accepts a ghost the same way.
+/// The emacs map for the default editing mode and vi's insertion map, so a vi-mode line accepts a hint the same way.
 fn bindingMaps(s: *const Syms) [keymap_count]Keymap {
     return .{ s.emacs_standard_keymap, s.vi_insertion_keymap };
 }
@@ -305,13 +296,13 @@ const keymap_isfunc: c_int = 0;
 const keymap_kind_unknown: c_int = -1;
 
 // The plugin's mutable global state. Each of these is shared by at least two of load, prep, deprep, unload and accept, and these invariants hold across all of them.
-// `syms` is resolved once by a successful load and never cleared, so a second load installs nothing twice and the widgets still have a table to read after an unload.
+// `syms` holds the table a successful load resolved until the process exits, so a second load installs nothing twice and the widgets still have a table to read after an unload; a load whose readline version check fails clears it again, so a refused shell keeps no table, and the test-only `resetHookState` clears it between fixtures.
 // `prep_depth` counts the readline sessions the prep wrapper is inside, so exactly one outermost prep installs the redisplay and completion hooks and the key bindings, and exactly one outermost deprep takes them out again.
 // `term_hooked` with `original_prep` and `original_deprep`, `saved_redisplay`, `saved_completion` with `completion_hooked`, and `saved_bindings` record only what the plugin itself displaced: each is set only while the plugin holds that slot and cleared only once the outermost deprep or the unload has put it back, so no prep can record the plugin's own widget as its predecessor.
 // A saved original slot that is null is a state these invariants forbid, and the wrappers read that slot before forwarding: with a null one they return early, so readline's own prep, deprep or redisplay is skipped rather than called through nothing.
 // `hook_written_over` records that a slot the plugin installed into holds another function now: the deprep path observes that but has no one to report it to, so the record outlives the saved pointers it was seen with and the unload warns on it as well.
-// `ghost_painted` is true while a ghost of this plugin is on the row and false once it is erased, so a key that arrives with no ghost leaves the line to readline.
-// `ghost_buf` is scratch for one redisplay's escape sequence: it is zeroed when the ghost leaves the row and when the session's hooks are restored, so no history text stays in the plugin's data once the hint is off screen.
+// `ghost_painted` is true while a hint of this plugin is on the row and false once it is erased, so a key that arrives with no hint leaves the line to readline.
+// `ghost_buf` is scratch for one redisplay's escape sequence: it is zeroed when the hint leaves the row and when the session's hooks are restored, so no history text stays in the plugin's data once the hint is off screen.
 var syms: ?Syms = null;
 var prep_depth: usize = 0;
 var term_hooked: bool = false;
@@ -327,8 +318,6 @@ var ghost_painted: bool = false;
 /// The longest suffix one redisplay draws, in bytes; only printable ASCII is hinted, so one byte is one column.
 const ghost_max_bytes: usize = 512;
 var ghost_buf: [ghost_max_bytes + ghost_open.len + ghost_close.len]u8 = undefined;
-
-// Diagnostics and symbol resolution: the one line a failed load writes to stderr, and turning the addresses `dlsym` returns into the typed table the plugin reads.
 
 /// Writes `bytes` to the shell's stderr; when the diagnostic itself cannot be written there is nowhere left to report it.
 /// A `write` that reports no progress ends the attempt, so a descriptor that accepts nothing cannot spin this loop forever.
@@ -347,7 +336,7 @@ fn writeStderr(bytes: []const u8) void {
     }
 }
 
-/// Writes the one line naming the symbol the shell does not export, so a failed `enable -f` says which readline the plugin cannot work with.
+/// Writes the one line naming the symbol the shell does not export, so a failed `enable -f` says which readline symbol the plugin could not resolve.
 fn reportMissing(name: []const u8) void {
     writeStderr("fzhist_hint: missing readline symbol ");
     writeStderr(name);
@@ -471,12 +460,12 @@ fn writeOut(s: *const Syms, bytes: []const u8) void {
     _ = fflush(stream);
 }
 
-/// Zeroes the buffer the last hint was drawn into, so no history text stays in the plugin's data once the hint is off the row; the store is volatile so no later redisplay can optimise the clear away.
+/// Zeroes the buffer the last hint was drawn into; `std.crypto.secureZero` zeroes through a `volatile` slice, so no later redisplay can optimise the clear away.
 fn clearGhostBuf() void {
     std.crypto.secureZero(u8, &ghost_buf);
 }
 
-/// Erases the ghost the previous redisplay painted, from the cursor that `ghost_close` left at the start of the ghost text to the end of the row, and clears the buffer the hint was drawn into. A nested readline session never owns the row the ghost was painted on, so it leaves the record for the outermost session.
+/// Erases the hint the previous redisplay painted, from the cursor that `ghost_close` left at the start of the hint text to the end of the row, and clears the buffer the hint was drawn into. A nested readline session never owns the row the hint was painted on, so it leaves the record for the outermost session.
 fn eraseGhost(s: *const Syms) void {
     if (!ghost_painted or prep_depth != 1) return;
     ghost_painted = false;
@@ -484,7 +473,7 @@ fn eraseGhost(s: *const Syms) void {
     writeOut(s, seq_erase);
 }
 
-/// Paints the ghost when the guards allow one, history has a match and the columns left on the row can hold part of it; the columns are counted from `_rl_last_c_pos`, the column readline has just left the cursor in.
+/// Paints the hint when the guards allow one, history has a match and the columns left on the row can hold part of it; the columns are counted from `_rl_last_c_pos`, the column readline has just left the cursor in.
 fn drawGhost(s: *const Syms, term_dumb: bool) void {
     const line = currentLine(s) orelse return;
     if (!ghostAllowed(guards(s, line, term_dumb, prep_depth))) return;
@@ -500,8 +489,8 @@ fn drawGhost(s: *const Syms, term_dumb: bool) void {
     ghost_painted = true;
 }
 
-/// The ghost a widget accepts: the suffix the line as it stands now extends to, or null when no ghost is on the row.
-/// It is recomputed from the buffer and the guard table rather than trusted from the bytes painted last, so a key that arrives while the row holds a ghost still accepts only what history matches and the guards allow.
+/// The hint a widget accepts: the suffix the line as it stands now extends to, or null when no hint is on the row.
+/// It is recomputed from the buffer and the guard table rather than trusted from the bytes painted last, so a key that arrives while the row holds a hint still accepts only what history matches and the guards allow.
 fn visibleGhost(s: *const Syms, term_dumb: bool) ?[:0]const u8 {
     if (!ghost_painted) return null;
     const line = currentLine(s) orelse return null;
@@ -509,7 +498,7 @@ fn visibleGhost(s: *const Syms, term_dumb: bool) ?[:0]const u8 {
     return historyGhost(s, line);
 }
 
-/// The command a key runs when no ghost is on the row: the one `installKeyBindings` displaced for the key the widget holds in the keymap readline is executing, so a key the user bound to another readline function keeps that function while the plugin is loaded, or readline's own command for the key when the plugin captured none.
+/// The command a key runs when no hint is on the row: the one `installKeyBindings` displaced for the key the widget holds in the keymap readline is executing, so a key the user bound to another readline function keeps that function while the plugin is loaded, or readline's own command for the key when the plugin captured none.
 fn keyFallback(s: *const Syms, widget: CommandFn, default: ReadlineDefault) CommandFn {
     const executing = s.executing_keymap.*;
     for (bindingMaps(s), 0..) |map, map_index| {
@@ -527,8 +516,8 @@ fn keyFallback(s: *const Syms, widget: CommandFn, default: ReadlineDefault) Comm
     };
 }
 
-/// Accepts the ghost on the row: the dim text comes off the row, the rest of the matched history entry goes into the line at the point, and the point ends at the end of the line, which is the whole entry because a ghost is only drawn at the end of the line.
-/// With no ghost on the row `fallback` runs, so the key keeps the command it held before the plugin took it over.
+/// Accepts the hint on the row: the dim text comes off the row, the rest of the matched history entry goes into the line at the point, and the point ends at the end of the line, which is the whole entry because a hint is only drawn at the end of the line.
+/// With no hint on the row `fallback` runs, so the key keeps the command it held before the plugin took it over.
 fn acceptOr(s: *const Syms, fallback: CommandFn, count: c_int, key: c_int, term_dumb: bool) c_int {
     const suffix = visibleGhost(s, term_dumb) orelse return fallback(count, key);
     eraseGhost(s);
@@ -537,32 +526,30 @@ fn acceptOr(s: *const Syms, fallback: CommandFn, count: c_int, key: c_int, term_
     return status;
 }
 
-/// Right arrow: accepts the ghost on the row, and with none moves the point one character right through the command the key held before the plugin took it over, readline's `rl_forward_char` by default.
+/// Right arrow: the fallback moves the point one character right.
 fn acceptForwardChar(count: c_int, key: c_int) callconv(.c) c_int {
     const s = if (syms) |*v| v else return 0;
     return acceptOr(s, keyFallback(s, &acceptForwardChar, .forward_char), count, key, terminalDumb());
 }
 
-/// End: accepts the ghost on the row, and with none moves the point to the end of the line through the command the key held before the plugin took it over, readline's `rl_end_of_line` by default.
+/// End: the fallback moves the point to the end of the line.
 fn acceptEndOfLine(count: c_int, key: c_int) callconv(.c) c_int {
     const s = if (syms) |*v| v else return 0;
     return acceptOr(s, keyFallback(s, &acceptEndOfLine, .end_of_line), count, key, terminalDumb());
 }
 
-/// Tab: accepts the ghost on the row, and with none runs the command the key held before the plugin took it over, readline's `rl_complete` by default, so completion keeps working on a line with no hint.
+/// Tab: the fallback completes, so completion keeps working on a line with no hint.
 fn acceptComplete(count: c_int, key: c_int) callconv(.c) c_int {
     const s = if (syms) |*v| v else return 0;
     return acceptOr(s, keyFallback(s, &acceptComplete, .complete), count, key, terminalDumb());
 }
 
-/// Enter: erases the ghost off the row before readline submits, so the dim text is not left behind on the command line, and never accepts: the line runs as typed, submitted by the command the key held before the plugin took it over, readline's `rl_newline` by default.
+/// Enter: clears the hint off the row before readline submits, so the dim text is not left behind on the command line, and never accepts: the line runs as typed.
 fn submitLine(count: c_int, key: c_int) callconv(.c) c_int {
     const s = if (syms) |*v| v else return 0;
     eraseGhost(s);
     return keyFallback(s, &submitLine, .newline)(count, key);
 }
-
-// Hook glue: the wrappers the plugin puts in readline's prep, deprep, redisplay and completion slots and the key bindings it takes over, with the state machine that installs and restores each of them.
 
 /// Binds `binding.widget` over `binding.keyseq` in `map` and returns the command that was there.
 /// A key sequence readline holds as a macro or as another keymap has no command to fall back to, and one readline has not bound has nothing to restore, so both are left as readline has them.
@@ -574,7 +561,6 @@ fn replaceBinding(s: *const Syms, map: Keymap, binding: Binding) ?CommandFn {
     return previous;
 }
 
-/// Binds every widget in both keymaps.
 /// A binding the plugin already holds is left alone, so a prep that repeats cannot record the plugin's own widget as its predecessor.
 fn installKeyBindings(s: *const Syms) void {
     for (bindingMaps(s), 0..) |map, map_index| {
@@ -585,7 +571,6 @@ fn installKeyBindings(s: *const Syms) void {
     }
 }
 
-/// Puts back every command `installKeyBindings` replaced.
 /// A key the user rebound while the plugin held it keeps the binding they gave it.
 fn restoreKeyBindings(s: *const Syms) void {
     for (bindingMaps(s), 0..) |map, map_index| {
@@ -598,7 +583,7 @@ fn restoreKeyBindings(s: *const Syms) void {
     }
 }
 
-/// `rl_redisplay_function` while the plugin owns the redisplay: erase the ghost the previous redisplay painted, let readline draw the line and place the cursor, then paint the ghost for the line as it now stands.
+/// `rl_redisplay_function` while the plugin owns the redisplay: erase the hint the previous redisplay painted, let readline draw the line and place the cursor, then paint the hint for the line as it now stands.
 /// Readline calls the hook from its own signal handler, such as SIGWINCH on a resize, with `RL_STATE_SIGHANDLER` set; the plugin writes nothing there and only readline's own redraw runs, since stdio is not async-signal-safe.
 fn ourRedisplay() callconv(.c) void {
     const s = if (syms) |*v| v else return;
@@ -633,7 +618,7 @@ fn ourPrep(meta_flag: c_int) callconv(.c) void {
     ghost_painted = false;
 }
 
-/// `rl_deprep_term_function`: readline is giving the terminal back. The outermost deprep puts back the key bindings and the pointers the outermost prep displaced and forgets the ghost, since nothing of the redisplay that painted it runs again.
+/// `rl_deprep_term_function`: readline is giving the terminal back. The outermost deprep puts back the key bindings and the pointers the outermost prep displaced and forgets the hint, since nothing of the redisplay that painted it runs again.
 fn ourDeprep() callconv(.c) void {
     const s = if (syms) |*v| v else return;
     const original = original_deprep orelse return;
@@ -642,7 +627,7 @@ fn ourDeprep() callconv(.c) void {
     if (prep_depth == 0) _ = restoreSessionHooks(s);
 }
 
-/// `rl_attempted_completion_function` while the plugin owns the redisplay: a completion listing is about to be written, so the ghost row is cleared before the shell's own completion function runs, and readline's default filename completion stands in when the shell installed none.
+/// `rl_attempted_completion_function` while the plugin owns the completion hook: a completion listing is about to be written, so the hint row is cleared before the shell's own completion function runs. Returns what the shell's own completion function returns, or null when the shell installed none, which tells readline to use its own default filename completion.
 fn ourAttemptedCompletion(text: [*:0]const u8, start: c_int, end: c_int) callconv(.c) ?*anyopaque {
     const s = if (syms) |*v| v else return null;
     eraseGhost(s);
@@ -650,8 +635,8 @@ fn ourAttemptedCompletion(text: [*:0]const u8, start: c_int, end: c_int) callcon
     return original(text, start, end);
 }
 
-/// Restores the redisplay and completion pointers and the key bindings the outermost prep replaced and forgets the ghost, so nothing of the plugin is reachable once readline has let go of the terminal.
-/// The ghost record is cleared without erasing the row because the deprep path reaches here after readline has already given the terminal back, where an erase sequence would be written to a terminal the shell has taken over.
+/// Restores the redisplay and completion pointers and the key bindings the outermost prep replaced and forgets the hint, so readline's own redisplay, completion function and key commands are back in those slots; the prep and deprep wrappers stay installed here, and `restoreTermHooks` is what takes them out on unload.
+/// The hint record is cleared without erasing the row because the deprep path reaches here after readline has already given the terminal back, where an erase sequence would be written to a terminal the shell has taken over.
 /// Returns whether a slot the plugin wrote into holds some other function now: the plugin's own hook is then still reachable from that function, so unloading the library would leave it calling into freed code. `fzhist_hint_builtin_unload` reports that, and `hook_written_over` keeps the case for it when the deprep path, which has no one to report it to, saw it first.
 fn restoreSessionHooks(s: *Syms) bool {
     var stuck = false;
@@ -718,8 +703,6 @@ fn restoreTermHooks(s: *Syms) bool {
     prep_depth = 0;
     return restoreSessionHooks(s) or stuck;
 }
-
-// The library's public surface: the `fzhist_hint` builtin bash looks up, and the two entry points it calls through `dlopen` and `enable -f`.
 
 fn trapPanic(msg: []const u8, first_trace_addr: ?usize) noreturn {
     _ = msg;
@@ -807,7 +790,7 @@ test "the suffix is the tail of a longer candidate that starts with the line" {
     try std.testing.expect(ghostSuffix("LS", "ls -la") == null);
 }
 
-test "the ghost sequence dims the clipped suffix between a cursor save and restore" {
+test "the hint sequence dims the clipped suffix between a cursor save and restore" {
     var buf: [32]u8 = undefined;
 
     try std.testing.expectEqualStrings("\x1b7\x1b[2m -la\x1b[0m\x1b8", seqGhost(&buf, " -la", 10));
@@ -827,7 +810,7 @@ test "the ghost sequence dims the clipped suffix between a cursor save and resto
     try std.testing.expectEqual(@as(usize, 0), seqGhost(&too_short, " -la", 10).len);
 }
 
-/// The readline state that allows a ghost, with one input changed by each denial case below.
+/// The readline state that allows a hint, with one input changed by each denial case below.
 fn allowAll() Guards {
     return .{
         .done = false,
@@ -847,7 +830,7 @@ fn allowAll() Guards {
     };
 }
 
-test "a ghost needs the point at the end of a printable line and an idle prompt" {
+test "a hint needs the point at the end of a printable line and an idle prompt" {
     try std.testing.expect(ghostAllowed(allowAll()));
 
     var g = allowAll();
@@ -1063,15 +1046,15 @@ test "history entries are walked newest first and a null entry ends the walk" {
     try std.testing.expectEqual(@as(usize, 0), historyEntries(&desynced, -1).len);
 }
 
-test "a history entry is read no further than the bytes a ghost can draw from" {
-    // A sentinel just past the bound is never reached, so the entry is passed over instead of scanned to its end: the suffix it holds is longer than a ghost can draw.
+test "a history entry is read no further than the bytes a hint can draw from" {
+    // A sentinel just past the bound is never reached, so the entry is passed over instead of scanned to its end: the suffix it holds is longer than a hint can draw.
     var too_long: [ghost_max_bytes + 3]u8 = @splat('a');
     too_long[ghost_max_bytes + 2] = 0;
     var too_long_entry = HistEntry{ .line = too_long[0 .. ghost_max_bytes + 2 :0], .timestamp = null, .data = null };
     const only_too_long = [_]?*HistEntry{&too_long_entry};
     try std.testing.expect(findHistoryGhost("a", &only_too_long) == null);
 
-    // One byte shorter puts the sentinel inside the bound and the suffix is the longest one a ghost draws.
+    // One byte shorter puts the sentinel inside the bound and the suffix is the longest one a hint draws.
     var fits: [ghost_max_bytes + 2]u8 = @splat('a');
     fits[ghost_max_bytes + 1] = 0;
     var fits_entry = HistEntry{ .line = fits[0 .. ghost_max_bytes + 1 :0], .timestamp = null, .data = null };
@@ -1102,7 +1085,7 @@ fn fakeInsertText(text: [*:0]const u8) callconv(.c) c_int {
     return 0;
 }
 
-/// Stands in for the readline command a key keeps when no ghost is on the row; `fake_fallbacks` counts the calls and the return value shows the caller the fallback ran.
+/// Stands in for the readline command a key keeps when no hint is on the row; `fake_fallbacks` counts the calls and the return value shows the caller the fallback ran.
 var fake_fallbacks: usize = 0;
 
 fn fakeFallback(count: c_int, key: c_int) callconv(.c) c_int {
@@ -1119,7 +1102,7 @@ fn fakeHistoryList() callconv(.c) ?[*]?*HistEntry {
     return &fake_history;
 }
 
-test "a key with a ghost inserts the rest of the history line and a key without one runs its own command" {
+test "a key with a hint inserts the rest of the history line and a key without one runs its own command" {
     var line = "echo he".*;
     var buffer: ?[*:0]u8 = &line;
     var entry_text = "echo hello world".*;
@@ -1157,12 +1140,12 @@ test "a key with a ghost inserts the rest of the history line and a key without 
         prep_depth = 0;
     }
 
-    // No ghost on the row: the key runs readline's own command and the line is left alone.
+    // No hint on the row: the key runs readline's own command and the line is left alone.
     try std.testing.expectEqual(@as(c_int, 42), acceptOr(&s, &fakeFallback, 1, 'C', false));
     try std.testing.expectEqual(@as(usize, 1), fake_fallbacks);
     try std.testing.expectEqual(@as(usize, 0), fake_inserted_len);
 
-    // A ghost on the row: the line grows by the rest of the history entry, the point ends after it and the ghost record is cleared.
+    // A hint on the row: the line grows by the rest of the history entry, the point ends after it and the hint record is cleared.
     ghost_painted = true;
     try std.testing.expectEqual(@as(c_int, 0), acceptOr(&s, &fakeFallback, 1, 'C', false));
     try std.testing.expectEqual(@as(usize, 1), fake_fallbacks);
@@ -1180,7 +1163,7 @@ test "a process that exports no readline symbol fails the load instead of half-l
     try std.testing.expect(syms == null);
 }
 
-test "a shell whose readline is outside 8.2 to 8.3 fails the load before the plugin touches readline" {
+test "a shell whose readline is outside 8.2 to 8.3 fails the load and one inside the range loads and installs the wrappers" {
     resetHookState();
     defer resetHookState();
 
@@ -1211,8 +1194,6 @@ test "a shell whose readline is outside 8.2 to 8.3 fails the load before the plu
         try std.testing.expect(fake_deprep_slot == &ourDeprep);
     }
 }
-
-// The hook state machine against a fake readline: the slots the plugin writes into are plain variables here, so a test can see exactly what the shell would be left holding.
 
 /// Stands in for the command a key runs before the plugin binds its widget over it.
 fn fakeBoundWidget(count: c_int, key: c_int) callconv(.c) c_int {
@@ -1276,7 +1257,6 @@ const fake_vi_movement_map: Keymap = @ptrFromInt(0x3000);
 const keymap_iskmap: c_int = 1;
 const keymap_ismacr: c_int = 2;
 
-/// One entry of the fake readline keymap: the key sequence, the map it is bound in, the command it holds and the type readline reports for it.
 const FakeKey = struct {
     keyseq: [*:0]const u8,
     map: Keymap,
@@ -1377,7 +1357,7 @@ fn loadFakePlugin() *Syms {
     return s;
 }
 
-test "a repeated prep keeps the pointers it saved and a nested deprep pair leaves the depth balanced" {
+test "a repeated prep keeps the pointers it saved and two depreps unwind the depth and restore them" {
     resetHookState();
     defer resetHookState();
     _ = loadFakePlugin();
@@ -1489,7 +1469,7 @@ test "a binding round trip puts the original commands back and leaves a macro or
     }
 }
 
-test "a key with no ghost runs the command the plugin displaced over readline's default" {
+test "a key with no hint runs the command the plugin displaced over readline's default" {
     resetHookState();
     defer resetHookState();
     const s = loadFakePlugin();
@@ -1586,7 +1566,7 @@ test "a readline slot another party has written over is left alone and the resto
     try std.testing.expect(fake_deprep_slot == &fakeDeprepOriginal);
 }
 
-test "the redisplay hook leaves the ghost alone while readline runs it from a signal handler" {
+test "the redisplay hook leaves the hint alone while readline runs it from a signal handler" {
     resetHookState();
     defer resetHookState();
     const s = loadFakePlugin();
@@ -1604,7 +1584,7 @@ test "the redisplay hook leaves the ghost alone while readline runs it from a si
     fake_prep_slot(0);
     try std.testing.expect(fake_redisplay_slot == &ourRedisplay);
 
-    // Readline calls the hook from its signal handler on a resize: only readline's own redraw runs, and the ghost record and scratch buffer stay untouched.
+    // Readline calls the hook from its signal handler on a resize: only readline's own redraw runs, and the hint record and scratch buffer stay untouched.
     @memset(&ghost_buf, 'a');
     ghost_painted = true;
     state = rl_state_sighandler;
@@ -1613,7 +1593,7 @@ test "the redisplay hook leaves the ghost alone while readline runs it from a si
     try std.testing.expect(ghost_painted);
     try std.testing.expectEqual(@as(u8, 'a'), ghost_buf[0]);
 
-    // The normal redisplay erases the ghost and clears the scratch buffer before readline redraws.
+    // The normal redisplay erases the hint and clears the scratch buffer before readline redraws.
     state = 0;
     fake_redisplay_slot();
     try std.testing.expectEqual(@as(usize, 2), fake_redisplay_calls);
@@ -1621,7 +1601,7 @@ test "the redisplay hook leaves the ghost alone while readline runs it from a si
     try std.testing.expectEqual(@as(u8, 0), ghost_buf[0]);
 }
 
-test "the ghost scratch buffer holds no history text once the hint is off the row" {
+test "the hint scratch buffer is all zeroes after an erase and after the session's hooks are restored" {
     resetHookState();
     defer resetHookState();
     const s = loadFakePlugin();

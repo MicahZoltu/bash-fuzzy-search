@@ -81,6 +81,32 @@ The picker opens at most 10 rows (fewer if the terminal is shorter): one search 
 
 A history line matches only if every character you typed appears in it, in the same order (a subsequence). Extra characters in the line are allowed anywhere, but nothing you typed may be missing or out of order, and there is no spell correction or swapping of letters. Results are ranked by how tightly the typed letters fit: fewest unmatched characters before and between the matched letters first, then the shorter line, then the most recent command. Matching is case-sensitive; if the query is lowercase and nothing matches exactly, fzhist tries once more ignoring case. When reading history, leading `history`-style line numbers are stripped, blank lines are skipped, and duplicate commands are kept once at their most recent position. With an empty search box, the most recent commands are shown newest first.
 
+## Prefix hints in bash
+
+`zig build` also produces `zig-out/lib/libfzhist_hint.so`, a bash builtin that draws a hint while you type. Loading it needs a bash built with loadable builtins that exports readline's symbols, which the packages on Debian, Ubuntu, Fedora, Arch, and RHEL do; check yours, then copy the library next to `fzhist`:
+
+```bash
+nm -D "$(command -v bash)" | grep rl_redisplay_function
+sudo cp zig-out/lib/libfzhist_hint.so /usr/local/lib/libfzhist_hint.so
+```
+
+Add this line to the end of `~/.bashrc`:
+
+```bash
+# --- fzhist: as-you-type history hint ---
+enable -f /usr/local/lib/libfzhist_hint.so fzhist_hint
+```
+
+Reload your shell configuration (or open a new terminal):
+
+```bash
+source ~/.bashrc
+```
+
+After each keystroke the newest history line that starts with what you have typed is drawn in dim text right after the cursor on the same row, cut at the right margin. Right, End, and Tab accept the hint; with no hint on screen they act as usual, so Tab still completes file names. Enter clears the hint before running the line.
+
+The hint stays off while incremental search, a completion listing, vi movement, or horizontal scrolling is active, and it is not drawn on a row with no room left. It appears with the cursor at the end of the line, when the typed text and the matching line are printable ASCII, in emacs mode, and in vi insert mode where an accept key takes effect on the next keystroke. It matches the start of a history line rather than the fuzzy ranking under [Matching rules](#matching-rules), and it stays on the prompt's own row instead of wrapping or using a second line; `read -e` prompts show it too. When bash does not export a symbol the plugin needs, loading prints a line naming it and the hint stays off with your shell untouched. `enable -d fzhist_hint` turns the hint off until the next prompt, and re-sourcing `~/.bashrc` warns that the dynamic builtin is already loaded.
+
 ## More options
 
 ```bash

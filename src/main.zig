@@ -806,7 +806,7 @@ fn readKey(fd: posix.fd_t) !Key {
     }
 }
 
-fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry, initial_query: []const u8) !?[]const u8 {
+fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) !?[]const u8 {
     const tty = posix.openat(posix.AT.FDCWD, "/dev/tty", .{ .ACCMODE = .RDWR }, 0) catch return error.NoTerminal;
     const orig = posix.tcgetattr(tty) catch {
         _ = posix.system.close(tty);
@@ -841,7 +841,6 @@ fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry, initial_query:
 
     var query = std.ArrayList(u8).empty;
     defer query.deinit(gpa);
-    try query.appendSlice(gpa, initial_query);
     var matches = std.ArrayList(Match).empty;
     defer matches.deinit(gpa);
     var sel: usize = 0;
@@ -907,25 +906,6 @@ fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry, initial_query:
     }
 }
 
-fn runDump(gpa: std.mem.Allocator, entries: []const Entry, query: []const u8) !void {
-    const matches = try computeMatches(gpa, entries, query);
-    defer gpa.free(matches);
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(gpa);
-    for (matches) |m| {
-        out.clearRetainingCapacity();
-        try renderRow(gpa, &out, entries[m.index].text, .{
-            .query = query,
-            .fold = m.fold,
-            .selected = false,
-            .prefix = "",
-            .max_width = null,
-        });
-        try out.append(gpa, '\n');
-        try writeAll(posix.STDOUT_FILENO, out.items);
-    }
-}
-
 const max_input_bytes: usize = 64 * 1024 * 1024;
 
 /// Reads `fd` to end of file, refusing input larger than `max_bytes`.
@@ -942,99 +922,21 @@ fn readAllBounded(gpa: std.mem.Allocator, fd: posix.fd_t, max_bytes: usize) ![]u
     return list.toOwnedSlice(gpa);
 }
 
-fn readInput(gpa: std.mem.Allocator, file: ?[]const u8) ![]u8 {
-    var fd: posix.fd_t = posix.STDIN_FILENO;
-    var close_fd = false;
-    if (file) |path| {
-        fd = posix.openat(posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY }, 0) catch return error.OpenFailed;
-        close_fd = true;
-    } else {
-        if (posix.tcgetattr(posix.STDIN_FILENO)) |_| {
-            return error.IsTerminal;
-        } else |_| {}
-    }
-    defer if (close_fd) {
-        _ = posix.system.close(fd);
-    };
+/// Reads history from standard input. A terminal on standard input carries no piped history, so it is refused instead of blocking.
+fn readInput(gpa: std.mem.Allocator) ![]u8 {
+    if (posix.tcgetattr(posix.STDIN_FILENO)) |_| {
+        return error.IsTerminal;
+    } else |_| {}
 
-    return readAllBounded(gpa, fd, max_input_bytes);
+    return readAllBounded(gpa, posix.STDIN_FILENO, max_input_bytes);
 }
 
-fn printUsage() !void {
-    try writeAll(posix.STDOUT_FILENO,
-        \\Usage:
-        \\  history | fzhist [--query TEXT]       interactive fuzzy history picker
-        \\  fzhist [--query TEXT] FILE            pick from a file of history lines
-        \\  fzhist --dump [QUERY] [FILE]          print ranked, highlighted matches and exit
-        \\  fzhist --dump --query TEXT [FILE]     dump matches for TEXT
-        \\
-        \\Options:
-        \\  --query TEXT   start with TEXT in the search box
-        \\
-        \\Keys: type to edit the query, Backspace deletes a character, Ctrl-Backspace or Alt-Backspace deletes a word, Up/Down select, Enter picks, Esc or Ctrl-C cancels.
-        \\The picker opens a box of at most 10 rows below the prompt (fewer if the terminal is shorter), scrolling the screen if it must, and soft-wraps the selected command. On exit it erases only the box's rows, leaving earlier output intact.
-        \\
-    );
-}
-
-pub fn main(init: std.process.Init.Minimal) !void {
+pub fn main() !void {
     const gpa = std.heap.smp_allocator;
 
-    var dump = false;
-    var query: []const u8 = "";
-    var query_set = false;
-    var pos_count: usize = 0;
-    var pos: [2][]const u8 = undefined;
-    var it = init.args.iterate();
-    _ = it.next();
-    while (it.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--dump")) {
-            dump = true;
-        } else if (std.mem.eql(u8, arg, "--query")) {
-            query = it.next() orelse {
-                writeAll(posix.STDERR_FILENO, "fzhist: --query needs a value\n") catch {};
-                std.process.exit(2);
-            };
-            query_set = true;
-        } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            printUsage() catch {};
-            std.process.exit(0);
-        } else if (arg.len > 1 and arg[0] == '-') {
-            writeAll(posix.STDERR_FILENO, "fzhist: unknown option\n") catch {};
-            std.process.exit(2);
-        } else if (pos_count < pos.len) {
-            pos[pos_count] = arg;
-            pos_count += 1;
-        } else {
-            writeAll(posix.STDERR_FILENO, "fzhist: too many arguments\n") catch {};
-            std.process.exit(2);
-        }
-    }
-
-    var history_file: ?[]const u8 = null;
-    if (dump) {
-        if (query_set) {
-            if (pos_count > 1) {
-                writeAll(posix.STDERR_FILENO, "fzhist: too many arguments\n") catch {};
-                std.process.exit(2);
-            }
-            if (pos_count == 1) history_file = pos[0];
-        } else {
-            if (pos_count >= 1) query = pos[0];
-            if (pos_count >= 2) history_file = pos[1];
-        }
-    } else {
-        if (pos_count > 1) {
-            writeAll(posix.STDERR_FILENO, "fzhist: too many arguments\n") catch {};
-            std.process.exit(2);
-        }
-        if (pos_count == 1) history_file = pos[0];
-    }
-
-    const input = readInput(gpa, history_file) catch |err| {
+    const input = readInput(gpa) catch |err| {
         const msg = switch (err) {
-            error.IsTerminal => "fzhist: no history on stdin; pipe history (e.g. history | fzhist) or pass a file\n",
-            error.OpenFailed => "fzhist: cannot open history file\n",
+            error.IsTerminal => "fzhist: no history on stdin; pipe history (e.g. history | fzhist)\n",
             else => "fzhist: cannot read history\n",
         };
         writeAll(posix.STDERR_FILENO, msg) catch {};
@@ -1053,15 +955,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         std.process.exit(1);
     }
 
-    if (dump) {
-        runDump(gpa, entries, query) catch {
-            writeAll(posix.STDERR_FILENO, "fzhist: dump failed\n") catch {};
-            std.process.exit(1);
-        };
-        return;
-    }
-
-    const chosen = runInteractive(gpa, entries, query) catch |err| {
+    const chosen = runInteractive(gpa, entries) catch |err| {
         const msg = switch (err) {
             error.NoTerminal => "fzhist: cannot open /dev/tty; run this from a terminal\n",
             else => "fzhist: terminal error\n",

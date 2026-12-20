@@ -93,6 +93,8 @@ nm -D zig-out/lib/libfzhist_hint.so | grep fzhist_hint
 sudo cp zig-out/lib/libfzhist_hint.so /usr/local/lib/libfzhist_hint.so
 ```
 
+The installed library must be owned by root and not writable by other users, since loading it runs its code in every shell that enables it.
+
 Add this line to the end of `~/.bashrc`:
 
 ```bash
@@ -102,9 +104,13 @@ enable -f /usr/local/lib/libfzhist_hint.so fzhist_hint
 
 Reload your shell configuration as [described above](#replace-bashs-ctrl-r).
 
-After each keystroke the newest history line that starts with what you have typed is drawn in dim text right after the cursor on the same row, cut at the right margin. The hint appears once at least one character is typed; an empty line is not hinted. Right, End, and Tab accept the hint; with no hint on screen they act as usual, so Tab still completes file names. Enter clears the hint before running the line.
+After each keystroke the newest history line that starts with what you have typed is drawn in dim text right after the cursor on the same row, cut at the right margin. The hint appears once at least one character is typed; an empty line is not hinted. Right, End, and Tab accept the hint; with no hint on screen they run the command the key had before the plugin was loaded, readline's own default or a binding of your own, so Tab still completes file names. Enter clears the hint before running the line, unless readline holds the Enter key sequence as a macro or as another keymap: the plugin binds over neither, so the sequence keeps what readline gave it and the plugin does not clear the hint there.
 
-The hint stays off while incremental search, a completion listing, vi movement, or horizontal scrolling is active, and it is not drawn on a row with no room left. It appears with the cursor at the end of the line, when the typed text and the matching line are printable ASCII, in emacs mode or in vi insert mode; the vi movement keymap suppresses it. It matches the start of a history line rather than the fuzzy ranking under [Matching rules](#matching-rules), and it stays on the prompt's own row instead of wrapping or using a second line; a `read -e` started from the shell shows it too, though a `read -e` nested inside a live prompt does not. When bash does not export a symbol the plugin needs, loading prints a line naming it and the hint stays off with your shell untouched, and a readline other than 8.2 or 8.3 fails the load the same way, naming the version it found. `enable -d fzhist_hint` puts back the readline hooks the plugin replaced and leaves nothing that reinstalls them at the next prompt, so the hint stays off until `enable -f` loads the library again — re-sourcing `~/.bashrc` does that. Re-sourcing it while the builtin is still loaded warns that the dynamic builtin is already loaded.
+The hint stays off while incremental search, a completion listing, vi movement, or horizontal scrolling is active, and it is not drawn on a row with no room left. It appears with the cursor at the end of the line, when the typed text and the matching line are printable ASCII, in emacs mode or in vi insert mode; the vi movement keymap suppresses it. It matches the start of a history line rather than the fuzzy ranking under [Matching rules](#matching-rules), and it stays on the prompt's own row instead of wrapping or using a second line; a `read -e` started from the shell shows it too, though a `read -e` nested inside a live prompt does not. When bash does not export a symbol the plugin needs, loading prints a line naming it and the hint stays off with your shell untouched, and a readline other than 8.2 or 8.3 fails the load the same way, naming the version it found. `enable -d fzhist_hint` puts back the readline hooks the plugin replaced and leaves nothing that reinstalls them at the next prompt, so the hint stays off until `enable -f` loads the library again — re-sourcing `~/.bashrc` does that. Re-sourcing it while the builtin is still loaded warns that the dynamic builtin is already loaded. If another plugin has wrapped one of the readline hooks the plugin installs, `enable -d` leaves that wrapper where it is and warns on stderr, because the wrapper still calls into the library the shell is about to unload; exit that shell instead of unloading the plugin there.
+
+## Hints reveal history on screen
+
+Because the hint redraws the matching history entry on screen as you type its prefix, anything previously typed into history — including a secret in a command line — can become visible again, and enters any terminal recording, scrollback, or shared-session view.
 
 ## More options
 

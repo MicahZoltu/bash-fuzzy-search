@@ -574,6 +574,7 @@ fn acceptEndOfLine(count: c_int, key: c_int) callconv(.c) c_int {
 fn acceptComplete(count: c_int, key: c_int) callconv(.c) c_int {
     const s = if (syms) |*v| v else return 0;
     const fallback = keyFallback(s, .complete);
+    // The write lands before `acceptOr` runs, so a Tab that accepts a hint instead leaves a completion command in the slot; that reaches nothing, because readline writes the command it dispatches into `rl_last_func` on the next key and an accept clears `last_tab_command`, so no later Tab reads the value.
     if (s.last_func.* == &acceptComplete and last_tab_command == fallback) s.last_func.* = fallback;
     const outcome = acceptOr(s, fallback, count, key, terminalDumb());
     last_tab_command = if (outcome.accepted) null else fallback;
@@ -607,7 +608,8 @@ fn installKeyBindings(s: *const Syms) void {
     }
 }
 
-/// A key the user rebound while the plugin held it keeps the binding they gave it.
+/// Puts back the command the plugin displaced for a key it still holds, and leaves alone a key that holds some other command now, such as a `bind` of the user's made while the plugin held the key.
+/// The record of what the plugin displaced is cleared either way, so the next prompt binds the widget over the key again and records the command the key holds then, the user's included, as the command the widget runs while no hint is on the row: that is what keeps a `bind 'TAB: menu-complete'` made while the plugin holds Tab cycling its matches.
 fn restoreKeyBindings(s: *const Syms) void {
     for (bindingMaps(s), 0..) |map, map_index| {
         for (bindings, 0..) |binding, i| {
@@ -1084,6 +1086,31 @@ test "history entries are walked newest first and a null entry ends the walk" {
     try std.testing.expectEqual(@as(usize, 0), historyEntries(&desynced, -1).len);
 }
 
+test "a line an accepted hint extends can extend again from an older entry" {
+    var oldest_text = "ls -la /tmp".*;
+    var middle_text = "ls -la".*;
+    var newest_text = "ls".*;
+    var oldest = HistEntry{ .line = &oldest_text, .timestamp = null, .data = null };
+    var middle = HistEntry{ .line = &middle_text, .timestamp = null, .data = null };
+    var newest = HistEntry{ .line = &newest_text, .timestamp = null, .data = null };
+    const entries = [_]?*HistEntry{ &oldest, &middle, &newest };
+
+    // The newest entry that is longer than the typed line supplies the hint.
+    const first = findHistoryGhost("ls", &entries).?;
+    try std.testing.expectEqualStrings(" -la", first);
+
+    // The line the accept inserts into is the typed line plus that suffix, and an older entry extending it supplies a hint again, so an accept key that runs twice takes both hints rather than completing.
+    var extended: [16]u8 = undefined;
+    const typed = "ls";
+    @memcpy(extended[0..typed.len], typed);
+    @memcpy(extended[typed.len..][0..first.len], first);
+    try std.testing.expectEqualStrings("ls -la", extended[0 .. typed.len + first.len]);
+    try std.testing.expectEqualStrings(" /tmp", findHistoryGhost(extended[0 .. typed.len + first.len], &entries).?);
+
+    // The longest line of the three has nothing longer behind it, so the next accept key finds no hint and runs the command it displaced.
+    try std.testing.expect(findHistoryGhost("ls -la /tmp", &entries) == null);
+}
+
 test "a history entry is read no further than the bytes a hint can draw from" {
     // A sentinel just past the bound is never reached, so the entry is passed over instead of scanned to its end: the suffix it holds is longer than a hint can draw.
     var too_long: [ghost_max_bytes + 3]u8 = @splat('a');
@@ -1374,6 +1401,24 @@ fn fakeCompletionOriginal(text: [*:0]const u8, start: c_int, end: c_int) callcon
     _ = start;
     _ = end;
     return null;
+}
+
+/// Stands in for a shell completion function that answers with matches: it records the arguments it was given and how many bytes of the plugin's own output were already on the shell's stream, and answers with an address of its own, so a test can tell the plugin's hook forwarded the call rather than answering for the shell.
+var fake_completion_calls: usize = 0;
+var fake_completion_text: [*:0]const u8 = "";
+var fake_completion_start: c_int = 0;
+var fake_completion_end: c_int = 0;
+var fake_completion_written: c_long = 0;
+var fake_completion_answer: u8 = 0;
+
+fn fakeCompletionRecording(text: [*:0]const u8, start: c_int, end: c_int) callconv(.c) ?*anyopaque {
+    fake_completion_calls += 1;
+    fake_completion_text = text;
+    fake_completion_start = start;
+    fake_completion_end = end;
+    fake_completion_written = if (fake_out_stream) |stream| ftell(stream) else 0;
+    const answer: *anyopaque = @ptrCast(&fake_completion_answer);
+    return answer;
 }
 
 /// Stands in for a redisplay hook another party has written over the plugin's, so a test can see the plugin leave that slot as it found it.
@@ -1869,4 +1914,62 @@ test "the hint scratch buffer is all zeroes after an erase and after the session
     try std.testing.expect(!ghost_painted);
     try std.testing.expectEqualSlices(u8, &zeros, &ghost_buf);
     prep_depth = 0;
+}
+
+test "the completion hook erases the hint before it runs the shell's completion function" {
+    resetHookState();
+    defer resetHookState();
+    const s = loadFakePlugin();
+    var outstream: ?*anyopaque = null;
+    s.outstream = &outstream;
+    fake_completion_calls = 0;
+    fake_completion_written = -1;
+
+    const stream = std.c.fmemopen(&fake_out_buf, fake_out_buf.len, "wb") orelse return error.TestExpectedOutStream;
+    outstream = @ptrCast(stream);
+    fake_out_stream = stream;
+    defer {
+        ghost_painted = false;
+        prep_depth = 0;
+        clearGhostBuf();
+        _ = std.c.fclose(stream);
+        fake_out_stream = null;
+    }
+    fake_out_drained = 0;
+    var written: [ghost_buf.len + 16]u8 = undefined;
+
+    // A completion attempt arrives while a hint is on the row: the erase is on the shell's stream by the time the shell's function looks for matches, that function gets the arguments readline gave the hook, and its answer goes back to readline untouched.
+    saved_completion = &fakeCompletionRecording;
+    @memset(&ghost_buf, 'a');
+    ghost_painted = true;
+    prep_depth = 1;
+    const answer = ourAttemptedCompletion("ls fooba", 3, 8);
+    try std.testing.expectEqual(@as(c_long, seq_erase.len), fake_completion_written);
+    try std.testing.expectEqualStrings("\x1b[K", fakeOutDrain(&written));
+    try std.testing.expect(!ghost_painted);
+    try std.testing.expectEqual(@as(u8, 0), ghost_buf[0]);
+    try std.testing.expectEqual(@as(usize, 1), fake_completion_calls);
+    try std.testing.expectEqualStrings("ls fooba", std.mem.span(fake_completion_text));
+    try std.testing.expectEqual(@as(c_int, 3), fake_completion_start);
+    try std.testing.expectEqual(@as(c_int, 8), fake_completion_end);
+    const expected: ?*anyopaque = @ptrCast(&fake_completion_answer);
+    try std.testing.expectEqual(expected, answer);
+
+    // No hint of this plugin is on the row: nothing goes to the stream and the scratch buffer is left alone, while the shell's function still runs.
+    ghost_painted = false;
+    @memset(&ghost_buf, 'a');
+    _ = ourAttemptedCompletion("ls fooba", 3, 8);
+    try std.testing.expectEqual(@as(usize, 0), fakeOutDrain(&written).len);
+    try std.testing.expectEqual(@as(usize, 2), fake_completion_calls);
+    try std.testing.expectEqual(@as(u8, 'a'), ghost_buf[0]);
+
+    // The shell had no completion function of its own: readline is told so, which is what makes it fall back to its own filename completion, and the hint still went off the row first.
+    saved_completion = null;
+    ghost_painted = true;
+    @memset(&ghost_buf, 'a');
+    try std.testing.expectEqual(@as(?*anyopaque, null), ourAttemptedCompletion("ls fooba", 3, 8));
+    try std.testing.expectEqualStrings("\x1b[K", fakeOutDrain(&written));
+    try std.testing.expect(!ghost_painted);
+    try std.testing.expectEqual(@as(u8, 0), ghost_buf[0]);
+    try std.testing.expectEqual(@as(usize, 2), fake_completion_calls);
 }

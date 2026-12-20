@@ -2,8 +2,8 @@
 //!
 //! It assumes Linux on LP64 with glibc 2.34 or newer, where `dlsym` lives in libc and needs no `libdl`, and bash 5.2 or 5.3 with readline 8.2 or 8.3, whose LP64 C struct layouts it mirrors by hand in `WordDesc`, `WordList`, `Builtin` and `HistEntry`; only readline's version is checked at load, so the bash-side layouts are assumed.
 //! A load under a readline whose `rl_readline_version` reports anything other than 8.2 or 8.3 fails, naming the version it found.
-//! `rl_point`, `rl_end` and `history_length` are read from readline's live state and checked as far as those values allow: `currentLine` returns null when `point <= 0` or `end < point`, `guards` clamps both non-negative, and the history walk stops at the array's null entry as well as at `history_length`, so a desynced length cannot walk past the terminator.
-//! What stays taken on trust is that `rl_line_buffer` holds the `rl_point` bytes readline reports there, which no check inside the process can verify.
+//! `rl_point`, `rl_end`, `rl_key_sequence_length` and `history_length` are read from readline's live state and checked as far as those values allow: `currentLine` returns null when `point <= 0` or `end < point`, `guards` clamps both non-negative, `keyFallback` reads the key sequence readline reports only when its length matches the binding's, and the history walk stops at the array's null entry as well as at `history_length`, so a desynced length cannot walk past the terminator.
+//! What stays taken on trust is that `rl_line_buffer` holds the `rl_point` bytes readline reports there and `rl_executing_keyseq` holds the `rl_key_sequence_length` bytes it reports, which no check inside the process can verify.
 
 const std = @import("std");
 
@@ -68,7 +68,7 @@ const IntFn = *const fn (c_int) callconv(.c) void;
 const CommandFn = *const fn (c_int, c_int) callconv(.c) c_int;
 
 /// A readline keymap. The plugin only compares one keymap with another and hands one back to readline, so the address is all it keeps.
-/// `emacs_standard_keymap`, `vi_insertion_keymap` and `vi_movement_keymap` are `KEYMAP_ENTRY_ARRAY` objects, so the address `dlsym` returns for each is the keymap itself, while `rl_executing_keymap` is a `Keymap` pointer variable, so its address is dereferenced.
+/// `emacs_standard_keymap`, `vi_insertion_keymap` and `vi_movement_keymap` are `KEYMAP_ENTRY_ARRAY` objects, so the address `dlsym` returns for each is the keymap itself, while `_rl_keymap` is a `Keymap` pointer variable, so its address is dereferenced.
 const Keymap = *const anyopaque;
 
 const ScreenSizeFn = *const fn (*c_int, *c_int) callconv(.c) void;
@@ -108,7 +108,9 @@ const Raw = struct {
     rl_end_of_line: *anyopaque,
     rl_newline: *anyopaque,
     rl_complete: *anyopaque,
-    rl_executing_keymap: *anyopaque,
+    _rl_keymap: *anyopaque,
+    rl_executing_keyseq: *anyopaque,
+    rl_key_sequence_length: *anyopaque,
     rl_attempted_completion_function: *anyopaque,
     _rl_horizontal_scroll_mode: *anyopaque,
     emacs_standard_keymap: *anyopaque,
@@ -139,7 +141,9 @@ const Syms = struct {
     end_of_line: CommandFn,
     newline: CommandFn,
     complete: CommandFn,
-    executing_keymap: *Keymap,
+    keymap: *Keymap,
+    executing_keyseq: *?[*]const u8,
+    key_sequence_length: *c_int,
     attempted_completion_function: *?AttemptedCompletionFn,
     horizontal_scroll_mode: *c_int,
     emacs_standard_keymap: Keymap,
@@ -239,7 +243,7 @@ fn boundedLine(text: [*:0]const u8, limit: usize) ?[:0]const u8 {
 }
 
 /// Walks `entries` as `history_list` stores them, oldest first, backwards so the newest entry that starts with `line` and is longer supplies the hint; a null entry ends the walk, and an entry readline holds without a line is skipped.
-/// A candidate is rejected on its length and prefix before `classifyLine` looks at a byte of it, so a keystroke that matches nothing classifies nothing, and the entry is read no further than `line.len + ghost_max_bytes + 1` bytes, the longest suffix a hint can draw plus its sentinel.
+/// A candidate is rejected on its length and prefix before `classifyLine` looks at a byte of it, so a keystroke that matches nothing classifies nothing, and the entry is read no further than `line.len + ghost_max_bytes + 1` bytes, the longest suffix a hint can draw plus its sentinel; an entry with no sentinel inside those bytes is passed over, so history holds no hint for it.
 /// The suffix keeps the entry's own sentinel, so a widget can hand it straight back to readline without copying it.
 fn findHistoryGhost(line: []const u8, entries: []const ?*HistEntry) ?[:0]const u8 {
     const limit = line.len + ghost_max_bytes + 1;
@@ -388,7 +392,9 @@ fn resolveSyms() ?Syms {
         .end_of_line = resolved(CommandFn, raw.rl_end_of_line),
         .newline = resolved(CommandFn, raw.rl_newline),
         .complete = resolved(CommandFn, raw.rl_complete),
-        .executing_keymap = resolved(*Keymap, raw.rl_executing_keymap),
+        .keymap = resolved(*Keymap, raw._rl_keymap),
+        .executing_keyseq = resolved(*?[*]const u8, raw.rl_executing_keyseq),
+        .key_sequence_length = resolved(*c_int, raw.rl_key_sequence_length),
         .attempted_completion_function = resolved(*?AttemptedCompletionFn, raw.rl_attempted_completion_function),
         .horizontal_scroll_mode = resolved(*c_int, raw._rl_horizontal_scroll_mode),
         .emacs_standard_keymap = resolved(Keymap, raw.emacs_standard_keymap),
@@ -413,6 +419,14 @@ fn currentLine(s: *const Syms) ?[]const u8 {
     return buffer[0..@intCast(point)];
 }
 
+/// The key sequence readline is executing, or null when readline reports none or reports a negative length.
+fn executingKeyseq(s: *const Syms) ?[]const u8 {
+    const length = s.key_sequence_length.*;
+    if (length <= 0) return null;
+    const bytes = s.executing_keyseq.* orelse return null;
+    return bytes[0..@intCast(length)];
+}
+
 /// Copies the live readline state into the plain guard value `ghostAllowed` decides on. `term_dumb` and `depth` arrive from the caller, so the only state the function reads is the `Syms` it is given and a test can call it without touching the plugin's own globals.
 fn guards(s: *const Syms, line: []const u8, term_dumb: bool, depth: usize) Guards {
     const state = s.readline_state.*;
@@ -428,7 +442,7 @@ fn guards(s: *const Syms, line: []const u8, term_dumb: bool, depth: usize) Guard
         .char_search = state & rl_state_charsearch != 0,
         .numeric_arg = state & rl_state_numericarg != 0,
         .vi_motion = state & rl_state_vimotion != 0,
-        .vi_movement_keymap = s.executing_keymap.* == s.vi_movement_keymap,
+        .vi_movement_keymap = s.keymap.* == s.vi_movement_keymap,
         .prep_depth = depth,
         .term_dumb = term_dumb,
         .horizontal_scroll = s.horizontal_scroll_mode.* != 0,
@@ -498,14 +512,19 @@ fn visibleGhost(s: *const Syms, term_dumb: bool) ?[:0]const u8 {
     return historyGhost(s, line);
 }
 
-/// The command a key runs when no hint is on the row: the one `installKeyBindings` displaced for the key the widget holds in the keymap readline is executing, so a key the user bound to another readline function keeps that function while the plugin is loaded, or readline's own command for the key when the plugin captured none.
-fn keyFallback(s: *const Syms, widget: CommandFn, default: ReadlineDefault) CommandFn {
-    const executing = s.executing_keymap.*;
-    for (bindingMaps(s), 0..) |map, map_index| {
-        if (map != executing) continue;
-        for (bindings, 0..) |binding, i| {
-            if (binding.widget != widget) continue;
-            if (saved_bindings[map_index][i]) |displaced| return displaced;
+/// The command a key runs when no hint is on the row: the one `installKeyBindings` displaced for the key sequence readline executed, in the keymap readline is executing.
+/// The key sequence decides rather than the widget the two aliases of a key share, so a binding the user put on one of them alone survives the plugin, and a key the plugin captured no command for gets readline's own.
+/// The keymap is `_rl_keymap`, the base keymap readline dispatches a key sequence from; `rl_executing_keymap` would not do, since for a multi-key sequence such as `\x1b[F` it holds the last submap instead of the emacs map or vi insertion map the plugin bound the sequence in.
+/// With no executed key sequence, or one that matches no binding the plugin took over, the answer is readline's own default.
+fn keyFallback(s: *const Syms, default: ReadlineDefault) CommandFn {
+    if (executingKeyseq(s)) |executing| {
+        const map = s.keymap.*;
+        for (bindingMaps(s), 0..) |bound_map, map_index| {
+            if (map != bound_map) continue;
+            for (bindings, 0..) |binding, i| {
+                if (!std.mem.eql(u8, executing, std.mem.span(binding.keyseq))) continue;
+                if (saved_bindings[map_index][i]) |displaced| return displaced;
+            }
         }
     }
     return switch (default) {
@@ -529,26 +548,26 @@ fn acceptOr(s: *const Syms, fallback: CommandFn, count: c_int, key: c_int, term_
 /// Right arrow: the fallback moves the point one character right.
 fn acceptForwardChar(count: c_int, key: c_int) callconv(.c) c_int {
     const s = if (syms) |*v| v else return 0;
-    return acceptOr(s, keyFallback(s, &acceptForwardChar, .forward_char), count, key, terminalDumb());
+    return acceptOr(s, keyFallback(s, .forward_char), count, key, terminalDumb());
 }
 
 /// End: the fallback moves the point to the end of the line.
 fn acceptEndOfLine(count: c_int, key: c_int) callconv(.c) c_int {
     const s = if (syms) |*v| v else return 0;
-    return acceptOr(s, keyFallback(s, &acceptEndOfLine, .end_of_line), count, key, terminalDumb());
+    return acceptOr(s, keyFallback(s, .end_of_line), count, key, terminalDumb());
 }
 
 /// Tab: the fallback completes, so completion keeps working on a line with no hint.
 fn acceptComplete(count: c_int, key: c_int) callconv(.c) c_int {
     const s = if (syms) |*v| v else return 0;
-    return acceptOr(s, keyFallback(s, &acceptComplete, .complete), count, key, terminalDumb());
+    return acceptOr(s, keyFallback(s, .complete), count, key, terminalDumb());
 }
 
 /// Enter: clears the hint off the row before readline submits, so the dim text is not left behind on the command line, and never accepts: the line runs as typed.
 fn submitLine(count: c_int, key: c_int) callconv(.c) c_int {
     const s = if (syms) |*v| v else return 0;
     eraseGhost(s);
-    return keyFallback(s, &submitLine, .newline)(count, key);
+    return keyFallback(s, .newline)(count, key);
 }
 
 /// Binds `binding.widget` over `binding.keyseq` in `map` and returns the command that was there.
@@ -618,10 +637,11 @@ fn ourPrep(meta_flag: c_int) callconv(.c) void {
     ghost_painted = false;
 }
 
-/// `rl_deprep_term_function`: readline is giving the terminal back. The outermost deprep puts back the key bindings and the pointers the outermost prep displaced and forgets the hint, since nothing of the redisplay that painted it runs again.
+/// `rl_deprep_term_function`: readline is giving the terminal back. The outermost deprep erases a hint that is still on the row while readline still owns the terminal and the cursor is where readline left it, which is the hint's own first column on the paths that end the session without a redisplay or a press of the plugin's Enter key, such as a SIGINT; then it puts back the key bindings and the pointers the outermost prep displaced and forgets the hint, since nothing of the redisplay that painted it runs again.
 fn ourDeprep() callconv(.c) void {
     const s = if (syms) |*v| v else return;
     const original = original_deprep orelse return;
+    if (prep_depth == 1) eraseGhost(s);
     if (prep_depth > 0) prep_depth -= 1;
     original();
     if (prep_depth == 0) _ = restoreSessionHooks(s);
@@ -636,7 +656,7 @@ fn ourAttemptedCompletion(text: [*:0]const u8, start: c_int, end: c_int) callcon
 }
 
 /// Restores the redisplay and completion pointers and the key bindings the outermost prep replaced and forgets the hint, so readline's own redisplay, completion function and key commands are back in those slots; the prep and deprep wrappers stay installed here, and `restoreTermHooks` is what takes them out on unload.
-/// The hint record is cleared without erasing the row because the deprep path reaches here after readline has already given the terminal back, where an erase sequence would be written to a terminal the shell has taken over.
+/// The hint record is cleared without erasing the row: the erase belongs to `ourDeprep`, which writes it before readline gives the terminal back, so this path writes nothing to a terminal the plugin no longer owns.
 /// Returns whether a slot the plugin wrote into holds some other function now: the plugin's own hook is then still reachable from that function, so unloading the library would leave it calling into freed code. `fzhist_hint_builtin_unload` reports that, and `hook_written_over` keeps the case for it when the deprep path, which has no one to report it to, saw it first.
 fn restoreSessionHooks(s: *Syms) bool {
     var stuck = false;
@@ -931,14 +951,14 @@ test "the guard table reads the readline state bits it is given" {
     var end: c_int = 4;
     var done: c_int = 0;
     var horizontal_scroll: c_int = 0;
-    var executing_keymap: Keymap = @ptrFromInt(0x1000);
+    var keymap: Keymap = @ptrFromInt(0x1000);
 
     var s = zeroedSyms();
     s.readline_state = &state;
     s.point = &point;
     s.end = &end;
     s.done = &done;
-    s.executing_keymap = &executing_keymap;
+    s.keymap = &keymap;
     s.vi_movement_keymap = @ptrFromInt(0x2000);
     s.horizontal_scroll_mode = &horizontal_scroll;
 
@@ -996,7 +1016,7 @@ test "the guard table reads the readline state bits it is given" {
     try std.testing.expect(guards(&s, "git c", false, 1).horizontal_scroll);
     horizontal_scroll = 0;
 
-    executing_keymap = @ptrFromInt(0x2000);
+    keymap = @ptrFromInt(0x2000);
     try std.testing.expect(guards(&s, "git c", false, 1).vi_movement_keymap);
 
     // The session depth is an argument of the table, not something it reads out of the plugin's own state.
@@ -1095,11 +1115,43 @@ fn fakeFallback(count: c_int, key: c_int) callconv(.c) c_int {
     return 42;
 }
 
-/// Stands in for `history_list`, handing out the single entry the accept test matches against.
+/// Stands in for `history_list`, handing out the single entry the accept and paint tests match against.
 var fake_history = [_]?*HistEntry{null};
 
 fn fakeHistoryList() callconv(.c) ?[*]?*HistEntry {
     return &fake_history;
+}
+
+/// Stands in for `rl_get_screen_size`, handing out the terminal size the paint test arranged.
+var fake_rows: c_int = 0;
+var fake_cols: c_int = 0;
+
+fn fakeGetScreenSize(rows: *c_int, cols: *c_int) callconv(.c) void {
+    rows.* = fake_rows;
+    cols.* = fake_cols;
+}
+
+/// `long ftell (FILE *)`: the paint test's stream reports how many bytes `writeOut` gave it, which is the length the fixture used to read back out of its file.
+extern "c" fn ftell(stream: *anyopaque) c_long;
+
+/// The bytes the paint test's stream holds: `writeOut` goes through `fwrite`, so the fixture needs a real `FILE *`, and `fmemopen` keeps what it writes in memory instead of in a file the test would have to create somewhere writable.
+var fake_out_buf: [ghost_buf.len + seq_erase.len]u8 = undefined;
+
+/// The in-memory stream the paint test opens as the shell's `stdout`, which is what `rl_outstream` holds.
+var fake_out_stream: ?*std.c.FILE = null;
+
+/// How far into that buffer the test has already looked, so each drain hands back only what `writeOut` wrote since the last one.
+var fake_out_drained: usize = 0;
+
+/// The bytes `writeOut` has written to the fake stream since the last drain; `writeOut` flushes after every write, so the buffer and the stream's position agree and readline's buffering cannot hide a write.
+fn fakeOutDrain(buf: []u8) []const u8 {
+    const stream = fake_out_stream orelse return buf[0..0];
+    const written = std.math.cast(usize, ftell(stream)) orelse return buf[0..0];
+    if (written <= fake_out_drained) return buf[0..0];
+    const fresh = fake_out_buf[fake_out_drained..written];
+    @memcpy(buf[0..fresh.len], fresh);
+    fake_out_drained = written;
+    return buf[0..fresh.len];
 }
 
 test "a key with a hint inserts the rest of the history line and a key without one runs its own command" {
@@ -1125,7 +1177,7 @@ test "a key with a hint inserts the rest of the history line and a key without o
     s.end = &fake_end;
     s.readline_state = &state;
     s.done = &done;
-    s.executing_keymap = &keymap;
+    s.keymap = &keymap;
     s.vi_movement_keymap = @ptrFromInt(0x2000);
     s.horizontal_scroll_mode = &horizontal_scroll;
     s.history_list = &fakeHistoryList;
@@ -1153,6 +1205,82 @@ test "a key with a hint inserts the rest of the history line and a key without o
     try std.testing.expectEqual(@as(c_int, 16), fake_end);
     try std.testing.expectEqual(@as(c_int, 16), fake_point);
     try std.testing.expect(!ghost_painted);
+}
+
+test "the hint is painted dimmed into the columns left on the row and nothing is painted without room" {
+    var line = "echo he".*;
+    var buffer: ?[*:0]u8 = &line;
+    var entry_text = "echo hello world".*;
+    var entry = HistEntry{ .line = &entry_text, .timestamp = null, .data = null };
+    var history_length: c_int = 1;
+    var state: c_ulong = 0;
+    var done: c_int = 0;
+    var horizontal_scroll: c_int = 0;
+    var keymap: Keymap = @ptrFromInt(0x1000);
+    var last_c_pos: c_int = 7;
+    var outstream: ?*anyopaque = null;
+    fake_history[0] = &entry;
+    fake_point = 7;
+    fake_end = 7;
+
+    const stream = std.c.fmemopen(&fake_out_buf, fake_out_buf.len, "wb") orelse return error.TestExpectedOutStream;
+    outstream = @ptrCast(stream);
+    fake_out_stream = stream;
+
+    var s = zeroedSyms();
+    s.line_buffer = &buffer;
+    s.point = &fake_point;
+    s.end = &fake_end;
+    s.readline_state = &state;
+    s.done = &done;
+    s.last_c_pos = &last_c_pos;
+    s.keymap = &keymap;
+    s.vi_movement_keymap = @ptrFromInt(0x2000);
+    s.horizontal_scroll_mode = &horizontal_scroll;
+    s.get_screen_size = &fakeGetScreenSize;
+    s.history_list = &fakeHistoryList;
+    s.history_length = &history_length;
+    s.outstream = &outstream;
+
+    ghost_painted = false;
+    prep_depth = 1;
+    defer {
+        ghost_painted = false;
+        prep_depth = 0;
+        clearGhostBuf();
+        _ = std.c.fclose(stream);
+        fake_out_stream = null;
+    }
+
+    fake_out_drained = 0;
+    var written: [ghost_buf.len + 16]u8 = undefined;
+
+    // Six columns are left after the cursor column, one short of the right edge: the seven byte suffix is cut to six, and the hint is dimmed between the cursor save and restore.
+    fake_rows = 24;
+    fake_cols = 14;
+    drawGhost(&s, false);
+    try std.testing.expect(ghost_painted);
+    try std.testing.expectEqualStrings("\x1b7\x1b[2mllo wo\x1b[0m\x1b8", fakeOutDrain(&written));
+
+    // Erasing the hint takes it off the row, and the whole suffix fits when the row is wide enough.
+    eraseGhost(&s);
+    try std.testing.expectEqualStrings("\x1b[K", fakeOutDrain(&written));
+    fake_cols = 80;
+    drawGhost(&s, false);
+    try std.testing.expect(ghost_painted);
+    try std.testing.expectEqualStrings("\x1b7\x1b[2mllo world\x1b[0m\x1b8", fakeOutDrain(&written));
+
+    // The last column on the row is left for the cursor, so nothing is drawn there: the previous hint stays on the row and nothing reaches the stream.
+    last_c_pos = 79;
+    drawGhost(&s, false);
+    try std.testing.expect(ghost_painted);
+    try std.testing.expectEqual(@as(usize, 0), fakeOutDrain(&written).len);
+
+    // A dumb terminal draws nothing either, and the record of the hint on the row stays as it was.
+    last_c_pos = 7;
+    drawGhost(&s, true);
+    try std.testing.expect(ghost_painted);
+    try std.testing.expectEqual(@as(usize, 0), fakeOutDrain(&written).len);
 }
 
 test "a process that exports no readline symbol fails the load instead of half-loading" {
@@ -1473,8 +1601,12 @@ test "a key with no hint runs the command the plugin displaced over readline's d
     resetHookState();
     defer resetHookState();
     const s = loadFakePlugin();
-    var executing_keymap: Keymap = fake_emacs_map;
-    s.executing_keymap = &executing_keymap;
+    var keymap: Keymap = fake_emacs_map;
+    var executing_keyseq: ?[*]const u8 = null;
+    var key_sequence_length: c_int = 0;
+    s.keymap = &keymap;
+    s.executing_keyseq = &executing_keyseq;
+    s.key_sequence_length = &key_sequence_length;
     s.forward_char = &fakeBoundWidget;
     s.end_of_line = &fakeBoundWidget;
     s.complete = &fakeBoundWidget;
@@ -1485,6 +1617,8 @@ test "a key with no hint runs the command the plugin displaced over readline's d
     defer prep_depth = 0;
 
     // With nothing captured for Right arrow the key runs readline's own command, `fakeBoundWidget`, which returns 0.
+    executing_keyseq = "\x1b[C";
+    key_sequence_length = 3;
     try std.testing.expectEqual(@as(c_int, 0), acceptForwardChar(1, 'C'));
     try std.testing.expectEqual(@as(usize, 0), fake_fallbacks);
 
@@ -1495,7 +1629,7 @@ test "a key with no hint runs the command the plugin displaced over readline's d
 
     // The matching key in the vi insertion map carries its own displaced command, so a key readline is executing there runs that one rather than the emacs map's.
     saved_bindings[1][0] = &fakeBoundWidget;
-    executing_keymap = fake_vi_map;
+    keymap = fake_vi_map;
     try std.testing.expectEqual(@as(c_int, 0), acceptForwardChar(1, 'C'));
     try std.testing.expectEqual(@as(usize, 1), fake_fallbacks);
 
@@ -1503,11 +1637,48 @@ test "a key with no hint runs the command the plugin displaced over readline's d
     try std.testing.expectEqual(@as(c_int, 42), acceptForwardChar(1, 'C'));
     try std.testing.expectEqual(@as(usize, 2), fake_fallbacks);
 
-    // Enter runs the command its own key displaced as well, so a binding of the user's on either newline sequence survives the plugin.
-    executing_keymap = fake_emacs_map;
-    saved_bindings[0][5] = &fakeFallback;
-    try std.testing.expectEqual(@as(c_int, 42), submitLine(1, 'm'));
+    // The alias the plugin captured nothing for keeps readline's own command for that key rather than the command saved for the alias the same widget holds, and the other alias keeps its own saved command.
+    keymap = fake_emacs_map;
+    saved_bindings[0][0] = &fakeFallback;
+    executing_keyseq = "\x1bOC";
+    try std.testing.expectEqual(@as(c_int, 0), acceptForwardChar(1, 'C'));
+    try std.testing.expectEqual(@as(usize, 2), fake_fallbacks);
+    executing_keyseq = "\x1b[C";
+    try std.testing.expectEqual(@as(c_int, 42), acceptForwardChar(1, 'C'));
     try std.testing.expectEqual(@as(usize, 3), fake_fallbacks);
+
+    // Two aliases that had different commands before the plugin took them each keep their own: End in application cursor mode runs the command the user put there, while `\x1b[F` runs the one it had.
+    saved_bindings[0][2] = &fakeBoundWidget;
+    saved_bindings[0][3] = &fakeFallback;
+    executing_keyseq = "\x1b[F";
+    try std.testing.expectEqual(@as(c_int, 0), acceptEndOfLine(1, 'F'));
+    try std.testing.expectEqual(@as(usize, 3), fake_fallbacks);
+    executing_keyseq = "\x1bOF";
+    try std.testing.expectEqual(@as(c_int, 42), acceptEndOfLine(1, 'O'));
+    try std.testing.expectEqual(@as(usize, 4), fake_fallbacks);
+
+    // A key sequence that matches no binding of the plugin, and a length readline reports as zero, both fall through to readline's own command instead of a saved one.
+    executing_keyseq = "\x1b[D";
+    try std.testing.expectEqual(@as(c_int, 0), acceptEndOfLine(1, 'D'));
+    key_sequence_length = 0;
+    executing_keyseq = "\x1bOF";
+    try std.testing.expectEqual(@as(c_int, 0), acceptEndOfLine(1, 'O'));
+    try std.testing.expectEqual(@as(usize, 4), fake_fallbacks);
+    executing_keyseq = null;
+    key_sequence_length = 3;
+    try std.testing.expectEqual(@as(c_int, 0), acceptEndOfLine(1, 'O'));
+    try std.testing.expectEqual(@as(usize, 4), fake_fallbacks);
+
+    // Enter runs the command its own key displaced as well, so a binding of the user's on either newline sequence survives the plugin.
+    executing_keyseq = "\r";
+    key_sequence_length = 1;
+    saved_bindings[0][5] = &fakeFallback;
+    saved_bindings[0][6] = &fakeBoundWidget;
+    try std.testing.expectEqual(@as(c_int, 42), submitLine(1, 'm'));
+    try std.testing.expectEqual(@as(usize, 5), fake_fallbacks);
+    executing_keyseq = "\n";
+    try std.testing.expectEqual(@as(c_int, 0), submitLine(1, 'j'));
+    try std.testing.expectEqual(@as(usize, 5), fake_fallbacks);
 }
 
 test "a readline slot another party has written over is left alone and the restore reports it" {

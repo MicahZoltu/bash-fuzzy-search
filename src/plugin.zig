@@ -1,5 +1,8 @@
 const std = @import("std");
 
+/// Resolves a readline symbol out of the shell that loaded the plugin, so the library links no readline symbol and every readline address arrives by name at load time.
+extern "c" fn dlsym(handle: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
+
 /// A word the bash parser hands to a builtin: the text plus the parser's `W_*` flags.
 const WordDesc = extern struct {
     word: [*:0]u8,
@@ -136,9 +139,169 @@ export var fzhist_hint_struct: Builtin = .{
     .handle = null,
 };
 
+/// `RTLD_DEFAULT` as glibc defines it: the null handle makes `dlsym` search the symbols the shell and its dependencies already have.
+const rtld_default: ?*anyopaque = null;
+
+/// `void (*)(void)`, the shape `rl_redisplay_function` and `rl_deprep_term_function` declare.
+const VoidFn = *const fn () callconv(.c) void;
+
+/// `void (*)(int)`, the shape `rl_prep_term_function` declares.
+const IntFn = *const fn (c_int) callconv(.c) void;
+
+/// `rl_command_func_t`, the shape of every readline widget the plugin binds or calls.
+const CommandFn = *const fn (c_int, c_int) callconv(.c) c_int;
+
+/// A readline keymap. The plugin only compares one keymap with another and hands one back to readline, so the address is all it keeps.
+const Keymap = *const anyopaque;
+
+/// `HIST_ENTRY` from `readline/history.h`; `line` and `timestamp` are null in an entry the shell stored without one.
+const HistEntry = extern struct {
+    line: ?[*:0]u8,
+    timestamp: ?[*:0]u8,
+    data: ?*anyopaque,
+};
+
+/// `rl_get_screen_size (int *rows, int *cols)`.
+const ScreenSizeFn = *const fn (*c_int, *c_int) callconv(.c) void;
+
+/// `history_list ()`, which returns a null-terminated array of entries.
+const HistoryListFn = *const fn () callconv(.c) [*]?*HistEntry;
+
+/// `rl_bind_keyseq_in_map (const char *keyseq, rl_command_func_t *function, Keymap map)`.
+const BindKeyseqFn = *const fn ([*:0]const u8, CommandFn, Keymap) callconv(.c) c_int;
+
+/// `rl_insert_text (const char *text)`.
+const InsertTextFn = *const fn ([*:0]const u8) callconv(.c) c_int;
+
+/// Every readline and history symbol the plugin uses, exactly as `dlsym` returns it. Each field is named after the symbol it holds, so the resolution and the missing-symbol report share one list that cannot fall out of step.
+const Raw = struct {
+    rl_redisplay_function: ?*anyopaque,
+    rl_prep_term_function: ?*anyopaque,
+    rl_deprep_term_function: ?*anyopaque,
+    rl_readline_state: ?*anyopaque,
+    _rl_last_c_pos: ?*anyopaque,
+    rl_get_screen_size: ?*anyopaque,
+    history_list: ?*anyopaque,
+    history_length: ?*anyopaque,
+    rl_outstream: ?*anyopaque,
+    rl_line_buffer: ?*anyopaque,
+    rl_point: ?*anyopaque,
+    rl_end: ?*anyopaque,
+    rl_done: ?*anyopaque,
+    rl_bind_keyseq_in_map: ?*anyopaque,
+    rl_insert_text: ?*anyopaque,
+    rl_forward_char: ?*anyopaque,
+    rl_end_of_line: ?*anyopaque,
+    rl_newline: ?*anyopaque,
+    rl_complete: ?*anyopaque,
+    emacs_standard_keymap: ?*anyopaque,
+    vi_insertion_keymap: ?*anyopaque,
+    vi_movement_keymap: ?*anyopaque,
+};
+
+/// The same symbols once they carry the types readline declares them with. A field named after a readline variable points at that variable, so the plugin reads and writes the live value; the rest are callable addresses.
+const Syms = struct {
+    redisplay_function: *VoidFn,
+    prep_term_function: *IntFn,
+    deprep_term_function: *VoidFn,
+    readline_state: *c_ulong,
+    last_c_pos: *c_int,
+    get_screen_size: ScreenSizeFn,
+    history_list: HistoryListFn,
+    history_length: *c_int,
+    outstream: *?*anyopaque,
+    line_buffer: *?[*:0]u8,
+    point: *c_int,
+    end: *c_int,
+    done: *c_int,
+    bind_keyseq_in_map: BindKeyseqFn,
+    insert_text: InsertTextFn,
+    forward_char: CommandFn,
+    end_of_line: CommandFn,
+    newline: CommandFn,
+    complete: CommandFn,
+    emacs_standard_keymap: Keymap,
+    vi_insertion_keymap: Keymap,
+    vi_movement_keymap: Keymap,
+};
+
+/// Writes `bytes` to the shell's stderr; when the diagnostic itself cannot be written there is nowhere left to report it.
+fn writeStderr(bytes: []const u8) void {
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const rc = std.posix.system.write(std.posix.STDERR_FILENO, bytes.ptr + off, bytes.len - off);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => off += @intCast(rc),
+            .INTR => {},
+            else => return,
+        }
+    }
+}
+
+/// Writes the one line naming the symbol the shell does not export, so a failed `enable -f` says which readline the plugin cannot work with.
+fn reportMissing(name: []const u8) void {
+    writeStderr("fzhist_hint: missing readline symbol ");
+    writeStderr(name);
+    writeStderr("\n");
+}
+
+/// Gives a resolved address the type readline declares for it. `resolveSyms` proves every address non-null with `firstMissing` before any of these run, so the unwrap cannot fail.
+fn resolved(comptime T: type, address: ?*anyopaque) T {
+    return @ptrCast(@alignCast(address.?));
+}
+
+/// Resolves every readline and history symbol the plugin uses. A missing symbol is named on stderr and returns null, so the load fails before the plugin has changed any readline state.
+fn resolveSyms() ?Syms {
+    const symbol_names = @typeInfo(Raw).@"struct".field_names;
+
+    var raw: Raw = undefined;
+    inline for (symbol_names) |name| @field(raw, name) = dlsym(rtld_default, name.ptr);
+
+    var names: [symbol_names.len][]const u8 = undefined;
+    var addresses: [symbol_names.len]?*anyopaque = undefined;
+    inline for (symbol_names, 0..) |name, i| {
+        names[i] = name;
+        addresses[i] = @field(raw, name);
+    }
+    if (firstMissing(&names, &addresses)) |missing| {
+        reportMissing(missing);
+        return null;
+    }
+
+    return .{
+        .redisplay_function = resolved(*VoidFn, raw.rl_redisplay_function),
+        .prep_term_function = resolved(*IntFn, raw.rl_prep_term_function),
+        .deprep_term_function = resolved(*VoidFn, raw.rl_deprep_term_function),
+        .readline_state = resolved(*c_ulong, raw.rl_readline_state),
+        .last_c_pos = resolved(*c_int, raw._rl_last_c_pos),
+        .get_screen_size = resolved(ScreenSizeFn, raw.rl_get_screen_size),
+        .history_list = resolved(HistoryListFn, raw.history_list),
+        .history_length = resolved(*c_int, raw.history_length),
+        .outstream = resolved(*?*anyopaque, raw.rl_outstream),
+        .line_buffer = resolved(*?[*:0]u8, raw.rl_line_buffer),
+        .point = resolved(*c_int, raw.rl_point),
+        .end = resolved(*c_int, raw.rl_end),
+        .done = resolved(*c_int, raw.rl_done),
+        .bind_keyseq_in_map = resolved(BindKeyseqFn, raw.rl_bind_keyseq_in_map),
+        .insert_text = resolved(InsertTextFn, raw.rl_insert_text),
+        .forward_char = resolved(CommandFn, raw.rl_forward_char),
+        .end_of_line = resolved(CommandFn, raw.rl_end_of_line),
+        .newline = resolved(CommandFn, raw.rl_newline),
+        .complete = resolved(CommandFn, raw.rl_complete),
+        .emacs_standard_keymap = resolved(Keymap, raw.emacs_standard_keymap),
+        .vi_insertion_keymap = resolved(Keymap, raw.vi_insertion_keymap),
+        .vi_movement_keymap = resolved(Keymap, raw.vi_movement_keymap),
+    };
+}
+
+/// The symbols a successful load resolved, or null until then. Bash re-runs `~/.bashrc`, which runs `enable -f` again on a shell that already has the plugin, so a second load finds these set and returns without resolving or installing anything twice.
+var syms: ?Syms = null;
+
 /// Bash calls this after `dlopen`; a non-zero return means the builtin is ready to use, and zero makes `enable` report a load failure.
 export fn fzhist_hint_builtin_load(name: [*:0]u8) c_int {
     _ = name;
+    if (syms != null) return 1;
+    syms = resolveSyms() orelse return 0;
     return 1;
 }
 
@@ -311,4 +474,11 @@ test "firstMissing names the earliest symbol that did not resolve" {
 
     const first_two_missing = [_]?*anyopaque{ null, null, found };
     try std.testing.expectEqualStrings("rl_redisplay_function", firstMissing(&names, &first_two_missing).?);
+}
+
+test "a process that exports no readline symbol fails the load instead of half-loading" {
+    var name = "fzhist_hint".*;
+
+    try std.testing.expectEqual(@as(c_int, 0), fzhist_hint_builtin_load(&name));
+    try std.testing.expect(syms == null);
 }

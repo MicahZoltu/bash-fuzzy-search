@@ -108,6 +108,7 @@ const Raw = struct {
     rl_end_of_line: *anyopaque,
     rl_newline: *anyopaque,
     rl_complete: *anyopaque,
+    rl_last_func: *anyopaque,
     _rl_keymap: *anyopaque,
     rl_executing_keyseq: *anyopaque,
     rl_key_sequence_length: *anyopaque,
@@ -141,6 +142,7 @@ const Syms = struct {
     end_of_line: CommandFn,
     newline: CommandFn,
     complete: CommandFn,
+    last_func: *?CommandFn,
     keymap: *Keymap,
     executing_keyseq: *?[*]const u8,
     key_sequence_length: *c_int,
@@ -306,6 +308,7 @@ const keymap_kind_unknown: c_int = -1;
 // A saved original slot that is null is a state these invariants forbid, and the wrappers read that slot before forwarding: with a null one they return early, so readline's own prep, deprep or redisplay is skipped rather than called through nothing.
 // `hook_written_over` records that a slot the plugin installed into holds another function now: the deprep path observes that but has no one to report it to, so the record outlives the saved pointers it was seen with and the unload warns on it as well.
 // `ghost_painted` is true while a hint of this plugin is on the row and false once it is erased, so a key that arrives with no hint leaves the line to readline.
+// `last_tab_command` holds the command the Tab widget ran on the previous key, or null when that key accepted a hint or no Tab has run, so a repeated Tab knows which completion command readline would have seen twice.
 // `ghost_buf` is scratch for one redisplay's escape sequence: it is zeroed when the hint leaves the row and when the session's hooks are restored, so no history text stays in the plugin's data once the hint is off screen.
 var syms: ?Syms = null;
 var prep_depth: usize = 0;
@@ -318,6 +321,7 @@ var completion_hooked: bool = false;
 var saved_bindings: [keymap_count][bindings.len]?CommandFn = @splat(@splat(null));
 var hook_written_over: bool = false;
 var ghost_painted: bool = false;
+var last_tab_command: ?CommandFn = null;
 
 /// The longest suffix one redisplay draws, in bytes; only printable ASCII is hinted, so one byte is one column.
 const ghost_max_bytes: usize = 512;
@@ -392,6 +396,7 @@ fn resolveSyms() ?Syms {
         .end_of_line = resolved(CommandFn, raw.rl_end_of_line),
         .newline = resolved(CommandFn, raw.rl_newline),
         .complete = resolved(CommandFn, raw.rl_complete),
+        .last_func = resolved(*?CommandFn, raw.rl_last_func),
         .keymap = resolved(*Keymap, raw._rl_keymap),
         .executing_keyseq = resolved(*?[*]const u8, raw.rl_executing_keyseq),
         .key_sequence_length = resolved(*c_int, raw.rl_key_sequence_length),
@@ -535,32 +540,44 @@ fn keyFallback(s: *const Syms, default: ReadlineDefault) CommandFn {
     };
 }
 
+/// What a widget did with its key: `accepted` is true when the hint on the row went into the line and `status` is what that insert returned, and false when no hint was on the row, where `status` is what the fallback command returned.
+const Outcome = struct {
+    accepted: bool,
+    status: c_int,
+};
+
 /// Accepts the hint on the row: the dim text comes off the row, the rest of the matched history entry goes into the line at the point, and the point ends at the end of the line, which is the whole entry because a hint is only drawn at the end of the line.
 /// With no hint on the row `fallback` runs, so the key keeps the command it held before the plugin took it over.
-fn acceptOr(s: *const Syms, fallback: CommandFn, count: c_int, key: c_int, term_dumb: bool) c_int {
-    const suffix = visibleGhost(s, term_dumb) orelse return fallback(count, key);
+fn acceptOr(s: *const Syms, fallback: CommandFn, count: c_int, key: c_int, term_dumb: bool) Outcome {
+    const suffix = visibleGhost(s, term_dumb) orelse return .{ .accepted = false, .status = fallback(count, key) };
     eraseGhost(s);
     const status = s.insert_text(suffix);
     s.point.* = s.end.*;
-    return status;
+    return .{ .accepted = true, .status = status };
 }
 
 /// Right arrow: the fallback moves the point one character right.
 fn acceptForwardChar(count: c_int, key: c_int) callconv(.c) c_int {
     const s = if (syms) |*v| v else return 0;
-    return acceptOr(s, keyFallback(s, .forward_char), count, key, terminalDumb());
+    return acceptOr(s, keyFallback(s, .forward_char), count, key, terminalDumb()).status;
 }
 
 /// End: the fallback moves the point to the end of the line.
 fn acceptEndOfLine(count: c_int, key: c_int) callconv(.c) c_int {
     const s = if (syms) |*v| v else return 0;
-    return acceptOr(s, keyFallback(s, .end_of_line), count, key, terminalDumb());
+    return acceptOr(s, keyFallback(s, .end_of_line), count, key, terminalDumb()).status;
 }
 
 /// Tab: the fallback completes, so completion keeps working on a line with no hint.
+/// Readline recognises a second consecutive completion attempt by comparing `rl_last_func` with the completion command, and it records the command it dispatched in `rl_last_func` once that command returns, so a Tab that runs the completion command through this widget leaves the widget itself in the slot and never matches.
+/// A Tab whose predecessor was this same widget running the same fallback therefore puts that fallback back in `rl_last_func` before calling it, which is the value the completion command would have found had Tab stayed bound to it; a first Tab, a Tab after any other command and a Tab that accepted a hint all leave the slot alone, so the first attempt stays a first attempt.
 fn acceptComplete(count: c_int, key: c_int) callconv(.c) c_int {
     const s = if (syms) |*v| v else return 0;
-    return acceptOr(s, keyFallback(s, .complete), count, key, terminalDumb());
+    const fallback = keyFallback(s, .complete);
+    if (s.last_func.* == &acceptComplete and last_tab_command == fallback) s.last_func.* = fallback;
+    const outcome = acceptOr(s, fallback, count, key, terminalDumb());
+    last_tab_command = if (outcome.accepted) null else fallback;
+    return outcome.status;
 }
 
 /// Enter: clears the hint off the row before readline submits, so the dim text is not left behind on the command line, and never accepts: the line runs as typed.
@@ -681,6 +698,7 @@ fn restoreSessionHooks(s: *Syms) bool {
     }
     restoreKeyBindings(s);
     ghost_painted = false;
+    last_tab_command = null;
     clearGhostBuf();
     if (stuck) hook_written_over = true;
     return stuck;
@@ -1193,13 +1211,17 @@ test "a key with a hint inserts the rest of the history line and a key without o
     }
 
     // No hint on the row: the key runs readline's own command and the line is left alone.
-    try std.testing.expectEqual(@as(c_int, 42), acceptOr(&s, &fakeFallback, 1, 'C', false));
+    const fellBack = acceptOr(&s, &fakeFallback, 1, 'C', false);
+    try std.testing.expect(!fellBack.accepted);
+    try std.testing.expectEqual(@as(c_int, 42), fellBack.status);
     try std.testing.expectEqual(@as(usize, 1), fake_fallbacks);
     try std.testing.expectEqual(@as(usize, 0), fake_inserted_len);
 
     // A hint on the row: the line grows by the rest of the history entry, the point ends after it and the hint record is cleared.
     ghost_painted = true;
-    try std.testing.expectEqual(@as(c_int, 0), acceptOr(&s, &fakeFallback, 1, 'C', false));
+    const accepted = acceptOr(&s, &fakeFallback, 1, 'C', false);
+    try std.testing.expect(accepted.accepted);
+    try std.testing.expectEqual(@as(c_int, 0), accepted.status);
     try std.testing.expectEqual(@as(usize, 1), fake_fallbacks);
     try std.testing.expectEqualStrings("llo world", fake_inserted[0..fake_inserted_len]);
     try std.testing.expectEqual(@as(c_int, 16), fake_end);
@@ -1376,6 +1398,9 @@ var fake_completion_slot: ?AttemptedCompletionFn = &fakeCompletionOriginal;
 var fake_prep_slot: IntFn = &fakePrepOriginal;
 var fake_deprep_slot: VoidFn = &fakeDeprepOriginal;
 
+/// Stands in for readline's `rl_last_func`: readline writes the command it dispatched there once that command returns, and a test reads it back to see what the plugin left for the next command.
+var fake_last_func_slot: ?CommandFn = &fakeBoundWidget;
+
 /// The keymap addresses the fake `Syms` hands out; only their distinctness matters.
 const fake_emacs_map: Keymap = @ptrFromInt(0x1000);
 const fake_vi_map: Keymap = @ptrFromInt(0x2000);
@@ -1452,6 +1477,7 @@ fn fakeHookedSyms() Syms {
     s.emacs_standard_keymap = fake_emacs_map;
     s.vi_insertion_keymap = fake_vi_map;
     s.vi_movement_keymap = fake_vi_movement_map;
+    s.last_func = &fake_last_func_slot;
     return s;
 }
 
@@ -1468,11 +1494,13 @@ fn resetHookState() void {
     saved_bindings = @splat(@splat(null));
     hook_written_over = false;
     ghost_painted = false;
+    last_tab_command = null;
     fake_prep_slot = &fakePrepOriginal;
     fake_deprep_slot = &fakeDeprepOriginal;
     fake_redisplay_slot = &fakeRedisplayOriginal;
     fake_completion_slot = &fakeCompletionOriginal;
     fake_redisplay_calls = 0;
+    fake_last_func_slot = &fakeBoundWidget;
 }
 
 /// Installs the plugin's terminal hooks into a fake readline and points `syms` at it, standing for a shell that loaded the plugin and is about to reach its first prompt.
@@ -1679,6 +1707,50 @@ test "a key with no hint runs the command the plugin displaced over readline's d
     executing_keyseq = "\n";
     try std.testing.expectEqual(@as(c_int, 0), submitLine(1, 'j'));
     try std.testing.expectEqual(@as(usize, 5), fake_fallbacks);
+}
+
+/// Readline's own completion command the Tab fallback stands in for; distinct from `fakeBoundWidget` and `fakeFallback` so the test can tell which one the plugin put in the last-command slot.
+fn fakeMenuComplete(count: c_int, key: c_int) callconv(.c) c_int {
+    _ = count;
+    _ = key;
+    return 0;
+}
+
+test "a repeated Tab shows readline the completion command it runs as the last command" {
+    resetHookState();
+    defer resetHookState();
+    const s = loadFakePlugin();
+    var keymap: Keymap = fake_emacs_map;
+    var executing_keyseq: ?[*]const u8 = "\t";
+    var key_sequence_length: c_int = 1;
+    s.keymap = &keymap;
+    s.executing_keyseq = &executing_keyseq;
+    s.key_sequence_length = &key_sequence_length;
+    s.complete = &fakeMenuComplete;
+    ghost_painted = false;
+    prep_depth = 1;
+    defer prep_depth = 0;
+
+    // The first Tab follows another command, so it stays a first completion attempt and leaves the slot in place for readline itself to record the widget in once the widget returns.
+    fake_last_func_slot = &fakeFallback;
+    try std.testing.expectEqual(@as(c_int, 0), acceptComplete(1, '\t'));
+    try std.testing.expectEqual(@as(?CommandFn, &fakeFallback), fake_last_func_slot);
+
+    // The second Tab follows this same widget running the same completion command, so the plugin puts that command back in the slot before calling it, which is the value readline's completion code compares against.
+    fake_last_func_slot = &acceptComplete;
+    try std.testing.expectEqual(@as(c_int, 0), acceptComplete(1, '\t'));
+    try std.testing.expectEqual(@as(?CommandFn, &fakeMenuComplete), fake_last_func_slot);
+
+    // A Tab after any other command is a first attempt again, even though the Tab before that one was this widget.
+    fake_last_func_slot = &fakeFallback;
+    try std.testing.expectEqual(@as(c_int, 0), acceptComplete(1, '\t'));
+    try std.testing.expectEqual(@as(?CommandFn, &fakeFallback), fake_last_func_slot);
+
+    // A Tab whose predecessor ran a different command does not repeat it: the plugin compares the command it is about to run, so a fallback that changed between two Tabs starts a first attempt.
+    last_tab_command = &fakeFallback;
+    fake_last_func_slot = &acceptComplete;
+    try std.testing.expectEqual(@as(c_int, 0), acceptComplete(1, '\t'));
+    try std.testing.expectEqual(@as(?CommandFn, &acceptComplete), fake_last_func_slot);
 }
 
 test "a readline slot another party has written over is left alone and the restore reports it" {

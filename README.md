@@ -1,19 +1,19 @@
 # fzhist
 
-A tiny fuzzy search for bash history that replaces bash's built-in Ctrl-R. You type a few letters; fzhist shows the matching commands with the matched letters highlighted, best match first. Press Enter to put the chosen command on your prompt.
+A tiny fuzzy search for bash history that replaces bash's built-in Ctrl-R. You type a few letters; fzhist shows the matches with the letters you typed highlighted, best match first. Press Enter to put the selected command on your prompt.
 
-The repository also ships an optional bash hint plugin that draws the rest of the newest matching history line in dim text as you type, covered under [Prefix hints in bash](#prefix-hints-in-bash).
+An optional bash hint plugin is covered under [Hint plugin in bash](#hint-plugin-in-bash).
 
 ## Build
 
-Requires Zig 0.17.1: `build.zig.zon` pins `minimum_zig_version` to that release, so any other Zig fails the build with a version error.
+Requires Zig 0.17.1 or newer; an older Zig stops with a version error.
 
 ```bash
 zig build
 sudo cp zig-out/bin/fzhist /usr/local/bin/fzhist
 ```
 
-`zig build` emits `zig-out/bin/fzhist` and, on a 64-bit Linux target only, `zig-out/lib/libfzhist_hint.so`. `zig build test` runs the unit tests. Adding `-Doptimize=ReleaseFast` builds the same two files optimized.
+`zig build test` runs the unit tests. Add `-Doptimize=ReleaseFast` to `zig build` for an optimized build.
 
 ## Replace bash's Ctrl-R
 
@@ -30,37 +30,37 @@ fzhist-widget() {
 bind -x '"\C-r": fzhist-widget'
 ```
 
-Reload your shell configuration with `source ~/.bashrc`, or open a new terminal, then press Ctrl-R at the prompt, type part of a past command, and press Enter. The command is placed on your prompt; press Enter again to run it, or edit it first. Cancelling leaves your prompt as you typed it.
+Reload your shell configuration with `source ~/.bashrc`, or open a new terminal. Then press Ctrl-R at the prompt, type part of a past command, and press Enter. The selected command is placed on your prompt; press Enter again to run it, or edit it first.
 
 ## Keys
 
 | Key | Action |
 | --- | --- |
 | Type | Add to the search text |
-| Backspace | Delete the last character |
+| Backspace | Delete the last character; Ctrl-H (0x08), which many terminals send for Backspace, deletes the last word |
 | Ctrl-Backspace, Alt-Backspace | Delete the last word |
-| Up | Move selection to the previous result |
-| Down | Move selection to the next result |
+| Up | Move selection to the previous match, wrapping from the first to the last |
+| Down | Move selection to the next match, wrapping from the last to the first |
 | Enter | Put the selected command on the prompt |
 | Esc, Ctrl-C | Cancel (leaves your prompt unchanged) |
 
-With no matches, Enter closes the picker the way Esc does: fzhist prints nothing and exits non-zero, so your prompt is left as you typed it.
+With no matches, Enter closes fzhist the way Esc does, leaving your prompt unchanged.
 
-## Prefix hints in bash
+## Hint plugin in bash
 
-On a 64-bit Linux target the build also emits `zig-out/lib/libfzhist_hint.so`, a bash loadable builtin that draws the rest of the newest history line starting with what you have typed in dim text right after the cursor.
+On 64-bit Linux the build emits the hint plugin in addition to `fzhist`; the hint plugin draws the rest of the newest history line starting with what you typed, in dim text after the cursor.
 
-Loading it needs bash 5.2 or 5.3, built with loadable builtins, on readline 8.2 or 8.3. In any other shell the load fails, prints a line naming the missing symbol or the readline version it found, and leaves the shell untouched.
+The hint plugin needs glibc 2.34 or newer, bash 5.2 or 5.3 built with loadable builtins enabled and exporting readline's private symbols, and readline 8.2 or 8.3. Only a missing readline symbol or a readline other than 8.2 or 8.3 fails the load, printing a message and leaving your shell untouched; the bash version is never checked, so a bash other than 5.2 or 5.3 loads against layouts the plugin assumes.
 
 ```bash
 sudo cp zig-out/lib/libfzhist_hint.so /usr/local/lib/libfzhist_hint.so
 ```
 
-Add this line to `~/.bashrc`, then reload your shell configuration as in [Replace bash's Ctrl-R](#replace-bashs-ctrl-r). Keep the installed file owned by root or you and writable by no other user, since loading it runs its code in every shell that enables it.
+Add this line to `~/.bashrc`, then reload your shell configuration as in [Replace bash's Ctrl-R](#replace-bashs-ctrl-r). Keep the installed file owned by root or you and writable by no other user, since loading it runs its code in every shell that enables the hint plugin.
 
 ```bash
 # --- fzhist: as-you-type history hint ---
 enable -f /usr/local/lib/libfzhist_hint.so fzhist_hint
 ```
 
-Right, End, and Tab accept the hint. With no hint on screen those keys run the command they had before, so Tab still completes file names.
+Right, End, and Tab accept the hint; Enter clears a showing hint and submits the line as typed, without accepting it. With no hint on screen those keys run the command they had before, so Tab still completes file names.

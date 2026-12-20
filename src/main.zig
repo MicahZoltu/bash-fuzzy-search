@@ -922,7 +922,7 @@ fn readAllBounded(gpa: std.mem.Allocator, fd: posix.fd_t, max_bytes: usize) ![]u
     return list.toOwnedSlice(gpa);
 }
 
-/// Reads history from standard input. A terminal on standard input carries no piped history, so it is refused instead of blocking.
+/// A terminal on standard input carries no piped history, so it is refused instead of blocking.
 fn readInput(gpa: std.mem.Allocator) ![]u8 {
     if (posix.tcgetattr(posix.STDIN_FILENO)) |_| {
         return error.IsTerminal;

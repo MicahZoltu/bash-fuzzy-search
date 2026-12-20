@@ -13,6 +13,8 @@ zig build -Doptimize=ReleaseFast
 sudo cp zig-out/bin/fzhist /usr/local/bin/fzhist
 ```
 
+`zig build` emits two artifacts: the `fzhist` picker at `zig-out/bin/fzhist`, installed above, and the bash hint plugin at `zig-out/lib/libfzhist_hint.so`, installed in [Prefix hints in bash](#prefix-hints-in-bash); a build for a target other than 64-bit Linux emits the picker alone, as that section describes.
+
 ## Replace bash's Ctrl-R
 
 Add these lines to the end of `~/.bashrc`:
@@ -83,10 +85,11 @@ A history line matches only if every character you typed appears in it, in the s
 
 ## Prefix hints in bash
 
-`zig build` also produces `zig-out/lib/libfzhist_hint.so`, a bash builtin that draws a hint while you type. Loading it needs a bash built with loadable builtins that exports readline's symbols, which the packages on Debian, Ubuntu, Fedora, Arch, and RHEL do; check yours, then copy the library next to `fzhist`:
+On a 64-bit Linux target `zig build -Doptimize=ReleaseFast` also emits `zig-out/lib/libfzhist_hint.so`, a bash builtin that draws a hint while you type; every other target skips it. Loading it needs a bash built with loadable builtins that exports readline's symbols, including the private `_rl_last_c_pos` and `_rl_horizontal_scroll_mode` the plugin reads; the packages on current Debian, Ubuntu, Fedora, Arch, and RHEL releases that ship bash 5.2 or 5.3 with readline 8.2 or 8.3 do. The plugin is built for Linux on LP64 with glibc 2.34 or newer, where `dlsym` needs no `libdl`, and needs bash 5.2 or 5.3 with readline 8.2 or 8.3, whose C struct layouts and `RL_STATE_*` bit positions it mirrors by hand; readline only appends to its `RL_STATE_*` block and the struct mirrors hold across 8.2 and 8.3, so a load accepts `rl_readline_version` of 8.2 or 8.3 and refuses any other readline. That check covers readline's version only: the bash-side structs the plugin mirrors are copied from bash 5.2 and nothing compares them with the running shell at load. Check that bash exports the private symbols and the version variable, and that the library exports only the three `fzhist_hint` symbols, then install the library in `/usr/local/lib`:
 
 ```bash
-nm -D "$(command -v bash)" | grep rl_redisplay_function
+nm -D "$(command -v bash)" | grep -E '_rl_last_c_pos|_rl_horizontal_scroll_mode|rl_readline_version'
+nm -D zig-out/lib/libfzhist_hint.so | grep fzhist_hint
 sudo cp zig-out/lib/libfzhist_hint.so /usr/local/lib/libfzhist_hint.so
 ```
 
@@ -97,15 +100,11 @@ Add this line to the end of `~/.bashrc`:
 enable -f /usr/local/lib/libfzhist_hint.so fzhist_hint
 ```
 
-Reload your shell configuration (or open a new terminal):
+Reload your shell configuration as [described above](#replace-bashs-ctrl-r).
 
-```bash
-source ~/.bashrc
-```
+After each keystroke the newest history line that starts with what you have typed is drawn in dim text right after the cursor on the same row, cut at the right margin. The hint appears once at least one character is typed; an empty line is not hinted. Right, End, and Tab accept the hint; with no hint on screen they act as usual, so Tab still completes file names. Enter clears the hint before running the line.
 
-After each keystroke the newest history line that starts with what you have typed is drawn in dim text right after the cursor on the same row, cut at the right margin. Right, End, and Tab accept the hint; with no hint on screen they act as usual, so Tab still completes file names. Enter clears the hint before running the line.
-
-The hint stays off while incremental search, a completion listing, vi movement, or horizontal scrolling is active, and it is not drawn on a row with no room left. It appears with the cursor at the end of the line, when the typed text and the matching line are printable ASCII, in emacs mode, and in vi insert mode where an accept key takes effect on the next keystroke. It matches the start of a history line rather than the fuzzy ranking under [Matching rules](#matching-rules), and it stays on the prompt's own row instead of wrapping or using a second line; `read -e` prompts show it too. When bash does not export a symbol the plugin needs, loading prints a line naming it and the hint stays off with your shell untouched. `enable -d fzhist_hint` turns the hint off until the next prompt, and re-sourcing `~/.bashrc` warns that the dynamic builtin is already loaded.
+The hint stays off while incremental search, a completion listing, vi movement, or horizontal scrolling is active, and it is not drawn on a row with no room left. It appears with the cursor at the end of the line, when the typed text and the matching line are printable ASCII, in emacs mode or in vi insert mode; the vi movement keymap suppresses it. It matches the start of a history line rather than the fuzzy ranking under [Matching rules](#matching-rules), and it stays on the prompt's own row instead of wrapping or using a second line; a `read -e` started from the shell shows it too, though a `read -e` nested inside a live prompt does not. When bash does not export a symbol the plugin needs, loading prints a line naming it and the hint stays off with your shell untouched, and a readline other than 8.2 or 8.3 fails the load the same way, naming the version it found. `enable -d fzhist_hint` puts back the readline hooks the plugin replaced and leaves nothing that reinstalls them at the next prompt, so the hint stays off until `enable -f` loads the library again — re-sourcing `~/.bashrc` does that. Re-sourcing it while the builtin is still loaded warns that the dynamic builtin is already loaded.
 
 ## More options
 

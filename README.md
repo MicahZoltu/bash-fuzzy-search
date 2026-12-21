@@ -24,15 +24,24 @@ Add these lines to the end of `~/.bashrc`:
 ```bash
 # --- bash-fuzzy-history-search: fuzzy Ctrl-R history search ---
 bash-fuzzy-history-search-widget() {
-  local line
-  line=$(HISTTIMEFORMAT= history | bash-fuzzy-history-search) || return
-  READLINE_LINE="$line"
-  READLINE_POINT=${#READLINE_LINE}
+  local line rc
+  line=$(HISTTIMEFORMAT= history | bash-fuzzy-history-search)
+  rc=$?
+  case $rc in
+    0) READLINE_LINE="$line"
+       READLINE_POINT=${#READLINE_LINE} ;;
+    2) bash_history_autocomplete delete "$line" || return 1
+       history -n
+       history -w ;;
+    *) return 1 ;;
+  esac
 }
 bind -x '"\C-r": bash-fuzzy-history-search-widget'
 ```
 
 Reload your shell configuration with `source ~/.bashrc`, or open a new terminal. Then press Ctrl-R at the prompt, type part of a past command, and press Enter. The selected command is placed on your prompt; press Enter again to run it, or edit it first.
+
+Pressing Delete instead of Enter deletes every history entry with the selected match's text. This needs the hint plugin (see [Hint plugin in bash](#hint-plugin-in-bash)), and deletion is by exact text: every identical copy in this shell's memory goes, with no confirmation and no undo. After a successful deletion the snippet runs `history -n` and then `history -w`, so the text is gone from your history file too; a command another terminal adds in the instant between those two steps is lost from the file, because bash rewrites the whole file from this shell's memory. Other open terminals keep their own copy in memory until they exit or re-read the file, and they do not write the deleted text back.
 
 ## Keys
 
@@ -41,12 +50,13 @@ Reload your shell configuration with `source ~/.bashrc`, or open a new terminal.
 | Type | Add to the search text |
 | Backspace | Delete the last character; Ctrl-H (0x08), which many terminals send for Backspace, deletes the last word |
 | Ctrl-Backspace, Alt-Backspace | Delete the last word |
+| Delete | Delete every history entry with the selected match's text (needs the hint plugin) |
 | Up | Move selection to the previous match, stopping at the first |
 | Down | Move selection to the next match, stopping at the last |
 | Enter | Put the selected command on the prompt |
 | Esc, Ctrl-C | Cancel (leaves your prompt unchanged) |
 
-With no matches, Enter closes bash-fuzzy-history-search the way Esc does, leaving your prompt unchanged.
+With no matches, Enter and Delete close bash-fuzzy-history-search the way Esc does, leaving your prompt unchanged.
 
 ## Hint plugin in bash
 
@@ -66,3 +76,11 @@ enable -f /usr/local/lib/libbash_history_autocomplete.so bash_history_autocomple
 ```
 
 Right, End, and Tab accept the hint; Enter clears a showing hint and submits the line as typed, without accepting it. With no hint on screen those keys run the command they had before, so Tab still completes file names.
+
+The plugin also provides a command that deletes a history line:
+
+```bash
+bash_history_autocomplete delete 'make test'
+```
+
+It deletes every entry in your history whose text is exactly `make test` from this shell's memory and writes nothing to your history file. It returns `0` when it deleted at least one entry and `1` when none matched, and it is the command the Ctrl-R snippet calls when you press Delete. The deletion is immediate and irreversible, with no confirmation; the entry is gone from memory and your prompt stays as it was.

@@ -774,6 +774,7 @@ const Key = union(enum) {
     down,
     accept,
     cancel,
+    delete,
     ignore,
     eof,
 };
@@ -808,6 +809,7 @@ const word_delete_params = [_][]const u8{
 };
 
 /// A bare ESC cancels once no more bytes arrive within the timeout. ESC followed by an ordinary byte is an Alt-key sequence and is ignored, not treated as a cancel, except `ESC 0x7f` and `ESC 0x08`, which are Alt-Backspace.
+/// A `CSI 3 ~` sequence is Delete: its parameter string is exactly `3`, which no `word_delete_params` entry equals, so the modified Ctrl- and Alt-Backspace sequences stay word deletion.
 fn parseEscape(fd: posix.fd_t) !Key {
     if (!(try pollReadable(fd, 30))) return .cancel;
     const b = (try readByte(fd)) orelse return .cancel;
@@ -833,6 +835,7 @@ fn parseEscape(fd: posix.fd_t) !Key {
         'B' => .down,
         else => .ignore,
     };
+    if (std.mem.eql(u8, params[0..n], "3")) return .delete;
     for (word_delete_params) |p| {
         if (std.mem.eql(u8, params[0..n], p)) return .delete_word;
     }
@@ -854,7 +857,45 @@ fn readKey(fd: posix.fd_t) !Key {
     }
 }
 
-fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) !?[]const u8 {
+/// Exit status 0: the shell puts the text written on stdout on the prompt as the selected command.
+const exit_accept: u8 = 0;
+
+/// Exit status 2: the shell deletes the text written on stdout from its history through the hint plugin and rewrites the history file.
+const exit_delete: u8 = 2;
+
+/// Exit status 1: the shell leaves the prompt unchanged; a write error exits with this code too, so a partial payload is never taken for a command or a delete.
+const exit_cancel: u8 = 1;
+
+/// The outcome of a picker session: the text to accept onto the prompt, the text whose history entries the shell should delete, or a cancel with no text to act on.
+const Choice = union(enum) {
+    accept: []const u8,
+    delete: []const u8,
+    cancel,
+};
+
+/// The outcome `key` produces at the current selection, or null when `key` leaves the picker open; Enter and Delete both take the selected match's text, and either cancels when no match is shown.
+/// The caller holds `sel` inside `matches` whenever `matches` is non-empty; the `.delete` text is the picker entry's stored text, which `src/plugin.zig`'s `deleteHistoryText` matches byte for byte.
+fn finishChoice(entries: []const Entry, matches: []const Match, sel: usize, key: Key) ?Choice {
+    const deletes = switch (key) {
+        .accept => false,
+        .delete => true,
+        else => return null,
+    };
+    if (matches.len == 0) return .cancel;
+    const text = entries[matches[sel].index].text;
+    return if (deletes) .{ .delete = text } else .{ .accept = text };
+}
+
+/// The exit status `main` exits with for `choice`: 0 accepts, 2 deletes, 1 cancels.
+fn choiceExitCode(choice: Choice) u8 {
+    return switch (choice) {
+        .accept => exit_accept,
+        .delete => exit_delete,
+        .cancel => exit_cancel,
+    };
+}
+
+fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) !Choice {
     const tty = posix.openat(posix.AT.FDCWD, "/dev/tty", .{ .ACCMODE = .RDWR }, 0) catch return error.NoTerminal;
     const orig = posix.tcgetattr(tty) catch {
         _ = posix.system.close(tty);
@@ -912,11 +953,8 @@ fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) !?[]const u8 {
 
         const key = try readKey(tty);
         switch (key) {
-            .eof, .cancel => return null,
-            .accept => {
-                if (matches.items.len == 0) return null;
-                return entries[matches.items[sel].index].text;
-            },
+            .eof, .cancel => return .cancel,
+            .accept, .delete => return finishChoice(entries, matches.items, sel, key) orelse .cancel,
             .char => |c| {
                 try query.append(gpa, c);
                 dirty_rank = true;
@@ -988,35 +1026,40 @@ pub fn main() !void {
             else => "bash-fuzzy-history-search: cannot read history\n",
         };
         writeAll(posix.STDERR_FILENO, msg) catch {};
-        std.process.exit(1);
+        std.process.exit(exit_cancel);
     };
     defer gpa.free(input);
 
     const entries = parseHistory(gpa, input) catch {
         writeAll(posix.STDERR_FILENO, "bash-fuzzy-history-search: out of memory\n") catch {};
-        std.process.exit(1);
+        std.process.exit(exit_cancel);
     };
     defer gpa.free(entries);
 
     if (entries.len == 0) {
         writeAll(posix.STDERR_FILENO, "bash-fuzzy-history-search: history is empty\n") catch {};
-        std.process.exit(1);
+        std.process.exit(exit_cancel);
     }
 
-    const chosen = runInteractive(gpa, entries) catch |err| {
+    const choice = runInteractive(gpa, entries) catch |err| {
         const msg = switch (err) {
             error.NoTerminal => "bash-fuzzy-history-search: cannot open /dev/tty; run this from a terminal\n",
             else => "bash-fuzzy-history-search: terminal error\n",
         };
         writeAll(posix.STDERR_FILENO, msg) catch {};
-        std.process.exit(1);
+        std.process.exit(exit_cancel);
     };
-    if (chosen) |text| {
-        writeAll(posix.STDOUT_FILENO, text) catch std.process.exit(1);
-        writeAll(posix.STDOUT_FILENO, "\n") catch std.process.exit(1);
-    } else {
-        std.process.exit(1);
+
+    const payload: ?[]const u8 = switch (choice) {
+        .accept => |text| text,
+        .delete => |text| text,
+        .cancel => null,
+    };
+    if (payload) |text| {
+        writeAll(posix.STDOUT_FILENO, text) catch std.process.exit(exit_cancel);
+        writeAll(posix.STDOUT_FILENO, "\n") catch std.process.exit(exit_cancel);
     }
+    std.process.exit(choiceExitCode(choice));
 }
 
 test "strip history number prefix" {
@@ -1705,8 +1748,8 @@ test "removed keys are ignored" {
     try readKeysFromBytes("\t\x17\x15\x0c\x13\x12\x07\x1b[Z\x1b[5~\x1b[6~", &keys);
     for (keys) |k| try expectKey(.ignore, k);
 
-    var seqs: [3]Key = undefined;
-    try readKeysFromBytes("\x1b[3~\x1b[1;5~\x1b[3;2~", &seqs);
+    var seqs: [2]Key = undefined;
+    try readKeysFromBytes("\x1b[1;5~\x1b[3;2~", &seqs);
     for (seqs) |k| try expectKey(.ignore, k);
 }
 
@@ -1761,6 +1804,62 @@ test "word deletion keys" {
         try readKeysFromBytes(other_keys, keys[0..1]);
         try expectKey(.delete_word, keys[0]);
     }
+}
+
+test "the Delete key reads as delete while modified sequences keep their meaning" {
+    var keys: [1]Key = undefined;
+
+    // Plain Delete is the only sequence that asks for a history deletion.
+    try readKeysFromBytes("\x1b[3~", &keys);
+    try expectKey(.delete, keys[0]);
+
+    // Other modified CSI sequences are still ignored.
+    var ignored: [3]Key = undefined;
+    try readKeysFromBytes("\x1b[1~\x1b[3;2~\x1b[1;5~", &ignored);
+    for (ignored) |k| try expectKey(.ignore, k);
+
+    // Ctrl-Backspace and Alt-Backspace keep deleting a word in both the kitty and modifyOtherKeys forms.
+    var word: [4]Key = undefined;
+    try readKeysFromBytes("\x1b[3;5~\x1b[27;5;3~\x1b[3;5u\x1b[127;3u", &word);
+    for (word) |k| try expectKey(.delete_word, k);
+}
+
+test "Enter and Delete carry the selected match's text out of the picker" {
+    const entries = [_]Entry{
+        .{ .text = "echo one", .recency = 0 },
+        .{ .text = "echo two", .recency = 1 },
+        .{ .text = "echo three", .recency = 2 },
+    };
+    const matches = [_]Match{
+        .{ .index = 0, .cost = 0, .fold = false },
+        .{ .index = 2, .cost = 0, .fold = false },
+    };
+
+    // The selection points at the second match, so Enter accepts that match's text and Delete asks for it to be deleted.
+    const accepted = finishChoice(&entries, &matches, 1, .accept).?;
+    try std.testing.expectEqualStrings("echo three", accepted.accept);
+
+    const deleted = finishChoice(&entries, &matches, 1, .delete).?;
+    try std.testing.expectEqualStrings("echo three", deleted.delete);
+
+    // An empty match list turns both keys into a cancel, so neither can act on a match that is not on screen.
+    const no_matches = [_]Match{};
+    const cancelled_accept = finishChoice(&entries, &no_matches, 0, .accept).?;
+    try std.testing.expect(std.meta.activeTag(cancelled_accept) == .cancel);
+    const cancelled_delete = finishChoice(&entries, &no_matches, 0, .delete).?;
+    try std.testing.expect(std.meta.activeTag(cancelled_delete) == .cancel);
+
+    // Every other key leaves the picker open.
+    try std.testing.expect(finishChoice(&entries, &matches, 1, .down) == null);
+    try std.testing.expect(finishChoice(&entries, &matches, 1, .backspace) == null);
+    try std.testing.expect(finishChoice(&entries, &matches, 1, .ignore) == null);
+    try std.testing.expect(finishChoice(&entries, &matches, 1, .cancel) == null);
+}
+
+test "the exit status tells accept, delete and cancel apart" {
+    try std.testing.expectEqual(@as(u8, 0), choiceExitCode(.{ .accept = "echo one" }));
+    try std.testing.expectEqual(@as(u8, 2), choiceExitCode(.{ .delete = "echo one" }));
+    try std.testing.expectEqual(@as(u8, 1), choiceExitCode(.cancel));
 }
 
 test "box geometry clamps to the terminal and leaves the prompt line above the box" {

@@ -1,8 +1,9 @@
-//! The bash-history-autocomplete hint plugin, a bash loadable builtin that draws the rest of the newest matching history line in dim text at the prompt.
+//! The bash-history-autocomplete hint plugin, a bash loadable builtin that draws the rest of the newest matching history line in dim text at the prompt and deletes a text's history entries on request.
 //!
 //! It assumes Linux on LP64 with glibc 2.34 or newer, where `dlsym` lives in libc and needs no `libdl`, and bash 5.2 or 5.3 with readline 8.2 or 8.3, whose LP64 C struct layouts it mirrors by hand in `WordDesc`, `WordList`, `Builtin` and `HistEntry`; only readline's version is checked at load, so the bash-side layouts are assumed.
 //! A load under a readline whose `rl_readline_version` reports anything other than 8.2 or 8.3 fails, naming the version it found.
 //! `rl_point`, `rl_end`, `rl_key_sequence_length` and `history_length` are read from readline's live state and checked as far as those values allow: `currentLine` returns null when `point <= 0` or `end < point`, `guards` clamps both non-negative, `keyFallback` reads the key sequence readline reports only when its length matches the binding's, and the history walk stops at the array's null entry as well as at `history_length`, so a desynced length cannot walk past the terminator.
+//! The `delete` subcommand re-reads `history_list` and `history_length` for every entry it removes and hands `remove_history` an index inside that length, then frees the entry it gets back; what stays taken on trust there is that readline's `remove_history` and `free_history_entry` act on the list `history_list` reports and that `history_length` agrees with that list at the instant of the call.
 //! What stays taken on trust is that `rl_line_buffer` holds the `rl_point` bytes readline reports there and `rl_executing_keyseq` holds the `rl_key_sequence_length` bytes it reports, which no check inside the process can verify.
 
 const std = @import("std");
@@ -76,6 +77,12 @@ const ScreenSizeFn = *const fn (*c_int, *c_int) callconv(.c) void;
 /// `history_list ()`, which returns a null-terminated array of entries, or null when the history list is empty.
 const HistoryListFn = *const fn () callconv(.c) ?[*]?*HistEntry;
 
+/// `remove_history (int which)`: removes one entry by index, shifts the later entries down by one, decrements `history_length` and hands the removed entry back unfreed.
+const RemoveHistoryFn = *const fn (c_int) callconv(.c) ?*HistEntry;
+
+/// `free_history_entry (HIST_ENTRY *)`: frees an entry `remove_history` handed back, as bash's own `history -d` does with the entry it removes.
+const FreeHistoryEntryFn = *const fn (*HistEntry) callconv(.c) ?*HistEntry;
+
 const BindKeyseqFn = *const fn ([*:0]const u8, CommandFn, Keymap) callconv(.c) c_int;
 
 /// `rl_function_of_keyseq (const char *keyseq, Keymap map, int *type)`: the command a key sequence runs, and through `type` whether the entry holds a command at all.
@@ -96,6 +103,8 @@ const Raw = struct {
     rl_get_screen_size: *anyopaque,
     history_list: *anyopaque,
     history_length: *anyopaque,
+    remove_history: *anyopaque,
+    free_history_entry: *anyopaque,
     rl_outstream: *anyopaque,
     rl_line_buffer: *anyopaque,
     rl_point: *anyopaque,
@@ -130,6 +139,8 @@ const Syms = struct {
     get_screen_size: ScreenSizeFn,
     history_list: HistoryListFn,
     history_length: *c_int,
+    history_remove: RemoveHistoryFn,
+    history_free_entry: FreeHistoryEntryFn,
     outstream: *?*anyopaque,
     line_buffer: *?[*:0]u8,
     point: *c_int,
@@ -384,6 +395,8 @@ fn resolveSyms() ?Syms {
         .get_screen_size = resolved(ScreenSizeFn, raw.rl_get_screen_size),
         .history_list = resolved(HistoryListFn, raw.history_list),
         .history_length = resolved(*c_int, raw.history_length),
+        .history_remove = resolved(RemoveHistoryFn, raw.remove_history),
+        .history_free_entry = resolved(FreeHistoryEntryFn, raw.free_history_entry),
         .outstream = resolved(*?*anyopaque, raw.rl_outstream),
         .line_buffer = resolved(*?[*:0]u8, raw.rl_line_buffer),
         .point = resolved(*c_int, raw.rl_point),
@@ -462,6 +475,32 @@ fn historyEntries(list: [*]const ?*HistEntry, length: c_int) []const ?*HistEntry
     var count: usize = 0;
     while (count < max and list[count] != null) : (count += 1) {}
     return list[0..count];
+}
+
+/// The newest index in `entries` whose entry text equals `text` byte for byte, or null when none does; an entry whose `line` is null is skipped. The comparison is case-sensitive with no trimming and no pattern matching, so an entry differing in any byte stays.
+fn lastMatchingIndex(entries: []const ?*HistEntry, text: []const u8) ?usize {
+    var i = entries.len;
+    while (i > 0) {
+        i -= 1;
+        const entry = entries[i] orelse continue;
+        const line = entry.line orelse continue;
+        if (std.mem.eql(u8, std.mem.span(line), text)) return i;
+    }
+    return null;
+}
+
+/// Deletes every history entry whose text equals `text` byte for byte and returns how many were removed, touching no file; the widget's `history -w` writes the shortened list to `$HISTFILE`. The text arrives from `src/main.zig`'s `finishChoice`, which sends a picker entry's stored text, so the match is exact with no adjustment either side.
+/// Each pass re-reads `history_list` and `history_length` and removes the newest matching index, so every index is computed against the list as it stands and no index survives a removal; the loop ends when no entry matches or `remove_history` returns null, so a list that disagrees with the plugin cannot spin it.
+fn deleteHistoryText(s: *const Syms, text: []const u8) usize {
+    var removed: usize = 0;
+    while (true) {
+        const list = s.history_list() orelse return removed;
+        const entries = historyEntries(list, s.history_length.*);
+        const which = lastMatchingIndex(entries, text) orelse return removed;
+        const entry = s.history_remove(@intCast(which)) orelse return removed;
+        _ = s.history_free_entry(entry);
+        removed += 1;
+    }
 }
 
 /// The suffix of the newest history entry that starts with `line`, or null when history holds none; `history_length` bounds the walk, the array's own null entry ends it, and the list itself may be absent.
@@ -754,23 +793,41 @@ fn trapPanic(msg: []const u8, first_trace_addr: ?usize) noreturn {
 /// A test build keeps the default handler, where a panic in the suite reports its message and trace instead of trapping with nothing to read.
 pub const panic = if (@import("builtin").is_test) std.debug.FullPanic(std.debug.defaultPanic) else std.debug.FullPanic(trapPanic);
 
-/// The builtin itself does nothing beyond existing: the hint is drawn by the redisplay hook.
-fn hintBuiltin(list: ?*WordList) callconv(.c) c_int {
-    _ = list;
-    return 0; // Bash's `EXECUTION_SUCCESS`.
+/// The one-line usage message for a `bash_history_autocomplete` invocation the builtin does not accept.
+const usage_message = "bash_history_autocomplete: usage: bash_history_autocomplete delete <text>\n";
+
+/// Writes `usage_message` to stderr and returns the status for a usage error, `EX_USAGE`.
+fn usageError() c_int {
+    writeStderr(usage_message);
+    return 2; // Bash's `EX_USAGE`.
+}
+
+/// The `bash_history_autocomplete` builtin: with no arguments it succeeds and does nothing, since the hint is drawn by the redisplay hook; `delete <text>` deletes every history entry whose text equals `<text>`; anything else prints the usage message and fails.
+/// Bash hands a builtin only its argument words, with the builtin name left out of the `WordList`, so the first word is the subcommand.
+fn builtinDispatch(list: ?*WordList) callconv(.c) c_int {
+    const sub = list orelse return 0; // Bash's `EXECUTION_SUCCESS`.
+    if (!std.mem.eql(u8, std.mem.span(sub.word.word), "delete")) return usageError();
+    const text_word = sub.next orelse return usageError();
+    if (text_word.next != null) return usageError();
+    const text = std.mem.span(text_word.word.word);
+    if (text.len == 0) return usageError();
+    const s = if (syms) |*v| v else return 1; // Bash's `EXECUTION_FAILURE`.
+    if (deleteHistoryText(s, text) > 0) return 0; // Bash's `EXECUTION_SUCCESS`.
+    return 1; // Bash's `EXECUTION_FAILURE`.
 }
 
 const bash_history_autocomplete_long_doc = [_]?[*:0]const u8{
     "bash_history_autocomplete draws the rest of the newest matching history line in dim text at the prompt.",
+    "bash_history_autocomplete delete <text> deletes every history entry whose text is exactly <text> from the shell's in-memory history without writing any file, and returns 0 when it deleted one and 1 when none matched.",
     null,
 };
 
 export var bash_history_autocomplete_struct: Builtin = .{
     .name = "bash_history_autocomplete",
-    .function = hintBuiltin,
+    .function = builtinDispatch,
     .flags = 0x01, // `BUILTIN_ENABLED`.
     .long_doc = &bash_history_autocomplete_long_doc,
-    .short_doc = "Draw the rest of the newest matching history line in dim text at the prompt",
+    .short_doc = "Draw the rest of the newest matching history line in dim text at the prompt, or delete a command from history",
     .handle = null,
 };
 
@@ -1133,6 +1190,259 @@ test "a history entry is read no further than the bytes a hint can draw from" {
     var plain = HistEntry{ .line = &plain_text, .timestamp = null, .data = null };
     const non_printable_newest = [_]?*HistEntry{ &plain, &wide };
     try std.testing.expectEqualStrings("w", findHistoryGhost("echo ", &non_printable_newest).?);
+}
+
+/// The history array the deletion tests walk, oldest first with a null terminator, as `history_list` hands it back.
+var fake_delete_history: [8]?*HistEntry = @splat(null);
+
+/// The fake `history_length` the deletion tests' `Syms` points at; the fake `remove_history` updates it as readline updates the real one.
+var fake_delete_length: c_int = 0;
+
+/// Stands in for `history_list` in the deletion tests.
+fn fakeDeleteHistoryList() callconv(.c) ?[*]?*HistEntry {
+    return &fake_delete_history;
+}
+
+/// The indices the fake `remove_history` was given, in call order, so a test can see that deletions run newest first.
+var fake_removed_indices: [8]c_int = undefined;
+var fake_removed_count: usize = 0;
+
+/// Stands in for `remove_history`: it records the index, shifts the entries after it down by one, decrements the fake `history_length`, null-terminates the shortened array and returns the removed entry unfreed, as readline does.
+fn fakeRemoveHistory(which: c_int) callconv(.c) ?*HistEntry {
+    if (which < 0 or which >= fake_delete_length) return null;
+    fake_removed_indices[fake_removed_count] = which;
+    fake_removed_count += 1;
+    const index: usize = @intCast(which);
+    const removed = fake_delete_history[index];
+    const length: usize = @intCast(fake_delete_length);
+    var i = index;
+    while (i + 1 < length) : (i += 1) fake_delete_history[i] = fake_delete_history[i + 1];
+    fake_delete_length -= 1;
+    fake_delete_history[@intCast(fake_delete_length)] = null;
+    return removed;
+}
+
+/// Stands in for a `remove_history` that removes nothing: it counts its calls and returns null, so a deletion loop it feeds ends on the first call.
+var fake_remove_null_calls: usize = 0;
+
+fn fakeRemoveHistoryNull(which: c_int) callconv(.c) ?*HistEntry {
+    _ = which;
+    fake_remove_null_calls += 1;
+    return null;
+}
+
+/// Counts the entries the fake `free_history_entry` was handed, so a test can see each removed entry freed once.
+var fake_freed_count: usize = 0;
+
+/// Stands in for `free_history_entry`: it counts the entry and returns null, since the plugin ignores the returned pointer.
+fn fakeFreeHistoryEntry(entry: *HistEntry) callconv(.c) ?*HistEntry {
+    _ = entry;
+    fake_freed_count += 1;
+    return null;
+}
+
+/// Clears the deletion fixture's array, length and call records, so a test starts from a list of its own.
+fn resetDeleteFixture() void {
+    fake_delete_history = @splat(null);
+    fake_delete_length = 0;
+    fake_removed_count = 0;
+    fake_freed_count = 0;
+    fake_remove_null_calls = 0;
+}
+
+/// A `Syms` whose history fields point at the deletion fixture, so a test drives `deleteHistoryText` without readline.
+fn deletionSyms() Syms {
+    var s = zeroedSyms();
+    s.history_list = &fakeDeleteHistoryList;
+    s.history_length = &fake_delete_length;
+    s.history_remove = &fakeRemoveHistory;
+    s.history_free_entry = &fakeFreeHistoryEntry;
+    return s;
+}
+
+test "the newest entry with exactly the requested text supplies the index" {
+    var one_text = "echo one".*;
+    var again_text = "echo one".*;
+    var upper_text = "Echo one".*;
+    var longer_text = "echo one more".*;
+    var shorter_text = "echo on".*;
+    var other_text = "echo two".*;
+    var blank = HistEntry{ .line = null, .timestamp = null, .data = null };
+    var one = HistEntry{ .line = &one_text, .timestamp = null, .data = null };
+    var again = HistEntry{ .line = &again_text, .timestamp = null, .data = null };
+    var upper = HistEntry{ .line = &upper_text, .timestamp = null, .data = null };
+    var longer = HistEntry{ .line = &longer_text, .timestamp = null, .data = null };
+    var shorter = HistEntry{ .line = &shorter_text, .timestamp = null, .data = null };
+    var other = HistEntry{ .line = &other_text, .timestamp = null, .data = null };
+
+    // The newest identical entry wins over the older copy.
+    const copies = [_]?*HistEntry{ &one, &again };
+    try std.testing.expectEqual(@as(?usize, 1), lastMatchingIndex(&copies, "echo one"));
+
+    // A null line is skipped, so an older exact match is still found.
+    const with_null = [_]?*HistEntry{ &one, &blank };
+    try std.testing.expectEqual(@as(?usize, 0), lastMatchingIndex(&with_null, "echo one"));
+
+    // Case, length and content all have to match exactly.
+    const near = [_]?*HistEntry{ &upper, &longer, &shorter, &other };
+    try std.testing.expectEqual(@as(?usize, null), lastMatchingIndex(&near, "echo one"));
+
+    // Absent text finds nothing.
+    try std.testing.expectEqual(@as(?usize, null), lastMatchingIndex(&copies, "echo three"));
+}
+
+test "delete removes every exact copy newest first and frees each removed entry" {
+    resetDeleteFixture();
+    defer resetDeleteFixture();
+
+    var one_text = "echo one".*;
+    var one_again_text = "echo one".*;
+    var ls_text = "ls ".*;
+    var two_text = "echo two".*;
+    var one = HistEntry{ .line = &one_text, .timestamp = null, .data = null };
+    var one_again = HistEntry{ .line = &one_again_text, .timestamp = null, .data = null };
+    var ls = HistEntry{ .line = &ls_text, .timestamp = null, .data = null };
+    var two = HistEntry{ .line = &two_text, .timestamp = null, .data = null };
+    fake_delete_history[0] = &one;
+    fake_delete_history[1] = &ls;
+    fake_delete_history[2] = &one_again;
+    fake_delete_history[3] = &two;
+    fake_delete_length = 4;
+    const s = deletionSyms();
+
+    // Both copies of the duplicated text go, newest first, and each removed entry is freed once; the unrelated entries stay and `history_length` matches the array.
+    try std.testing.expectEqual(@as(usize, 2), deleteHistoryText(&s, "echo one"));
+    try std.testing.expectEqual(@as(c_int, 2), fake_delete_length);
+    try std.testing.expectEqual(@as(usize, 2), fake_removed_count);
+    try std.testing.expectEqual(@as(c_int, 2), fake_removed_indices[0]);
+    try std.testing.expectEqual(@as(c_int, 0), fake_removed_indices[1]);
+    try std.testing.expectEqual(@as(usize, 2), fake_freed_count);
+    try std.testing.expect(fake_delete_history[0] == &ls);
+    try std.testing.expect(fake_delete_history[1] == &two);
+    try std.testing.expect(fake_delete_history[2] == null);
+
+    // A text that differs by a trailing space does not match, so the `ls ` entry stays and no removal is attempted.
+    try std.testing.expectEqual(@as(usize, 0), deleteHistoryText(&s, "ls"));
+    try std.testing.expectEqual(@as(usize, 2), fake_removed_count);
+    try std.testing.expectEqual(@as(c_int, 2), fake_delete_length);
+
+    // Absent text removes nothing and does not call `remove_history`.
+    try std.testing.expectEqual(@as(usize, 0), deleteHistoryText(&s, "echo three"));
+    try std.testing.expectEqual(@as(usize, 2), fake_removed_count);
+}
+
+test "a remove_history that returns null ends the deletion loop after one call" {
+    resetDeleteFixture();
+    defer resetDeleteFixture();
+
+    var one_text = "echo one".*;
+    var one_again_text = "echo one".*;
+    var one = HistEntry{ .line = &one_text, .timestamp = null, .data = null };
+    var one_again = HistEntry{ .line = &one_again_text, .timestamp = null, .data = null };
+    fake_delete_history[0] = &one;
+    fake_delete_history[1] = &one_again;
+    fake_delete_length = 2;
+    var s = deletionSyms();
+    s.history_remove = &fakeRemoveHistoryNull;
+
+    // Nothing was removed, so the count stays zero, and the loop stops rather than retrying forever on a list that still matches.
+    try std.testing.expectEqual(@as(usize, 0), deleteHistoryText(&s, "echo one"));
+    try std.testing.expectEqual(@as(usize, 1), fake_remove_null_calls);
+    try std.testing.expectEqual(@as(usize, 0), fake_freed_count);
+    try std.testing.expectEqual(@as(c_int, 2), fake_delete_length);
+}
+
+/// Builds the argument `WordList` chain bash hands a builtin over `words`, with the builtin name left out: node `i` holds word `i`, and the last node's `next` is null.
+fn argList(words: []const [*:0]u8, nodes: []WordList, descs: []WordDesc) ?*WordList {
+    if (words.len == 0) return null;
+    for (words, 0..) |word, i| {
+        descs[i] = .{ .word = word, .flags = 0 };
+        nodes[i] = .{ .next = if (i + 1 < words.len) &nodes[i + 1] else null, .word = &descs[i] };
+    }
+    return &nodes[0];
+}
+
+test "bare bash_history_autocomplete succeeds and delete removes every matching entry" {
+    resetHookState();
+    defer resetHookState();
+    resetDeleteFixture();
+    defer resetDeleteFixture();
+
+    var sub = "delete".*;
+    var one_text = "echo one".*;
+    var one_again_text = "echo one".*;
+    var two_text = "echo two".*;
+    var one = HistEntry{ .line = &one_text, .timestamp = null, .data = null };
+    var one_again = HistEntry{ .line = &one_again_text, .timestamp = null, .data = null };
+    var two = HistEntry{ .line = &two_text, .timestamp = null, .data = null };
+    fake_delete_history[0] = &one;
+    fake_delete_history[1] = &one_again;
+    fake_delete_history[2] = &two;
+    fake_delete_length = 3;
+    syms = deletionSyms();
+
+    var nodes: [2]WordList = undefined;
+    var descs: [2]WordDesc = undefined;
+
+    // With no arguments the builtin succeeds and leaves the history list alone.
+    try std.testing.expectEqual(@as(c_int, 0), builtinDispatch(null));
+    try std.testing.expectEqual(@as(usize, 0), fake_removed_count);
+    try std.testing.expectEqual(@as(c_int, 3), fake_delete_length);
+
+    // `delete <text>` removes every identical entry and succeeds.
+    var text_word = "echo one".*;
+    var args = [_][*:0]u8{ &sub, &text_word };
+    try std.testing.expectEqual(@as(c_int, 0), builtinDispatch(argList(&args, &nodes, &descs)));
+    try std.testing.expectEqual(@as(c_int, 1), fake_delete_length);
+    try std.testing.expectEqual(@as(usize, 2), fake_removed_count);
+    try std.testing.expectEqual(@as(usize, 2), fake_freed_count);
+
+    // `delete <text>` for text no entry holds fails with 1 and removes nothing.
+    var absent_word = "echo three".*;
+    var absent_args = [_][*:0]u8{ &sub, &absent_word };
+    try std.testing.expectEqual(@as(c_int, 1), builtinDispatch(argList(&absent_args, &nodes, &descs)));
+    try std.testing.expectEqual(@as(usize, 2), fake_removed_count);
+    try std.testing.expectEqual(@as(c_int, 1), fake_delete_length);
+}
+
+test "a malformed delete and an unknown subcommand fail with usage and remove nothing" {
+    resetHookState();
+    defer resetHookState();
+    resetDeleteFixture();
+    defer resetDeleteFixture();
+
+    var sub = "delete".*;
+    var unknown = "hint".*;
+    var empty = "".*;
+    var one_text = "echo one".*;
+    var one = HistEntry{ .line = &one_text, .timestamp = null, .data = null };
+    fake_delete_history[0] = &one;
+    fake_delete_length = 1;
+    syms = deletionSyms();
+
+    var nodes: [4]WordList = undefined;
+    var descs: [4]WordDesc = undefined;
+
+    // `delete` with no text is a usage error.
+    var missing = [_][*:0]u8{&sub};
+    try std.testing.expectEqual(@as(c_int, 2), builtinDispatch(argList(&missing, &nodes, &descs)));
+
+    // `delete ""` is a usage error too: empty text can never be a stored command.
+    var empty_args = [_][*:0]u8{ &sub, &empty };
+    try std.testing.expectEqual(@as(c_int, 2), builtinDispatch(argList(&empty_args, &nodes, &descs)));
+
+    // A second word after the text is a usage error.
+    var extra_args = [_][*:0]u8{ &sub, &one_text, &one_text };
+    try std.testing.expectEqual(@as(c_int, 2), builtinDispatch(argList(&extra_args, &nodes, &descs)));
+
+    // An unknown subcommand is a usage error.
+    var unknown_args = [_][*:0]u8{&unknown};
+    try std.testing.expectEqual(@as(c_int, 2), builtinDispatch(argList(&unknown_args, &nodes, &descs)));
+
+    // None of the malformed calls touched the history list.
+    try std.testing.expectEqual(@as(usize, 0), fake_removed_count);
+    try std.testing.expectEqual(@as(usize, 0), fake_freed_count);
+    try std.testing.expectEqual(@as(c_int, 1), fake_delete_length);
 }
 
 /// Stands in for readline's `rl_insert_text`: it records the text it was given and moves the fake line's end and point past it, as readline does.

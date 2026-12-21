@@ -502,8 +502,34 @@ fn columnOffset(text: []const u8, max_cols: usize) usize {
 }
 
 const max_box_rows: usize = 10;
-const selection_prefix = "> ";
-const plain_prefix = "  ";
+
+/// Decimal digits in `n`, at least 1. Every row of one frame spends the same columns on its rank, so the numbers line up on their right edge whatever the window shows.
+fn numberWidth(n: usize) usize {
+    var width: usize = 1;
+    var value = n;
+    while (value >= 10) : (value /= 10) width += 1;
+    return width;
+}
+
+/// Display columns a result row spends on its prefix: the selection marker, the rank right-aligned in `numberWidth` columns, and one space.
+fn prefixWidth(n: usize) usize {
+    return numberWidth(n) + 2;
+}
+
+/// Writes one result row's prefix into `buf` and returns its `width + 2` columns: `>` on a selected row's first line and a space otherwise, then the 1-based `number` right-aligned in `width` columns, then one space. A `number` of 0 writes a blank field of the same width, which is what a wrapped continuation line of the selected row carries so the marker and the rank appear once per match. A caller's `width` is at least `numberWidth(number)`, so no digit is dropped.
+fn rowPrefix(buf: []u8, width: usize, number: usize, selected: bool) []const u8 {
+    @memset(buf[0 .. width + 2], ' ');
+    if (number == 0) return buf[0 .. width + 2];
+    buf[0] = if (selected) '>' else ' ';
+    var remaining = number;
+    var i: usize = 1 + width;
+    while (remaining > 0 and i > 1) {
+        i -= 1;
+        buf[i] = '0' + @as(u8, @intCast(remaining % 10));
+        remaining /= 10;
+    }
+    return buf[0 .. width + 2];
+}
 
 /// Byte offsets where each wrapped display line of `text` ends, filling at most `width` display columns per line; a character wider than the whole width gets a line of its own. An empty text yields one empty segment.
 fn wrapEnds(gpa: std.mem.Allocator, text: []const u8, width: usize) ![]usize {
@@ -536,13 +562,25 @@ const Layout = struct {
     rows: []UiRow,
 };
 
-/// Lays out the visible result rows for a `cols`-wide terminal with `list_rows` result lines. The selected match soft-wraps at character boundaries to `cols - 2` characters per line; other matches occupy one truncated line. `scroll_in` is the previous top match index and the returned `scroll` keeps the selected match in view. When the selected match wraps to more lines than fit, its first `list_rows` visual lines are shown. Segments are measured on the sanitised text, because that is what the rows draw and sanitisation can widen a character.
+/// Index of the first match in the window of `list_rows` display rows that shows selection `sel` among `n` matches, where the selected match needs `wrapped_rows` display lines. The selection aims for the window's middle row `(list_rows - 1) / 2`, so `top <= sel` and `(sel - top) + @min(wrapped_rows, list_rows) <= list_rows` hold for every input. The window clamps at the first and last match, so it neither starts before the first result nor leaves blank rows past the last, except when a wrapped selection at the end of the list cannot fit: there the selected block wins and the window starts at `sel + wrapped_rows - list_rows`. An empty list or an empty window has top 0.
+fn windowTop(n: usize, sel: usize, wrapped_rows: usize, list_rows: usize) usize {
+    if (n == 0 or list_rows == 0) return 0;
+    const s = @min(sel, n - 1);
+    const h_cap = @min(wrapped_rows, list_rows);
+    const anchor = (list_rows - 1) / 2;
+    // A selected block taller than the anchor's share of the window moves the anchor up so the whole block still fits.
+    const anchor_eff = @min(anchor, list_rows - h_cap);
+    const lo = (s + h_cap) -| list_rows;
+    const hi = @max(lo, n -| list_rows);
+    return std.math.clamp(s -| anchor_eff, lo, hi);
+}
+
+/// Lays out the visible result rows for a `cols`-wide terminal with `list_rows` result lines. The selected match soft-wraps at character boundaries to the content width left after the `prefixWidth` columns of its rank; other matches occupy one truncated line. The window starts at `windowTop`, so the selected row stays on the window's middle row and the window clamps at the first and last match; the returned `scroll` is that window's top match index. When the selected match wraps to more lines than fit, its first `list_rows` visual lines are shown. Segments are measured on the sanitised text, because that is what the rows draw and sanitisation can widen a character.
 fn layoutRows(
     gpa: std.mem.Allocator,
     entries: []const Entry,
     matches: []const Match,
     sel: usize,
-    scroll_in: usize,
     cols: usize,
     list_rows: usize,
 ) !Layout {
@@ -550,17 +588,13 @@ fn layoutRows(
         return .{ .scroll = 0, .rows = try gpa.alloc(UiRow, 0) };
     }
     const s = @min(sel, matches.len - 1);
-    const content_width = if (cols > 2) cols - 2 else 1;
+    const content_width = if (cols > prefixWidth(matches.len)) cols - prefixWidth(matches.len) else 1;
     const shown = try sanitize(gpa, entries[matches[s].index].text);
     defer gpa.free(shown);
     const ends = try wrapEnds(gpa, shown, content_width);
     defer gpa.free(ends);
 
-    var top = @min(scroll_in, s);
-    while (top < s) {
-        if ((s - top) + ends.len <= list_rows) break;
-        top += 1;
-    }
+    const top = windowTop(matches.len, s, ends.len, list_rows);
 
     var rows = std.ArrayList(UiRow).empty;
     errdefer rows.deinit(gpa);
@@ -578,6 +612,13 @@ fn layoutRows(
         }
     }
     return .{ .scroll = top, .rows = try rows.toOwnedSlice(gpa) };
+}
+
+/// The selection after Up or Down among `n` matches: it moves one match and clamps at the first and last, so a held arrow key stops at either end instead of wrapping. An empty list has no selection to move.
+fn moveSelection(sel: usize, n: usize, down: bool) usize {
+    if (n == 0) return 0;
+    if (down) return @min(sel + 1, n - 1);
+    return if (sel == 0) 0 else sel - 1;
 }
 
 const BoxGeometry = struct {
@@ -622,13 +663,13 @@ fn appendBoxClose(gpa: std.mem.Allocator, out: *std.ArrayList(u8), box_rows: usi
     try out.appendSlice(gpa, "\r\x1b[?7h\x1b[?25h");
 }
 
-/// How `renderFrame` renders one laid-out row: the segment, the prefix, and the width cap that clips a single-line match.
-fn rowOptions(r: UiRow, m: Match, query: []const u8, cols: usize) RenderOptions {
+/// How `renderFrame` renders one laid-out row: the segment, the numbered `prefix` that `rowPrefix` built, and the width cap that clips a single-line match.
+fn rowOptions(r: UiRow, m: Match, query: []const u8, cols: usize, prefix: []const u8) RenderOptions {
     return .{
         .query = query,
         .fold = m.fold,
         .selected = r.selected,
-        .prefix = if (r.selected and r.start == 0) selection_prefix else plain_prefix,
+        .prefix = prefix,
         .max_width = if (r.clipped) cols else null,
         .start = r.start,
         .end = r.end,
@@ -644,11 +685,9 @@ fn renderFrame(
     matches: []const Match,
     query: []const u8,
     sel: usize,
-    scroll: *usize,
 ) !void {
-    const layout = try layoutRows(gpa, entries, matches, sel, scroll.*, geo.cols, geo.list_rows);
+    const layout = try layoutRows(gpa, entries, matches, sel, geo.cols, geo.list_rows);
     defer gpa.free(layout.rows);
-    scroll.* = layout.scroll;
 
     const shown_query = try sanitize(gpa, query);
     defer gpa.free(shown_query);
@@ -667,12 +706,15 @@ fn renderFrame(
     try out.appendSlice(gpa, shown_query[columnOffset(shown_query, displayWidth(shown_query) -| remaining)..]);
     try out.appendSlice(gpa, "\x1b[0m");
 
+    const width = numberWidth(matches.len);
     var j: usize = 0;
     while (j < geo.list_rows) : (j += 1) {
         try out.appendSlice(gpa, "\r\n\x1b[2K");
         if (j < layout.rows.len) {
             const r = layout.rows[j];
-            try renderRow(gpa, out, entries[matches[r.match].index].text, rowOptions(r, matches[r.match], query, geo.cols));
+            var pbuf: [32]u8 = undefined;
+            const prefix = rowPrefix(&pbuf, width, if (r.start == 0) r.match + 1 else 0, r.selected);
+            try renderRow(gpa, out, entries[matches[r.match].index].text, rowOptions(r, matches[r.match], query, geo.cols, prefix));
         }
     }
     try out.appendSlice(gpa, "\r");
@@ -686,11 +728,10 @@ fn draw(
     matches: []const Match,
     query: []const u8,
     sel: usize,
-    scroll: *usize,
 ) !void {
     var out = std.ArrayList(u8).empty;
     defer out.deinit(gpa);
-    try renderFrame(gpa, &out, geo, entries, matches, query, sel, scroll);
+    try renderFrame(gpa, &out, geo, entries, matches, query, sel);
     try writeAll(tty, out.items);
 }
 
@@ -844,7 +885,6 @@ fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) !?[]const u8 {
     var matches = std.ArrayList(Match).empty;
     defer matches.deinit(gpa);
     var sel: usize = 0;
-    var scroll: usize = 0;
     var dirty_rank = true;
     var dirty_draw = true;
 
@@ -855,12 +895,11 @@ fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) !?[]const u8 {
             matches.clearRetainingCapacity();
             try matches.appendSlice(gpa, fresh);
             sel = 0;
-            scroll = 0;
             dirty_rank = false;
             dirty_draw = true;
         }
         if (dirty_draw) {
-            try draw(gpa, tty, geo, entries, matches.items, query.items, sel, &scroll);
+            try draw(gpa, tty, geo, entries, matches.items, query.items, sel);
             dirty_draw = false;
         }
 
@@ -891,13 +930,13 @@ fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) !?[]const u8 {
             },
             .up => {
                 if (matches.items.len > 0) {
-                    sel = if (sel == 0) matches.items.len - 1 else sel - 1;
+                    sel = moveSelection(sel, matches.items.len, false);
                     dirty_draw = true;
                 }
             },
             .down => {
                 if (matches.items.len > 0) {
-                    sel = (sel + 1) % matches.items.len;
+                    sel = moveSelection(sel, matches.items.len, true);
                     dirty_draw = true;
                 }
             },
@@ -1174,19 +1213,22 @@ test "wrapping measures the sanitised text so rows stay within the box" {
     defer gpa.free(matches);
     try std.testing.expectEqual(@as(usize, 1), matches.len);
 
-    // Four C1 controls are four characters raw but eight spaces once sanitised, so a 6-column box needs two lines of 4 content columns.
+    // Four C1 controls are four characters raw but eight spaces once sanitised, so a 6-column box leaves three content columns after the rank and needs three lines.
     const cols: usize = 6;
-    const layout = try layoutRows(gpa, entries, matches, 0, 0, cols, 4);
+    const layout = try layoutRows(gpa, entries, matches, 0, cols, 4);
     defer gpa.free(layout.rows);
-    try std.testing.expectEqual(@as(usize, 2), layout.rows.len);
-    try std.testing.expectEqual(@as(usize, 4), layout.rows[0].end);
-    try std.testing.expectEqual(@as(usize, 8), layout.rows[1].end);
+    try std.testing.expectEqual(@as(usize, 3), layout.rows.len);
+    try std.testing.expectEqual(@as(usize, 3), layout.rows[0].end);
+    try std.testing.expectEqual(@as(usize, 6), layout.rows[1].end);
+    try std.testing.expectEqual(@as(usize, 8), layout.rows[2].end);
 
     var out = std.ArrayList(u8).empty;
     defer out.deinit(gpa);
     for (layout.rows) |r| {
         out.clearRetainingCapacity();
-        try renderRow(gpa, &out, entries[matches[r.match].index].text, rowOptions(r, matches[r.match], "", cols));
+        var pbuf: [32]u8 = undefined;
+        const prefix = rowPrefix(&pbuf, numberWidth(matches.len), if (r.start == 0) r.match + 1 else 0, r.selected);
+        try renderRow(gpa, &out, entries[matches[r.match].index].text, rowOptions(r, matches[r.match], "", cols, prefix));
         try std.testing.expect(renderedWidth(out.items) <= cols);
     }
 }
@@ -1228,7 +1270,7 @@ test "highlighting carries across wrapped segments" {
     try std.testing.expectEqualStrings("\x1b[0mlo \x1b[0;1;4mw\x1b[0morld\x1b[0m", out.items);
 
     out.clearRetainingCapacity();
-    try renderRow(gpa, &out, "abcabc", .{ .selected = true, .start = 3, .end = 6, .prefix = plain_prefix });
+    try renderRow(gpa, &out, "abcabc", .{ .selected = true, .start = 3, .end = 6, .prefix = "  " });
     try std.testing.expectEqualStrings("\x1b[0;7m  \x1b[0;1;7;32mabc\x1b[0m", out.items);
 
     // An inverted segment renders as an empty segment instead of panicking.
@@ -1268,6 +1310,47 @@ test "column budget stops at character boundaries" {
     try std.testing.expectEqual(@as(usize, 3), columnOffset("éxé", 2));
 }
 
+test "the window anchors the selection at the middle and clamps at both ends" {
+    // An empty list has no window to place.
+    try std.testing.expectEqual(@as(usize, 0), windowTop(0, 0, 1, 9));
+
+    // Fewer results than the window has rows never scroll it.
+    try std.testing.expectEqual(@as(usize, 0), windowTop(4, 3, 1, 9));
+
+    // A list exactly as long as the window stays at the top wherever the selection is.
+    try std.testing.expectEqual(@as(usize, 0), windowTop(9, 0, 1, 9));
+    try std.testing.expectEqual(@as(usize, 0), windowTop(9, 8, 1, 9));
+
+    // The selection aims for the window's middle row, row 4 of 10, so match 5 is the first that scrolls.
+    try std.testing.expectEqual(@as(usize, 0), windowTop(20, 0, 1, 10));
+    try std.testing.expectEqual(@as(usize, 1), windowTop(20, 5, 1, 10));
+    try std.testing.expectEqual(@as(usize, 2), windowTop(20, 6, 1, 10));
+
+    // At the end of the list the window stops at the final result and the selection walks down the window instead.
+    try std.testing.expectEqual(@as(usize, 5), windowTop(15, 9, 1, 10));
+    try std.testing.expectEqual(@as(usize, 5), windowTop(15, 10, 1, 10));
+    try std.testing.expectEqual(@as(usize, 5), windowTop(15, 14, 1, 10));
+
+    // The box's list height is at most max_box_rows - 1, one row shorter than that.
+    try std.testing.expectEqual(@as(usize, 5), windowTop(15, 9, 1, 9));
+    try std.testing.expectEqual(@as(usize, 6), windowTop(15, 14, 1, 9));
+
+    // A wrapped selection at the end of the list wins over the bottom clamp so the whole block stays visible.
+    try std.testing.expectEqual(@as(usize, 8), windowTop(15, 14, 3, 9));
+
+    for (1..26) |n| {
+        for (1..11) |list_rows| {
+            for (1..list_rows + 1) |wrapped| {
+                for (0..n) |s| {
+                    const top = windowTop(n, s, wrapped, list_rows);
+                    try std.testing.expect(top <= s);
+                    try std.testing.expect((s - top) + @min(wrapped, list_rows) <= list_rows);
+                }
+            }
+        }
+    }
+}
+
 test "layout wraps only the selected row and scrolls it into view" {
     const gpa = std.testing.allocator;
     const input = "short\n0123456789abcdefghij\nother\n";
@@ -1277,20 +1360,20 @@ test "layout wraps only the selected row and scrolls it into view" {
     defer gpa.free(matches);
     // Newest first: matches[0]="other", matches[1]=long line, matches[2]="short".
 
-    // cols 12 leaves 10 columns of content; the 20-char line wraps into two lines.
-    const layout1 = try layoutRows(gpa, entries, matches, 1, 0, 12, 2);
+    // cols 12 leaves 9 columns of content after the rank; the 20-char line wraps into three lines, two of which fit.
+    const layout1 = try layoutRows(gpa, entries, matches, 1, 12, 2);
     defer gpa.free(layout1.rows);
     try std.testing.expectEqual(@as(usize, 1), layout1.scroll);
     try std.testing.expectEqual(@as(usize, 2), layout1.rows.len);
     try std.testing.expectEqual(@as(usize, 0), layout1.rows[0].start);
-    try std.testing.expectEqual(@as(usize, 10), layout1.rows[0].end);
+    try std.testing.expectEqual(@as(usize, 9), layout1.rows[0].end);
     try std.testing.expect(layout1.rows[0].selected);
-    try std.testing.expectEqual(@as(usize, 10), layout1.rows[1].start);
-    try std.testing.expectEqual(@as(usize, 20), layout1.rows[1].end);
+    try std.testing.expectEqual(@as(usize, 9), layout1.rows[1].start);
+    try std.testing.expectEqual(@as(usize, 18), layout1.rows[1].end);
     try std.testing.expect(layout1.rows[1].selected);
 
     // Selecting the last row scrolls down just enough to fit it after the long entry.
-    const layout2 = try layoutRows(gpa, entries, matches, 2, 0, 12, 2);
+    const layout2 = try layoutRows(gpa, entries, matches, 2, 12, 2);
     defer gpa.free(layout2.rows);
     try std.testing.expectEqual(@as(usize, 1), layout2.scroll);
     try std.testing.expectEqual(@as(usize, 2), layout2.rows.len);
@@ -1301,20 +1384,134 @@ test "layout wraps only the selected row and scrolls it into view" {
     try std.testing.expect(layout2.rows[1].selected);
     try std.testing.expect(!layout2.rows[1].clipped);
 
-    // A selected row taller than the list shows its first lines only.
-    const layout3 = try layoutRows(gpa, entries, matches, 1, 0, 6, 2);
+    // A selected row taller than the list shows its first lines only: at cols 6 the content is 3 columns wide.
+    const layout3 = try layoutRows(gpa, entries, matches, 1, 6, 2);
     defer gpa.free(layout3.rows);
     try std.testing.expectEqual(@as(usize, 1), layout3.scroll);
     try std.testing.expectEqual(@as(usize, 2), layout3.rows.len);
-    try std.testing.expectEqual(@as(usize, 4), layout3.rows[0].end);
-    try std.testing.expectEqual(@as(usize, 8), layout3.rows[1].end);
+    try std.testing.expectEqual(@as(usize, 3), layout3.rows[0].end);
+    try std.testing.expectEqual(@as(usize, 6), layout3.rows[1].end);
 
     // No matches produces no rows.
     const empty_matches = try computeMatches(gpa, entries, "zzz");
     defer gpa.free(empty_matches);
-    const layout4 = try layoutRows(gpa, entries, empty_matches, 0, 0, 12, 9);
+    const layout4 = try layoutRows(gpa, entries, empty_matches, 0, 12, 9);
     defer gpa.free(layout4.rows);
     try std.testing.expectEqual(@as(usize, 0), layout4.rows.len);
+}
+
+test "the visible window follows the selection, scrolls to the ends, and shows short lists whole" {
+    const gpa = std.testing.allocator;
+    const cols: usize = 40;
+
+    // Fifteen single-line entries at the box's tallest list height.
+    const input = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\no\n";
+    const entries = try parseHistory(gpa, input);
+    defer gpa.free(entries);
+    const matches = try computeMatches(gpa, entries, "");
+    defer gpa.free(matches);
+    try std.testing.expectEqual(@as(usize, 15), matches.len);
+
+    // The first selection shows the first nine results.
+    const first = try layoutRows(gpa, entries, matches, 0, cols, 9);
+    defer gpa.free(first.rows);
+    try std.testing.expectEqual(@as(usize, 0), first.scroll);
+    try std.testing.expectEqual(@as(usize, 9), first.rows.len);
+    try std.testing.expectEqual(@as(usize, 0), first.rows[0].match);
+    try std.testing.expectEqual(@as(usize, 8), first.rows[8].match);
+
+    // Match 10 sits on the window's middle row, so the window starts at match 6.
+    const middle = try layoutRows(gpa, entries, matches, 9, cols, 9);
+    defer gpa.free(middle.rows);
+    try std.testing.expectEqual(@as(usize, 5), middle.scroll);
+    try std.testing.expectEqual(@as(usize, 9), middle.rows.len);
+    try std.testing.expectEqual(@as(usize, 5), middle.rows[0].match);
+
+    // The last selection bottom-anchors the window on the final result.
+    const last = try layoutRows(gpa, entries, matches, 14, cols, 9);
+    defer gpa.free(last.rows);
+    try std.testing.expectEqual(@as(usize, 6), last.scroll);
+    try std.testing.expectEqual(@as(usize, 9), last.rows.len);
+    try std.testing.expectEqual(@as(usize, 14), last.rows[8].match);
+
+    // Four entries at the same height are all shown from the top, with the last one selected.
+    const four = try parseHistory(gpa, "a\nb\nc\nd\n");
+    defer gpa.free(four);
+    const four_matches = try computeMatches(gpa, four, "");
+    defer gpa.free(four_matches);
+    const short = try layoutRows(gpa, four, four_matches, 3, cols, 9);
+    defer gpa.free(short.rows);
+    try std.testing.expectEqual(@as(usize, 0), short.scroll);
+    try std.testing.expectEqual(@as(usize, 4), short.rows.len);
+
+    // Nine entries fill the window exactly and never scroll, even with the last one selected.
+    const nine = try parseHistory(gpa, "a\nb\nc\nd\ne\nf\ng\nh\ni\n");
+    defer gpa.free(nine);
+    const nine_matches = try computeMatches(gpa, nine, "");
+    defer gpa.free(nine_matches);
+    const exact = try layoutRows(gpa, nine, nine_matches, 8, cols, 9);
+    defer gpa.free(exact.rows);
+    try std.testing.expectEqual(@as(usize, 0), exact.scroll);
+    try std.testing.expectEqual(@as(usize, 9), exact.rows.len);
+
+    // No matches produces no rows.
+    const none = try computeMatches(gpa, entries, "zzz");
+    defer gpa.free(none);
+    const empty = try layoutRows(gpa, entries, none, 0, cols, 9);
+    defer gpa.free(empty.rows);
+    try std.testing.expectEqual(@as(usize, 0), empty.rows.len);
+    try std.testing.expectEqual(@as(usize, 0), empty.scroll);
+}
+
+test "each row carries its ranked number" {
+    const gpa = std.testing.allocator;
+
+    try std.testing.expectEqual(@as(usize, 1), numberWidth(0));
+    try std.testing.expectEqual(@as(usize, 1), numberWidth(9));
+    try std.testing.expectEqual(@as(usize, 2), numberWidth(10));
+    try std.testing.expectEqual(@as(usize, 3), numberWidth(100));
+
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("> 1 ", rowPrefix(&buf, 2, 1, true));
+    try std.testing.expectEqualStrings(">10 ", rowPrefix(&buf, 2, 10, true));
+    try std.testing.expectEqualStrings(" 10 ", rowPrefix(&buf, 2, 10, false));
+    // A wrapped continuation line blanks the marker and the number but keeps the field's width.
+    try std.testing.expectEqualStrings("    ", rowPrefix(&buf, 2, 0, true));
+
+    // Twelve results with the last one selected: the window shows ranks 4 to 12, which stay absolute ranks rather than row positions.
+    const input = "ls\npwd\necho a\necho b\necho c\necho d\necho e\necho f\necho g\necho h\necho i\necho j\n";
+    const entries = try parseHistory(gpa, input);
+    defer gpa.free(entries);
+    const matches = try computeMatches(gpa, entries, "");
+    defer gpa.free(matches);
+    try std.testing.expectEqual(@as(usize, 12), matches.len);
+
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(gpa);
+    const geo = boxGeometry(12, 40);
+    try renderFrame(gpa, &out, geo, entries, matches, "", 11);
+
+    try std.testing.expect(std.mem.indexOf(u8, out.items, " 4 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, " 10 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, " 11 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, ">12 ") != null);
+}
+
+test "selection clamps at the first and last match" {
+    try std.testing.expectEqual(@as(usize, 1), moveSelection(0, 3, true));
+    try std.testing.expectEqual(@as(usize, 2), moveSelection(1, 3, true));
+    try std.testing.expectEqual(@as(usize, 2), moveSelection(2, 3, true));
+
+    try std.testing.expectEqual(@as(usize, 1), moveSelection(2, 3, false));
+    try std.testing.expectEqual(@as(usize, 0), moveSelection(1, 3, false));
+    try std.testing.expectEqual(@as(usize, 0), moveSelection(0, 3, false));
+
+    // An empty list has no selection to move.
+    try std.testing.expectEqual(@as(usize, 0), moveSelection(0, 0, true));
+    try std.testing.expectEqual(@as(usize, 0), moveSelection(0, 0, false));
+
+    // A stale selection past the end lands on the last match instead of running off it.
+    try std.testing.expectEqual(@as(usize, 2), moveSelection(5, 3, true));
 }
 
 fn expectKey(want: Key, got: Key) !void {
@@ -1493,8 +1690,7 @@ test "a frame addresses no absolute row and leaves the cursor on the box's last 
 
     var out = std.ArrayList(u8).empty;
     defer out.deinit(gpa);
-    var scroll: usize = 0;
-    try renderFrame(gpa, &out, geo, entries, matches, "", 1, &scroll);
+    try renderFrame(gpa, &out, geo, entries, matches, "", 1);
 
     try std.testing.expect(!hasAbsoluteRow(out.items));
     // The frame rises from the box's last row to its first, then walks the box's own rows with line feeds.
@@ -1502,8 +1698,8 @@ test "a frame addresses no absolute row and leaves the cursor on the box's last 
     try std.testing.expect(std.mem.endsWith(u8, out.items, "\r"));
     try std.testing.expectEqual(@as(usize, geo.box_rows - 1), std.mem.count(u8, out.items, "\r\n"));
     try std.testing.expectEqual(@as(usize, geo.box_rows), std.mem.count(u8, out.items, "\x1b[2K"));
-    // The long selected row wraps inside the box: 18 content columns per line at this width.
-    try std.testing.expect(std.mem.indexOf(u8, out.items, "0123456789abcdefgh") != null);
+    // The long selected row wraps inside the box: 17 content columns per line after the rank at this width.
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "0123456789abcdefg") != null);
 
     // Closing the box erases each reserved row on its own, so a row below the box survives.
     out.clearRetainingCapacity();
@@ -1532,15 +1728,14 @@ test "wide characters are measured at two columns so rows stay inside the box" {
     const matches = try computeMatches(gpa, entries, "");
     defer gpa.free(matches);
 
-    // Ten columns leave eight of content, so the fourteen-column entry needs two rows of the four the box has.
+    // Ten columns leave seven of content after the rank, so the fourteen-column entry needs two rows of the four the box has.
     const geo = boxGeometry(6, 10);
     try std.testing.expectEqual(@as(usize, 5), geo.box_rows);
     try std.testing.expectEqual(@as(usize, 4), geo.list_rows);
 
     var out = std.ArrayList(u8).empty;
     defer out.deinit(gpa);
-    var scroll: usize = 0;
-    try renderFrame(gpa, &out, geo, entries, matches, "", 0, &scroll);
+    try renderFrame(gpa, &out, geo, entries, matches, "", 0);
 
     try std.testing.expect(!hasAbsoluteRow(out.items));
     // The frame still walks exactly the box's own rows and parks the cursor on the last one.
@@ -1548,12 +1743,14 @@ test "wide characters are measured at two columns so rows stay inside the box" {
     try std.testing.expectEqual(@as(usize, geo.box_rows), std.mem.count(u8, out.items, "\x1b[2K"));
     try std.testing.expect(std.mem.endsWith(u8, out.items, "\r"));
 
-    const layout = try layoutRows(gpa, entries, matches, 0, 0, geo.cols, geo.list_rows);
+    const layout = try layoutRows(gpa, entries, matches, 0, geo.cols, geo.list_rows);
     defer gpa.free(layout.rows);
     try std.testing.expectEqual(@as(usize, 2), layout.rows.len);
     for (layout.rows) |r| {
         out.clearRetainingCapacity();
-        try renderRow(gpa, &out, entries[matches[r.match].index].text, rowOptions(r, matches[r.match], "", geo.cols));
+        var pbuf: [32]u8 = undefined;
+        const prefix = rowPrefix(&pbuf, numberWidth(matches.len), if (r.start == 0) r.match + 1 else 0, r.selected);
+        try renderRow(gpa, &out, entries[matches[r.match].index].text, rowOptions(r, matches[r.match], "", geo.cols, prefix));
         try std.testing.expect(renderedWidth(out.items) <= geo.cols);
     }
 }

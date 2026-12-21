@@ -1,6 +1,8 @@
 # bash-fuzzy-history-search
 
-A tiny fuzzy search for bash history that replaces bash's built-in Ctrl-R. You type a few letters; bash-fuzzy-history-search shows the matches with the letters you typed highlighted, best match first. You see each match's rank at the start of its row, and the ranks stay absolute as the window scrolls: the first row of the window can be rank 7 rather than 1. Press Enter to put the selected command on your prompt.
+A tiny fuzzy search for bash history that replaces bash's built-in Ctrl-R. You type a few letters; bash-fuzzy-history-search shows the matches with the letters you typed highlighted, best match first. Each row starts with a marker, `>` on the selected match and a space on the others, followed by that match's rank; a selected match that wraps onto several lines shows the marker and the rank only on its first line. The ranks stay absolute as the window scrolls: the first row of the window can be rank 7 rather than 1. Press Enter to put the selected command on your prompt.
+
+The window scrolls to keep the selected match near the middle of its rows, so the results coming next stay visible as you step down. It stops at the first and last match rather than scrolling past them. A list that fits the window still scrolls in one case: when the selected match wraps to several lines near the end of the list, the wrapped rows push earlier matches off the top.
 
 An optional bash hint plugin is covered under [Hint plugin in bash](#hint-plugin-in-bash).
 

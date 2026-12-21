@@ -46,7 +46,10 @@ fn escapeStyle(s: Style, buf: *[16]u8) []const u8 {
 }
 
 const Entry = struct {
+    /// The row text the picker shows, matches the query against and puts on the prompt on Enter: the stored line with its leading whitespace and a trailing `\r` trimmed.
     text: []const u8,
+    /// The line as bash holds it, which the Delete confirmation sends to the `delete` subcommand to match byte for byte. It differs from `text` wherever a stored command begins with whitespace or ends with a `\r`; a command spanning several lines is one stored entry but several lines of `history` output, so each of its rows carries that one line.
+    stored: []const u8,
     recency: usize,
 };
 
@@ -63,15 +66,34 @@ fn isBlank(s: []const u8) bool {
     return true;
 }
 
-fn stripHistoryNumber(line: []const u8) []const u8 {
+/// The line bash stores for one line of `history` output: `line` after its history number and the whitespace that separates them, with every other byte kept, leading whitespace and a trailing `\r` included. `src/plugin.zig`'s `deleteHistoryText` matches this text byte for byte, so nothing past the number and its separator may go.
+/// Bash prints the number in a five-column field followed by two spaces, so at most two whitespace bytes are dropped after the number and a command that begins with whitespace keeps it; a line with no history number, such as a further line of a command spanning several lines, comes back whole.
+fn storedHistoryLine(line: []const u8) []const u8 {
     var i: usize = 0;
     while (i < line.len and (line[i] == ' ' or line[i] == '\t')) i += 1;
     var j = i;
     while (j < line.len and std.ascii.isDigit(line[j])) j += 1;
     if (j == i) return line;
     if (j >= line.len or (line[j] != ' ' and line[j] != '\t')) return line;
-    while (j < line.len and (line[j] == ' ' or line[j] == '\t')) j += 1;
-    return line[j..];
+    const sep = @min(j + 2, line.len);
+    var k = j;
+    while (k < sep and (line[k] == ' ' or line[k] == '\t')) k += 1;
+    return line[k..];
+}
+
+/// One line of `history` output split into the line bash stores and the text the picker shows for it: `stored` comes from `storedHistoryLine` and `shown` is that line with its leading whitespace and a trailing `\r` trimmed, which the screen cannot show and a prompt should not receive.
+const HistoryLine = struct {
+    stored: []const u8,
+    shown: []const u8,
+};
+
+fn splitHistoryLine(line: []const u8) HistoryLine {
+    const stored = storedHistoryLine(line);
+    var shown = stored;
+    if (shown.len > 0 and shown[shown.len - 1] == '\r') shown = shown[0 .. shown.len - 1];
+    var i: usize = 0;
+    while (i < shown.len and (shown[i] == ' ' or shown[i] == '\t')) i += 1;
+    return .{ .stored = stored, .shown = shown[i..] };
 }
 
 fn parseHistory(gpa: std.mem.Allocator, input: []const u8) ![]Entry {
@@ -80,7 +102,7 @@ fn parseHistory(gpa: std.mem.Allocator, input: []const u8) ![]Entry {
     var seen = std.StringHashMap(void).init(gpa);
     defer seen.deinit();
 
-    // Walk newest line to oldest so the last occurrence of a duplicate wins.
+    // Walk newest line to oldest so the last occurrence of a duplicate wins. The key is the stored line rather than the rendered row text, so a line stored with leading whitespace or a trailing `\r` keeps its own row instead of hiding behind the row that renders the same: each row then corresponds to one stored value, and no row's deletion leaves another variant of its row text behind.
     var end = input.len;
     while (end > 0) {
         if (input[end - 1] == '\n') {
@@ -89,14 +111,12 @@ fn parseHistory(gpa: std.mem.Allocator, input: []const u8) ![]Entry {
         }
         var start = end;
         while (start > 0 and input[start - 1] != '\n') start -= 1;
-        var line = input[start..end];
+        const line = splitHistoryLine(input[start..end]);
         end = start;
-        if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
-        line = stripHistoryNumber(line);
-        if (isBlank(line)) continue;
-        if (seen.contains(line)) continue;
-        try seen.put(line, {});
-        try list.append(gpa, .{ .text = line, .recency = list.items.len });
+        if (isBlank(line.shown)) continue;
+        if (seen.contains(line.stored)) continue;
+        try seen.put(line.stored, {});
+        try list.append(gpa, .{ .text = line.shown, .stored = line.stored, .recency = list.items.len });
     }
     return list.toOwnedSlice(gpa);
 }
@@ -466,12 +486,17 @@ fn renderRow(gpa: std.mem.Allocator, out: *std.ArrayList(u8), raw_line: []const 
     try out.appendSlice(gpa, escapeStyle(.{}, &buf));
 }
 
+/// Writes all of `bytes` to `fd`, treating a `write` that reports no progress as a failure, so a descriptor that accepts nothing cannot spin this loop forever. `emitChoice` rests on that: a payload is either written whole or reported as a cancel.
 fn writeAll(fd: posix.fd_t, bytes: []const u8) !void {
     var off: usize = 0;
     while (off < bytes.len) {
         const rc = posix.system.write(fd, bytes.ptr + off, bytes.len - off);
         switch (posix.errno(rc)) {
-            .SUCCESS => off += rc,
+            .SUCCESS => {
+                // The raw syscall reports the byte count as a `usize`, so a successful write that made no progress is exactly zero.
+                if (rc == 0) return error.WriteFailed;
+                off += rc;
+            },
             .INTR => {},
             else => return error.WriteFailed,
         }
@@ -683,7 +708,36 @@ fn rowOptions(r: UiRow, m: Match, query: []const u8, cols: usize, prefix: []cons
     };
 }
 
+/// Appends the row that takes the query line's place while a Delete waits for confirmation: the warning that the deletion is permanent and which keys answer it, then the text of the entry it would delete, quoted and clipped to fit. The entry text is sanitised and measured in display columns like any other row, so a control byte or a wide character in it cannot reach the terminal or push the line past `cols`, and the warning comes before the entry text so clipping a long entry never hides it.
+fn appendConfirmLine(gpa: std.mem.Allocator, out: *std.ArrayList(u8), target: []const u8, cols: usize) !void {
+    const head = "press y to delete permanently, any other key cancels: '";
+    const tail = "'";
+    const shown = try sanitize(gpa, target);
+    defer gpa.free(shown);
+
+    var msg = std.ArrayList(u8).empty;
+    defer msg.deinit(gpa);
+    try msg.appendSlice(gpa, head);
+    const avail = cols -| (head.len + tail.len);
+    if (avail > 0) {
+        var end = columnOffset(shown, avail);
+        if (end < shown.len) {
+            end = columnOffset(shown, avail - 1);
+            try msg.appendSlice(gpa, shown[0..end]);
+            try msg.appendSlice(gpa, "…");
+        } else {
+            try msg.appendSlice(gpa, shown[0..end]);
+        }
+    }
+    try msg.appendSlice(gpa, tail);
+
+    try out.appendSlice(gpa, "\x1b[0;1;7m");
+    try out.appendSlice(gpa, msg.items[0..columnOffset(msg.items, cols)]);
+    try out.appendSlice(gpa, "\x1b[0m");
+}
+
 /// Renders one frame of the box into `out`, moving only relative to the cursor: it starts from the box's last row, walks the box's own rows with line feeds, clears each row before drawing it, and parks the cursor on the last row in column 1. No absolute row is addressed, so the frame lands in the reserved rows wherever the screen has scrolled to.
+/// The query line shows the query, or, while `confirm` holds the text a pending Delete would remove, the confirmation that names that text in place of the query.
 fn renderFrame(
     gpa: std.mem.Allocator,
     out: *std.ArrayList(u8),
@@ -692,26 +746,31 @@ fn renderFrame(
     matches: []const Match,
     query: []const u8,
     sel: usize,
+    confirm: ?[]const u8,
 ) !void {
     const rows = try layoutRows(gpa, entries, matches, sel, geo.cols, geo.list_rows);
     defer gpa.free(rows);
-
-    const shown_query = try sanitize(gpa, query);
-    defer gpa.free(shown_query);
 
     try out.appendSlice(gpa, "\r");
     try appendCursorUp(gpa, out, geo.box_rows - 1);
     try out.appendSlice(gpa, "\x1b[2K");
 
-    const prompt_label = "fuzzy history> ";
-    const label_shown = @min(prompt_label.len, geo.cols);
-    try out.appendSlice(gpa, "\x1b[0;1m");
-    try out.appendSlice(gpa, prompt_label[0..label_shown]);
-    try out.appendSlice(gpa, "\x1b[0m");
-    // The label shares the query line, so a query wider than what is left drops its leading columns instead of wrapping.
-    const remaining = geo.cols - label_shown;
-    try out.appendSlice(gpa, shown_query[columnOffset(shown_query, displayWidth(shown_query) -| remaining)..]);
-    try out.appendSlice(gpa, "\x1b[0m");
+    if (confirm) |target| {
+        try appendConfirmLine(gpa, out, target, geo.cols);
+    } else {
+        const shown_query = try sanitize(gpa, query);
+        defer gpa.free(shown_query);
+
+        const prompt_label = "fuzzy history> ";
+        const label_shown = @min(prompt_label.len, geo.cols);
+        try out.appendSlice(gpa, "\x1b[0;1m");
+        try out.appendSlice(gpa, prompt_label[0..label_shown]);
+        try out.appendSlice(gpa, "\x1b[0m");
+        // The label shares the query line, so a query wider than what is left drops its leading columns instead of wrapping.
+        const remaining = geo.cols - label_shown;
+        try out.appendSlice(gpa, shown_query[columnOffset(shown_query, displayWidth(shown_query) -| remaining)..]);
+        try out.appendSlice(gpa, "\x1b[0m");
+    }
 
     const rank_width = numberWidth(matches.len);
     var j: usize = 0;
@@ -735,10 +794,11 @@ fn draw(
     matches: []const Match,
     query: []const u8,
     sel: usize,
+    confirm: ?[]const u8,
 ) !void {
     var out = std.ArrayList(u8).empty;
     defer out.deinit(gpa);
-    try renderFrame(gpa, &out, geo, entries, matches, query, sel);
+    try renderFrame(gpa, &out, geo, entries, matches, query, sel, confirm);
     try writeAll(tty, out.items);
 }
 
@@ -809,7 +869,8 @@ const word_delete_params = [_][]const u8{
 };
 
 /// A bare ESC cancels once no more bytes arrive within the timeout. ESC followed by an ordinary byte is an Alt-key sequence and is ignored, not treated as a cancel, except `ESC 0x7f` and `ESC 0x08`, which are Alt-Backspace.
-/// A `CSI 3 ~` sequence is Delete: its parameter string is exactly `3`, which no `word_delete_params` entry equals, so the modified Ctrl- and Alt-Backspace sequences stay word deletion.
+/// `CSI 3 ~` is Delete: its parameter string is `3`, which no `word_delete_params` entry equals, so the modified Ctrl- and Alt-Backspace sequences stay word deletion.
+/// `CSI 3 u` stays ignored: the kitty keyboard protocol's `u` form carries a codepoint, so it reports codepoint 3 and is no Delete report.
 fn parseEscape(fd: posix.fd_t) !Key {
     if (!(try pollReadable(fd, 30))) return .cancel;
     const b = (try readByte(fd)) orelse return .cancel;
@@ -830,12 +891,15 @@ fn parseEscape(fd: posix.fd_t) !Key {
             n += 1;
         }
     }
-    if (final != '~' and final != 'u') return switch (final) {
-        'A' => .up,
-        'B' => .down,
-        else => .ignore,
-    };
-    if (std.mem.eql(u8, params[0..n], "3")) return .delete;
+    switch (final) {
+        'A' => return .up,
+        'B' => return .down,
+        '~' => {
+            if (std.mem.eql(u8, params[0..n], "3")) return .delete;
+        },
+        'u' => {},
+        else => return .ignore,
+    }
     for (word_delete_params) |p| {
         if (std.mem.eql(u8, params[0..n], p)) return .delete_word;
     }
@@ -860,39 +924,75 @@ fn readKey(fd: posix.fd_t) !Key {
 /// Exit status 0: the shell puts the text written on stdout on the prompt as the selected command.
 const exit_accept: u8 = 0;
 
-/// Exit status 2: the shell deletes the text written on stdout from its history through the hint plugin and rewrites the history file.
+/// Exit status 2: the shell leaves the prompt unchanged and deletes the text written on stdout from its history; whatever performs that deletion is outside this program.
 const exit_delete: u8 = 2;
 
-/// Exit status 1: the shell leaves the prompt unchanged; a write error exits with this code too, so a partial payload is never taken for a command or a delete.
+/// Exit status 1: the shell leaves the prompt unchanged; a cancel, a failure exit in `main` (an unreadable history, out of memory, an empty history, no `/dev/tty`, a terminal error) and a payload write that fails all exit with this code, so a partial payload is never taken for a command or a delete.
 const exit_cancel: u8 = 1;
 
-/// The outcome of a picker session: the text to accept onto the prompt, the text whose history entries the shell should delete, or a cancel with no text to act on.
+/// The outcome of a picker session: the text to accept onto the prompt, the stored history line whose entries the shell should delete, or a cancel with no text to act on.
 const Choice = union(enum) {
     accept: []const u8,
     delete: []const u8,
     cancel,
 };
 
-/// The outcome `key` produces at the current selection, or null when `key` leaves the picker open; Enter and Delete both take the selected match's text, and either cancels when no match is shown.
-/// The caller holds `sel` inside `matches` whenever `matches` is non-empty; the `.delete` text is the picker entry's stored text, which `src/plugin.zig`'s `deleteHistoryText` matches byte for byte.
-fn finishChoice(entries: []const Entry, matches: []const Match, sel: usize, key: Key) ?Choice {
-    const deletes = switch (key) {
-        .accept => false,
-        .delete => true,
-        else => return null,
-    };
-    if (matches.len == 0) return .cancel;
-    const text = entries[matches[sel].index].text;
-    return if (deletes) .{ .delete = text } else .{ .accept = text };
+/// The keys that close the picker with a payload: Enter accepts the selected match onto the prompt and Delete asks for it to be deleted. The set is closed, so no key that leaves the picker open is representable here.
+const ClosingKey = enum { accept, delete };
+
+/// The entry the selection `sel` points at, or null when no match is shown. A `sel` at or past `matches.len` is a stale selection that is clamped to the last match, the way `windowTop`, `moveSelection` and `layoutRows` clamp it, so no out-of-range index reaches the entry list.
+fn selectedEntry(entries: []const Entry, matches: []const Match, sel: usize) ?Entry {
+    if (matches.len == 0) return null;
+    return entries[matches[@min(sel, matches.len - 1)].index];
 }
 
-/// The exit status `main` exits with for `choice`: 0 accepts, 2 deletes, 1 cancels.
+/// The outcome `key` produces for the selected `entry`, and a cancel when no entry is selected, so neither key can act on a match that is not on screen.
+/// Enter carries the entry's rendered text, the row text the prompt should receive; Delete carries the line bash stores for that entry, because `src/plugin.zig`'s `deleteHistoryText` matches the text it is given byte for byte, so a rendering that drops leading whitespace or a trailing `\r` would leave that entry in place and could delete a different entry that stores the rendered text.
+/// The Delete confirmation names the same entry's rendered text while its payload is that entry's stored line, so the entry the confirmation names is the entry that goes. `src/plugin.zig`'s `deleteHistoryText` states how the `delete` subcommand reports the outcome.
+fn finishChoice(entry: ?Entry, key: ClosingKey) Choice {
+    const e = entry orelse return .cancel;
+    return switch (key) {
+        .accept => .{ .accept = e.text },
+        .delete => .{ .delete = e.stored },
+    };
+}
+
+/// How the picker answers a key pressed while a Delete waits for confirmation: `y` or `Y` confirms the deletion, Esc, Ctrl-C and end of input abort the whole picker, and any other key dismisses the confirmation and leaves the picker browsing with nothing deleted.
+const ConfirmAction = enum { confirm, abort, dismiss };
+
+fn confirmAction(key: Key) ConfirmAction {
+    return switch (key) {
+        .char => |c| if (c == 'y' or c == 'Y') .confirm else .dismiss,
+        .cancel, .eof => .abort,
+        else => .dismiss,
+    };
+}
+
 fn choiceExitCode(choice: Choice) u8 {
     return switch (choice) {
         .accept => exit_accept,
         .delete => exit_delete,
         .cancel => exit_cancel,
     };
+}
+
+/// Writes the payload `choice` calls for on `fd` — the selected text and a newline for accept and delete, nothing at all for cancel — and returns the exit status `choiceExitCode` names for that choice. A failed write returns `exit_cancel`, for the reason that constant's doc states.
+fn emitChoice(fd: posix.fd_t, choice: Choice) u8 {
+    const payload: ?[]const u8 = switch (choice) {
+        .accept => |text| text,
+        .delete => |text| text,
+        .cancel => null,
+    };
+    if (payload) |text| {
+        writeAll(fd, text) catch return exit_cancel;
+        writeAll(fd, "\n") catch return exit_cancel;
+    }
+    return choiceExitCode(choice);
+}
+
+/// Discards the input already queued on `tty`, so a keystroke typed ahead of the Delete key press cannot answer the confirmation that follows. `tcsetattr` with `TCSAFLUSH` empties the terminal's input queue before installing the attributes it is given, so installing the current `raw` attributes flushes the queue and leaves the terminal otherwise as it was; `std.posix` exposes no `tcflush`, and this is the call the picker already uses to put the terminal into raw mode. A failure aborts the picker instead of risking a confirmation that answers typeahead.
+fn flushTtyInput(tty: posix.fd_t, raw: posix.termios) !void {
+    posix.tcsetattr(tty, .FLUSH, raw) catch return error.TerminalError;
 }
 
 fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) !Choice {
@@ -935,6 +1035,8 @@ fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) !Choice {
     var sel: usize = 0;
     var dirty_rank = true;
     var dirty_draw = true;
+    // The entry the last Delete key press asked to remove, held until the next key confirms or dismisses it; its slices point into the history input, which outlives the loop, and the payload a confirmation sends and the text its confirmation line names both come from this one entry.
+    var pending_delete: ?Entry = null;
 
     while (true) {
         if (dirty_rank) {
@@ -947,14 +1049,34 @@ fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) !Choice {
             dirty_draw = true;
         }
         if (dirty_draw) {
-            try draw(gpa, tty, geo, entries, matches.items, query.items, sel);
+            try draw(gpa, tty, geo, entries, matches.items, query.items, sel, if (pending_delete) |p| p.text else null);
             dirty_draw = false;
         }
 
         const key = try readKey(tty);
+        if (pending_delete) |target| {
+            switch (confirmAction(key)) {
+                .confirm => return finishChoice(target, .delete),
+                .abort => return .cancel,
+                // The key that dismisses the confirmation changes nothing else, so it neither edits the query nor moves the selection.
+                .dismiss => {
+                    pending_delete = null;
+                    dirty_draw = true;
+                    continue;
+                },
+            }
+        }
         switch (key) {
             .eof, .cancel => return .cancel,
-            .accept, .delete => return finishChoice(entries, matches.items, sel, key) orelse .cancel,
+            .accept => return finishChoice(selectedEntry(entries, matches.items, sel), .accept),
+            // Delete asks before it acts, so one stray keystroke removes nothing: the frame shows which entry would go, and the next key confirms or dismisses it.
+            .delete => {
+                const target = selectedEntry(entries, matches.items, sel) orelse return .cancel;
+                // The confirmation must answer the key the user presses at it, not one typed ahead of the Delete key press: the picker reads one byte at a time, so a queued `y` would otherwise confirm an irreversible deletion.
+                try flushTtyInput(tty, raw);
+                pending_delete = target;
+                dirty_draw = true;
+            },
             .char => |c| {
                 try query.append(gpa, c);
                 dirty_rank = true;
@@ -1050,23 +1172,26 @@ pub fn main() !void {
         std.process.exit(exit_cancel);
     };
 
-    const payload: ?[]const u8 = switch (choice) {
-        .accept => |text| text,
-        .delete => |text| text,
-        .cancel => null,
-    };
-    if (payload) |text| {
-        writeAll(posix.STDOUT_FILENO, text) catch std.process.exit(exit_cancel);
-        writeAll(posix.STDOUT_FILENO, "\n") catch std.process.exit(exit_cancel);
-    }
-    std.process.exit(choiceExitCode(choice));
+    std.process.exit(emitChoice(posix.STDOUT_FILENO, choice));
 }
 
-test "strip history number prefix" {
-    try std.testing.expectEqualStrings("ls -la", stripHistoryNumber("  123  ls -la"));
-    try std.testing.expectEqualStrings("ls", stripHistoryNumber("42 ls"));
-    try std.testing.expectEqualStrings("42", stripHistoryNumber("42"));
-    try std.testing.expectEqualStrings("echo 42", stripHistoryNumber("echo 42"));
+test "a history line keeps its stored bytes while its row text is trimmed" {
+    // The row text drops the number, the whitespace after it and a trailing carriage return.
+    try std.testing.expectEqualStrings("ls -la", splitHistoryLine("  123  ls -la").shown);
+    try std.testing.expectEqualStrings("ls", splitHistoryLine("42 ls").shown);
+    try std.testing.expectEqualStrings("42", splitHistoryLine("42").shown);
+    try std.testing.expectEqualStrings("echo 42", splitHistoryLine("echo 42").shown);
+
+    // The stored line drops only the number and bash's two-space separator, so a command that begins with whitespace or ends with a carriage return keeps it, while a tab in the separator's place goes too.
+    try std.testing.expectEqualStrings("ls -la", splitHistoryLine("  123  ls -la").stored);
+    try std.testing.expectEqualStrings("ls", splitHistoryLine("42 ls").stored);
+    try std.testing.expectEqualStrings("42", splitHistoryLine("42").stored);
+    try std.testing.expectEqualStrings("echo 42", splitHistoryLine("echo 42").stored);
+    try std.testing.expectEqualStrings("  echo lead", splitHistoryLine("    1    echo lead").stored);
+    try std.testing.expectEqualStrings("echo lead", splitHistoryLine("    1    echo lead").shown);
+    try std.testing.expectEqualStrings("echo cr\r", splitHistoryLine("    2  echo cr\r").stored);
+    try std.testing.expectEqualStrings("echo cr", splitHistoryLine("    2  echo cr\r").shown);
+    try std.testing.expectEqualStrings("tabbed", splitHistoryLine("  7\ttabbed").stored);
 }
 
 test "parse history dedupes keeping most recent and skips blanks" {
@@ -1536,7 +1661,7 @@ test "a box with no result rows lays out nothing and draws only its query line" 
 
     var out = std.ArrayList(u8).empty;
     defer out.deinit(gpa);
-    try renderFrame(gpa, &out, geo, entries, matches, "sh", 1);
+    try renderFrame(gpa, &out, geo, entries, matches, "sh", 1, null);
 
     try std.testing.expect(!hasAbsoluteRow(out.items));
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[0msh\x1b[0m") != null);
@@ -1561,7 +1686,7 @@ test "a search with no matches draws no result row and clears every box row" {
 
     var out = std.ArrayList(u8).empty;
     defer out.deinit(gpa);
-    try renderFrame(gpa, &out, geo, entries, none, "zzz", 0);
+    try renderFrame(gpa, &out, geo, entries, none, "zzz", 0, null);
 
     try std.testing.expect(!hasAbsoluteRow(out.items));
     // Nothing follows the query line but the clears of the box's own rows.
@@ -1599,7 +1724,7 @@ test "a wrapped selection exactly as tall as the window at the end of the list f
 
     var out = std.ArrayList(u8).empty;
     defer out.deinit(gpa);
-    try renderFrame(gpa, &out, geo, entries, matches, "", 2);
+    try renderFrame(gpa, &out, geo, entries, matches, "", 2, null);
 
     try std.testing.expect(!hasAbsoluteRow(out.items));
     // The rank 3 marker and both the first and the last segment reach the frame, so the window has no blank row.
@@ -1633,7 +1758,7 @@ test "a one-row window shows only the selected row of a wrapped selection" {
 
     var out = std.ArrayList(u8).empty;
     defer out.deinit(gpa);
-    try renderFrame(gpa, &out, geo, entries, matches, "", 1);
+    try renderFrame(gpa, &out, geo, entries, matches, "", 1, null);
 
     try std.testing.expect(!hasAbsoluteRow(out.items));
     // The one row below the query line is the selected match's first segment, so the reserved row is filled and not left blank.
@@ -1673,7 +1798,7 @@ test "each row carries its rank" {
     var out = std.ArrayList(u8).empty;
     defer out.deinit(gpa);
     const geo = boxGeometry(12, 40);
-    try renderFrame(gpa, &out, geo, entries, matches, "", 11);
+    try renderFrame(gpa, &out, geo, entries, matches, "", 11, null);
 
     try std.testing.expect(std.mem.indexOf(u8, out.items, " 4 ") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, " 10 ") != null);
@@ -1709,14 +1834,39 @@ fn expectKey(want: Key, got: Key) !void {
     try std.testing.expect(std.meta.eql(want, got));
 }
 
-/// Feeds `bytes` to a pipe and reads one key per slot of `keys` back through `readKey`, leaving the write end open so a trailing ESC runs into the read timeout exactly as it does on a terminal.
-fn readKeysFromBytes(bytes: []const u8, keys: []Key) !void {
+/// A pipe opened for a test, with both ends open until `closeTestPipe` or `closePipeWriteEnd` closes them.
+const TestPipe = struct {
+    read_fd: posix.fd_t,
+    write_fd: posix.fd_t,
+    write_open: bool = true,
+};
+
+/// Opens a pipe for a test and returns its read and write ends; the caller closes them with `closeTestPipe`.
+fn openTestPipe() !TestPipe {
     var fds: [2]posix.fd_t = undefined;
     if (posix.errno(posix.system.pipe(&fds)) != .SUCCESS) return error.PipeFailed;
-    defer _ = posix.system.close(fds[0]);
-    defer _ = posix.system.close(fds[1]);
-    if (bytes.len > 0) try writeAll(fds[1], bytes);
-    for (keys) |*k| k.* = try readKey(fds[0]);
+    return .{ .read_fd = fds[0], .write_fd = fds[1] };
+}
+
+/// Closes `pipe`'s write end if it is still open, so a reader on the read end sees end-of-file.
+fn closePipeWriteEnd(pipe: *TestPipe) void {
+    if (!pipe.write_open) return;
+    _ = posix.system.close(pipe.write_fd);
+    pipe.write_open = false;
+}
+
+/// Closes both ends of `pipe`, leaving an already-closed write end alone.
+fn closeTestPipe(pipe: *TestPipe) void {
+    _ = posix.system.close(pipe.read_fd);
+    closePipeWriteEnd(pipe);
+}
+
+/// Feeds `bytes` to a pipe and reads one key per slot of `keys` back through `readKey`, leaving the write end open so a trailing ESC runs into the read timeout exactly as it does on a terminal.
+fn readKeysFromBytes(bytes: []const u8, keys: []Key) !void {
+    var pipe = try openTestPipe();
+    defer closeTestPipe(&pipe);
+    if (bytes.len > 0) try writeAll(pipe.write_fd, bytes);
+    for (keys) |*k| k.* = try readKey(pipe.read_fd);
 }
 
 test "backspace deletes one character" {
@@ -1806,60 +1956,182 @@ test "word deletion keys" {
     }
 }
 
-test "the Delete key reads as delete while modified sequences keep their meaning" {
-    var keys: [1]Key = undefined;
+test "the Delete key reads as delete and other CSI sequences are ignored" {
+    var keys: [2]Key = undefined;
 
     // Plain Delete is the only sequence that asks for a history deletion.
-    try readKeysFromBytes("\x1b[3~", &keys);
+    try readKeysFromBytes("\x1b[3~", keys[0..1]);
     try expectKey(.delete, keys[0]);
 
-    // Other modified CSI sequences are still ignored.
-    var ignored: [3]Key = undefined;
-    try readKeysFromBytes("\x1b[1~\x1b[3;2~\x1b[1;5~", &ignored);
-    for (ignored) |k| try expectKey(.ignore, k);
-
-    // Ctrl-Backspace and Alt-Backspace keep deleting a word in both the kitty and modifyOtherKeys forms.
-    var word: [4]Key = undefined;
-    try readKeysFromBytes("\x1b[3;5~\x1b[27;5;3~\x1b[3;5u\x1b[127;3u", &word);
-    for (word) |k| try expectKey(.delete_word, k);
+    // Other CSI sequences are still ignored, and so is `CSI 3 u`: only the `CSI 3 ~` form of key 3 asks for a deletion.
+    try readKeysFromBytes("\x1b[1~\x1b[3u", &keys);
+    for (keys) |k| try expectKey(.ignore, k);
 }
 
-test "Enter and Delete carry the selected match's text out of the picker" {
+test "Enter carries the row text and Delete the stored line of the selected match" {
     const entries = [_]Entry{
-        .{ .text = "echo one", .recency = 0 },
-        .{ .text = "echo two", .recency = 1 },
-        .{ .text = "echo three", .recency = 2 },
+        .{ .text = "echo one", .stored = "echo one", .recency = 0 },
+        .{ .text = "echo two", .stored = "  echo two", .recency = 1 },
+        .{ .text = "echo three", .stored = "echo three\r", .recency = 2 },
     };
     const matches = [_]Match{
         .{ .index = 0, .cost = 0, .fold = false },
+        .{ .index = 1, .cost = 0, .fold = false },
         .{ .index = 2, .cost = 0, .fold = false },
     };
 
-    // The selection points at the second match, so Enter accepts that match's text and Delete asks for it to be deleted.
-    const accepted = finishChoice(&entries, &matches, 1, .accept).?;
-    try std.testing.expectEqualStrings("echo three", accepted.accept);
+    // The selection points at the second match, so Enter takes that row's text and Delete takes the stored line bash holds for it, leading whitespace included.
+    const accepted = finishChoice(selectedEntry(&entries, &matches, 1), .accept);
+    try std.testing.expectEqualStrings("echo two", accepted.accept);
 
-    const deleted = finishChoice(&entries, &matches, 1, .delete).?;
-    try std.testing.expectEqualStrings("echo three", deleted.delete);
+    const deleted = finishChoice(selectedEntry(&entries, &matches, 1), .delete);
+    try std.testing.expectEqualStrings("  echo two", deleted.delete);
+
+    // A trailing carriage return stays on the delete payload although the row that showed the entry dropped it.
+    const cr_deleted = finishChoice(selectedEntry(&entries, &matches, 2), .delete);
+    try std.testing.expectEqualStrings("echo three\r", cr_deleted.delete);
+    const cr_accepted = finishChoice(selectedEntry(&entries, &matches, 2), .accept);
+    try std.testing.expectEqualStrings("echo three", cr_accepted.accept);
 
     // An empty match list turns both keys into a cancel, so neither can act on a match that is not on screen.
     const no_matches = [_]Match{};
-    const cancelled_accept = finishChoice(&entries, &no_matches, 0, .accept).?;
-    try std.testing.expect(std.meta.activeTag(cancelled_accept) == .cancel);
-    const cancelled_delete = finishChoice(&entries, &no_matches, 0, .delete).?;
-    try std.testing.expect(std.meta.activeTag(cancelled_delete) == .cancel);
-
-    // Every other key leaves the picker open.
-    try std.testing.expect(finishChoice(&entries, &matches, 1, .down) == null);
-    try std.testing.expect(finishChoice(&entries, &matches, 1, .backspace) == null);
-    try std.testing.expect(finishChoice(&entries, &matches, 1, .ignore) == null);
-    try std.testing.expect(finishChoice(&entries, &matches, 1, .cancel) == null);
+    try std.testing.expectEqual(Choice.cancel, finishChoice(selectedEntry(&entries, &no_matches, 0), .accept));
+    try std.testing.expectEqual(Choice.cancel, finishChoice(selectedEntry(&entries, &no_matches, 0), .delete));
 }
 
-test "the exit status tells accept, delete and cancel apart" {
-    try std.testing.expectEqual(@as(u8, 0), choiceExitCode(.{ .accept = "echo one" }));
-    try std.testing.expectEqual(@as(u8, 2), choiceExitCode(.{ .delete = "echo one" }));
-    try std.testing.expectEqual(@as(u8, 1), choiceExitCode(.cancel));
+test "the row of a padded or carriage-returned entry deletes that entry and no other" {
+    const gpa = std.testing.allocator;
+    // A padded or carriage-returned line is a row of its own beside the plain line that renders the same, and each row deletes its own stored text, so no row hides a variant that a deletion leaves behind and a payload taken from the row text would delete the wrong entry.
+    const input = "    1  echo lead\n    2    echo lead\n    3  echo cr\n    4  echo cr\r\n";
+    const entries = try parseHistory(gpa, input);
+    defer gpa.free(entries);
+    try std.testing.expectEqual(@as(usize, 4), entries.len);
+
+    // Entries run newest first, and each carries the stored line of its own row as the delete payload.
+    try std.testing.expectEqualStrings("echo cr", entries[0].text);
+    try std.testing.expectEqualStrings("echo cr\r", finishChoice(entries[0], .delete).delete);
+    try std.testing.expectEqualStrings("echo cr", entries[1].text);
+    try std.testing.expectEqualStrings("echo cr", finishChoice(entries[1], .delete).delete);
+    try std.testing.expectEqualStrings("echo lead", entries[2].text);
+    try std.testing.expectEqualStrings("  echo lead", finishChoice(entries[2], .delete).delete);
+    try std.testing.expectEqualStrings("echo lead", entries[3].text);
+    try std.testing.expectEqualStrings("echo lead", finishChoice(entries[3], .delete).delete);
+}
+
+test "a selection past the last match clamps to that match" {
+    const entries = [_]Entry{
+        .{ .text = "echo one", .stored = "echo one", .recency = 0 },
+        .{ .text = "echo two", .stored = "echo two", .recency = 1 },
+    };
+    const matches = [_]Match{.{ .index = 1, .cost = 0, .fold = false }};
+
+    // A stale selection past the one match clamps to it, so both keys carry that match's text rather than indexing the match list out of range.
+    const accepted = finishChoice(selectedEntry(&entries, &matches, 5), .accept);
+    try std.testing.expectEqualStrings("echo two", accepted.accept);
+
+    const deleted = finishChoice(selectedEntry(&entries, &matches, 5), .delete);
+    try std.testing.expectEqualStrings("echo two", deleted.delete);
+}
+
+test "the Delete confirmation is answered by y and dismissed by any other key" {
+    // `y` and `Y` confirm, so the deletion the confirmation names goes ahead.
+    try std.testing.expectEqual(ConfirmAction.confirm, confirmAction(.{ .char = 'y' }));
+    try std.testing.expectEqual(ConfirmAction.confirm, confirmAction(.{ .char = 'Y' }));
+
+    // Esc, Ctrl-C and end of input abort the whole picker, so nothing is deleted.
+    try std.testing.expectEqual(ConfirmAction.abort, confirmAction(.cancel));
+    try std.testing.expectEqual(ConfirmAction.abort, confirmAction(.eof));
+
+    // Every other key, including a second Delete, only dismisses the confirmation.
+    const dismissing = [_]Key{
+        .{ .char = 'n' }, .{ .char = 'N' }, .{ .char = 'q' }, .{ .char = ' ' },
+        .up,              .down,            .accept,          .delete,
+        .backspace,       .delete_word,     .ignore,
+    };
+    for (dismissing) |key| try std.testing.expectEqual(ConfirmAction.dismiss, confirmAction(key));
+}
+
+test "the confirmation names the entry, warns that the deletion is permanent, and clips a long entry" {
+    const gpa = std.testing.allocator;
+    const entries = try parseHistory(gpa, "echo one\n");
+    defer gpa.free(entries);
+    const matches = try computeMatches(gpa, entries, "");
+    defer gpa.free(matches);
+
+    const geo = boxGeometry(24, 80);
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(gpa);
+    try renderFrame(gpa, &out, geo, entries, matches, "", 0, "echo one");
+
+    // The query line carries the warning and the entry the pending Delete would remove, in place of the query.
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "press y to delete permanently, any other key cancels: 'echo one'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "fuzzy history> ") == null);
+    // The selected row below the query line is still drawn, so the delete confirmation sits over the list it acts on.
+    try std.testing.expect(std.mem.indexOf(u8, out.items, ">1 ") != null);
+
+    // A long entry keeps the whole warning and is clipped with an ellipsis, so nothing the confirmation says is lost to the clipping.
+    out.clearRetainingCapacity();
+    try renderFrame(gpa, &out, geo, entries, matches, "", 0, "0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz");
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "press y to delete permanently, any other key cancels: '0123456789abcdefghijklm…'") != null);
+
+    // A box too narrow for the warning trims the warning itself to its width rather than drawing past the box.
+    out.clearRetainingCapacity();
+    try renderFrame(gpa, &out, boxGeometry(24, 20), entries, matches, "", 0, "echo one");
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "press y to delete pe\x1b[0m") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "press y to delete per") == null);
+}
+
+/// Which end of a test pipe `emitChoice` writes to: the write end captures the payload on the pipe's read end, while the read end forces the payload write to fail with `EBADF`.
+const EmitTarget = enum { write_end, read_end };
+
+/// What one `emitThroughPipe` run produced: the status `emitChoice` returned and everything that reached the pipe's read end.
+const Emitted = struct {
+    status: u8,
+    out: []u8,
+};
+
+/// Runs `emitChoice` for `choice` on a fresh pipe's `target` end, closes the write end, and returns the status together with everything that reached the read end; the caller frees `out`.
+fn emitThroughPipe(choice: Choice, target: EmitTarget) !Emitted {
+    var pipe = try openTestPipe();
+    defer closeTestPipe(&pipe);
+
+    const status = emitChoice(if (target == .write_end) pipe.write_fd else pipe.read_fd, choice);
+    closePipeWriteEnd(&pipe);
+    const out = try readAllBounded(std.testing.allocator, pipe.read_fd, max_input_bytes);
+    return .{ .status = status, .out = out };
+}
+
+/// The choices `emitChoice` is asked to write to a pipe's write end and the payload and exit status each one carries, so the write path is exercised with every outcome.
+const emit_cases = [_]struct { choice: Choice, want_out: []const u8, want_status: u8 }{
+    .{ .choice = .{ .accept = "echo one" }, .want_out = "echo one\n", .want_status = exit_accept },
+    .{ .choice = .{ .delete = "echo two" }, .want_out = "echo two\n", .want_status = exit_delete },
+    .{ .choice = .cancel, .want_out = "", .want_status = exit_cancel },
+};
+
+/// The choices whose payload write goes to a pipe's read end, where the write cannot reach its target.
+const emit_unwritable_cases = [_]Choice{
+    .{ .accept = "echo one" },
+    .{ .delete = "echo two" },
+};
+
+test "the payload is written only for accept and delete" {
+    // The write end delivers the payload to the read end.
+    for (emit_cases) |case| {
+        const emitted = try emitThroughPipe(case.choice, .write_end);
+        defer std.testing.allocator.free(emitted.out);
+
+        try std.testing.expectEqualStrings(case.want_out, emitted.out);
+        try std.testing.expectEqual(case.want_status, emitted.status);
+    }
+
+    // The read end cannot be written and fails with `EBADF`, so the status is `exit_cancel` rather than `0` or `2`.
+    for (emit_unwritable_cases) |choice| {
+        const emitted = try emitThroughPipe(choice, .read_end);
+        defer std.testing.allocator.free(emitted.out);
+
+        try std.testing.expectEqualStrings("", emitted.out);
+        try std.testing.expectEqual(exit_cancel, emitted.status);
+    }
 }
 
 test "box geometry clamps to the terminal and leaves the prompt line above the box" {
@@ -1937,7 +2209,7 @@ test "a frame addresses no absolute row and leaves the cursor on the box's last 
 
     var out = std.ArrayList(u8).empty;
     defer out.deinit(gpa);
-    try renderFrame(gpa, &out, geo, entries, matches, "", 1);
+    try renderFrame(gpa, &out, geo, entries, matches, "", 1, null);
 
     try std.testing.expect(!hasAbsoluteRow(out.items));
     // The frame rises from the box's last row to its first, then walks the box's own rows with line feeds.
@@ -1982,7 +2254,7 @@ test "wide characters are measured at two columns so rows stay inside the box" {
 
     var out = std.ArrayList(u8).empty;
     defer out.deinit(gpa);
-    try renderFrame(gpa, &out, geo, entries, matches, "e", 0);
+    try renderFrame(gpa, &out, geo, entries, matches, "e", 0, null);
 
     try std.testing.expect(!hasAbsoluteRow(out.items));
     // The frame still walks exactly the box's own rows and parks the cursor on the last one.

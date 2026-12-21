@@ -39,8 +39,8 @@ Reload your shell configuration with `source ~/.bashrc`, or open a new terminal.
 | Type | Add to the search text |
 | Backspace | Delete the last character; Ctrl-H (0x08), which many terminals send for Backspace, deletes the last word |
 | Ctrl-Backspace, Alt-Backspace | Delete the last word |
-| Up | Move selection to the previous match, wrapping from the first to the last |
-| Down | Move selection to the next match, wrapping from the last to the first |
+| Up | Move selection to the previous match, stopping at the first |
+| Down | Move selection to the next match, stopping at the last |
 | Enter | Put the selected command on the prompt |
 | Esc, Ctrl-C | Cancel (leaves your prompt unchanged) |
 

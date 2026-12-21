@@ -936,8 +936,8 @@ pub fn main() !void {
 
     const input = readInput(gpa) catch |err| {
         const msg = switch (err) {
-            error.IsTerminal => "fzhist: no history on stdin; pipe history (e.g. history | fzhist)\n",
-            else => "fzhist: cannot read history\n",
+            error.IsTerminal => "bash-fuzzy-history-search: no history on stdin; pipe history (e.g. history | bash-fuzzy-history-search)\n",
+            else => "bash-fuzzy-history-search: cannot read history\n",
         };
         writeAll(posix.STDERR_FILENO, msg) catch {};
         std.process.exit(1);
@@ -945,20 +945,20 @@ pub fn main() !void {
     defer gpa.free(input);
 
     const entries = parseHistory(gpa, input) catch {
-        writeAll(posix.STDERR_FILENO, "fzhist: out of memory\n") catch {};
+        writeAll(posix.STDERR_FILENO, "bash-fuzzy-history-search: out of memory\n") catch {};
         std.process.exit(1);
     };
     defer gpa.free(entries);
 
     if (entries.len == 0) {
-        writeAll(posix.STDERR_FILENO, "fzhist: history is empty\n") catch {};
+        writeAll(posix.STDERR_FILENO, "bash-fuzzy-history-search: history is empty\n") catch {};
         std.process.exit(1);
     }
 
     const chosen = runInteractive(gpa, entries) catch |err| {
         const msg = switch (err) {
-            error.NoTerminal => "fzhist: cannot open /dev/tty; run this from a terminal\n",
-            else => "fzhist: terminal error\n",
+            error.NoTerminal => "bash-fuzzy-history-search: cannot open /dev/tty; run this from a terminal\n",
+            else => "bash-fuzzy-history-search: terminal error\n",
         };
         writeAll(posix.STDERR_FILENO, msg) catch {};
         std.process.exit(1);

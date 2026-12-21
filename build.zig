@@ -11,7 +11,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const exe = b.addExecutable(.{
-        .name = "fzhist",
+        .name = "bash-fuzzy-history-search",
         .root_module = mod,
     });
     b.installArtifact(exe);
@@ -31,7 +31,7 @@ pub fn build(b: *std.Build) void {
         });
 
         const plugin = b.addLibrary(.{
-            .name = "fzhist_hint",
+            .name = "bash_history_autocomplete",
             .linkage = .dynamic,
             .root_module = plugin_mod,
         });

@@ -1,4 +1,4 @@
-//! The fzhist hint plugin, a bash loadable builtin that draws the rest of the newest matching history line in dim text at the prompt.
+//! The bash-history-autocomplete hint plugin, a bash loadable builtin that draws the rest of the newest matching history line in dim text at the prompt.
 //!
 //! It assumes Linux on LP64 with glibc 2.34 or newer, where `dlsym` lives in libc and needs no `libdl`, and bash 5.2 or 5.3 with readline 8.2 or 8.3, whose LP64 C struct layouts it mirrors by hand in `WordDesc`, `WordList`, `Builtin` and `HistEntry`; only readline's version is checked at load, so the bash-side layouts are assumed.
 //! A load under a readline whose `rl_readline_version` reports anything other than 8.2 or 8.3 fails, naming the version it found.
@@ -8,8 +8,8 @@
 const std = @import("std");
 
 comptime {
-    if (@import("builtin").os.tag != .linux) @compileError("fzhist_hint only builds for Linux: it mirrors the Linux bash and readline LP64 ABI and loads as a Linux shared object");
-    if (@sizeOf(usize) != 8) @compileError("fzhist_hint only builds for 64-bit targets: it mirrors the LP64 Linux bash and readline ABI");
+    if (@import("builtin").os.tag != .linux) @compileError("bash_history_autocomplete only builds for Linux: it mirrors the Linux bash and readline LP64 ABI and loads as a Linux shared object");
+    if (@sizeOf(usize) != 8) @compileError("bash_history_autocomplete only builds for 64-bit targets: it mirrors the LP64 Linux bash and readline ABI");
 }
 
 // The plugin's whole libc surface, so an auditor reads every libc entry point in one place.
@@ -40,7 +40,7 @@ const WordList = extern struct {
     word: *WordDesc,
 };
 
-/// The descriptor bash looks up as `fzhist_hint_struct` after `dlopen`. Bash rewrites `flags` and `handle` as it enables and disables the builtin, so the exported instance must stay in writable data.
+/// The descriptor bash looks up as `bash_history_autocomplete_struct` after `dlopen`. Bash rewrites `flags` and `handle` as it enables and disables the builtin, so the exported instance must stay in writable data.
 const Builtin = extern struct {
     name: [*:0]const u8,
     function: *const fn (?*WordList) callconv(.c) c_int,
@@ -346,7 +346,7 @@ fn writeStderr(bytes: []const u8) void {
 
 /// Writes the one line naming the symbol the shell does not export, so a failed `enable -f` says which readline symbol the plugin could not resolve.
 fn reportMissing(name: []const u8) void {
-    writeStderr("fzhist_hint: missing readline symbol ");
+    writeStderr("bash_history_autocomplete: missing readline symbol ");
     writeStderr(name);
     writeStderr("\n");
 }
@@ -356,7 +356,7 @@ fn reportUnsupportedVersion(found: c_int) void {
     var buf: [128]u8 = undefined;
     const low: u32 = @intCast(readline_version_min);
     const high: u32 = @intCast(readline_version_max);
-    const line = std.fmt.bufPrint(&buf, "fzhist_hint: shell readline is 0x{x:0>4}, but this plugin mirrors readline {d}.{d} through {d}.{d} (0x{x:0>4} through 0x{x:0>4})\n", .{ @as(u32, @bitCast(found)), low >> 8, low & 0xff, high >> 8, high & 0xff, low, high }) catch return;
+    const line = std.fmt.bufPrint(&buf, "bash_history_autocomplete: shell readline is 0x{x:0>4}, but this plugin mirrors readline {d}.{d} through {d}.{d} (0x{x:0>4} through 0x{x:0>4})\n", .{ @as(u32, @bitCast(found)), low >> 8, low & 0xff, high >> 8, high & 0xff, low, high }) catch return;
     writeStderr(line);
 }
 
@@ -676,7 +676,7 @@ fn ourAttemptedCompletion(text: [*:0]const u8, start: c_int, end: c_int) callcon
 
 /// Restores the redisplay and completion pointers and the key bindings the outermost prep replaced and forgets the hint, so readline's own redisplay, completion function and key commands are back in those slots; the prep and deprep wrappers stay installed here, and `restoreTermHooks` is what takes them out on unload.
 /// The hint record is cleared without erasing the row: the erase belongs to `ourDeprep`, which writes it before readline gives the terminal back, so this path writes nothing to a terminal the plugin no longer owns.
-/// Returns whether a slot the plugin wrote into holds some other function now: the plugin's own hook is then still reachable from that function, so unloading the library would leave it calling into freed code. `fzhist_hint_builtin_unload` reports that, and `hook_written_over` keeps the case for it when the deprep path, which has no one to report it to, saw it first.
+/// Returns whether a slot the plugin wrote into holds some other function now: the plugin's own hook is then still reachable from that function, so unloading the library would leave it calling into freed code. `bash_history_autocomplete_builtin_unload` reports that, and `hook_written_over` keeps the case for it when the deprep path, which has no one to report it to, saw it first.
 fn restoreSessionHooks(s: *Syms) bool {
     var stuck = false;
     if (saved_redisplay) |original| {
@@ -760,22 +760,22 @@ fn hintBuiltin(list: ?*WordList) callconv(.c) c_int {
     return 0; // Bash's `EXECUTION_SUCCESS`.
 }
 
-const fzhist_hint_long_doc = [_]?[*:0]const u8{
-    "fzhist_hint draws the rest of the newest matching history line in dim text at the prompt.",
+const bash_history_autocomplete_long_doc = [_]?[*:0]const u8{
+    "bash_history_autocomplete draws the rest of the newest matching history line in dim text at the prompt.",
     null,
 };
 
-export var fzhist_hint_struct: Builtin = .{
-    .name = "fzhist_hint",
+export var bash_history_autocomplete_struct: Builtin = .{
+    .name = "bash_history_autocomplete",
     .function = hintBuiltin,
     .flags = 0x01, // `BUILTIN_ENABLED`.
-    .long_doc = &fzhist_hint_long_doc,
+    .long_doc = &bash_history_autocomplete_long_doc,
     .short_doc = "Draw the rest of the newest matching history line in dim text at the prompt",
     .handle = null,
 };
 
 /// Bash calls this after `dlopen`; a non-zero return means the builtin is ready to use, and zero makes `enable` report a load failure. A shell whose readline falls outside the 8.2 to 8.3 range this file mirrors fails the load, naming the version it found, before the plugin has touched any readline state; otherwise the wrappers go in once, and the redisplay hook and the widget bindings are installed at the next prompt readline preps, so a second load finds them already in place.
-export fn fzhist_hint_builtin_load(name: [*:0]u8) c_int {
+export fn bash_history_autocomplete_builtin_load(name: [*:0]u8) c_int {
     _ = name;
     if (syms == null) syms = resolveSyms() orelse return 0;
     const s = if (syms) |*v| v else return 0;
@@ -790,11 +790,11 @@ export fn fzhist_hint_builtin_load(name: [*:0]u8) c_int {
 }
 
 /// The one line the unload writes when a readline slot it installed into holds another function now; it names no address, so the diagnostic carries nothing of the shell's layout.
-const unload_unsafe_note = "fzhist_hint: a readline hook this plugin installed has since been replaced, so the replacement still calls into this library once it is unloaded; exit this shell instead of unloading the plugin\n";
+const unload_unsafe_note = "bash_history_autocomplete: a readline hook this plugin installed has since been replaced, so the replacement still calls into this library once it is unloaded; exit this shell instead of unloading the plugin\n";
 
 /// Bash calls this on `enable -d`; the ABI has no status return. Every readline slot the plugin replaced is put back, so the shell keeps a usable prompt after the plugin leaves.
 /// A slot another party has written over since cannot be put back, and the shell's `dlclose` cannot be taken back once it runs, so the unload leaves that slot as it is and says so on stderr, whether the overwrite was seen now or recorded by an earlier deprep.
-export fn fzhist_hint_builtin_unload(name: [*:0]u8) void {
+export fn bash_history_autocomplete_builtin_unload(name: [*:0]u8) void {
     _ = name;
     const s = if (syms) |*v| v else return;
     const stuck = restoreTermHooks(s);
@@ -1334,9 +1334,9 @@ test "the hint is painted dimmed into the columns left on the row and nothing is
 
 test "a process that exports no readline symbol fails the load instead of half-loading" {
     resetHookState();
-    var name = "fzhist_hint".*;
+    var name = "bash_history_autocomplete".*;
 
-    try std.testing.expectEqual(@as(c_int, 0), fzhist_hint_builtin_load(&name));
+    try std.testing.expectEqual(@as(c_int, 0), bash_history_autocomplete_builtin_load(&name));
     try std.testing.expect(syms == null);
 }
 
@@ -1347,13 +1347,13 @@ test "a shell whose readline is outside 8.2 to 8.3 fails the load and one inside
     var version: c_int = 0x0801;
     var fake = fakeHookedSyms();
     fake.readline_version = &version;
-    var name = "fzhist_hint".*;
+    var name = "bash_history_autocomplete".*;
 
     // An 8.1 or older readline, an 8.4 readline and an unknown major all fail the load and leave the shell's hooks as it found them.
     for ([_]c_int{ 0x0801, 0x0804, 0x0900 }) |rejected| {
         version = rejected;
         syms = fake;
-        try std.testing.expectEqual(@as(c_int, 0), fzhist_hint_builtin_load(&name));
+        try std.testing.expectEqual(@as(c_int, 0), bash_history_autocomplete_builtin_load(&name));
         try std.testing.expect(syms == null);
         try std.testing.expect(!term_hooked);
         try std.testing.expect(fake_prep_slot == &fakePrepOriginal);
@@ -1365,7 +1365,7 @@ test "a shell whose readline is outside 8.2 to 8.3 fails the load and one inside
         resetHookState();
         version = accepted;
         syms = fake;
-        try std.testing.expectEqual(@as(c_int, 1), fzhist_hint_builtin_load(&name));
+        try std.testing.expectEqual(@as(c_int, 1), bash_history_autocomplete_builtin_load(&name));
         try std.testing.expect(term_hooked);
         try std.testing.expect(fake_prep_slot == &ourPrep);
         try std.testing.expect(fake_deprep_slot == &ourDeprep);
@@ -1613,8 +1613,8 @@ test "an unload during a live session resets the depth and restores the redispla
     try std.testing.expectEqual(@as(usize, 1), prep_depth);
 
     // The live session reaches no deprep, so the unload itself has to leave the depth where the next load expects it and put back every slot the prep took.
-    var name = "fzhist_hint".*;
-    fzhist_hint_builtin_unload(&name);
+    var name = "bash_history_autocomplete".*;
+    bash_history_autocomplete_builtin_unload(&name);
 
     try std.testing.expectEqual(@as(usize, 0), prep_depth);
     try std.testing.expect(!term_hooked);
@@ -1846,8 +1846,8 @@ test "a readline slot another party has written over is left alone and the resto
     try std.testing.expectEqual(@as(usize, 0), prep_depth);
     try std.testing.expect(fake_redisplay_slot == &fakeRedisplayOther);
     try std.testing.expect(saved_redisplay == null);
-    var unload_name = "fzhist_hint".*;
-    fzhist_hint_builtin_unload(&unload_name);
+    var unload_name = "bash_history_autocomplete".*;
+    bash_history_autocomplete_builtin_unload(&unload_name);
     try std.testing.expect(hook_written_over);
     try std.testing.expect(fake_redisplay_slot == &fakeRedisplayOther);
     try std.testing.expect(fake_prep_slot == &fakePrepOriginal);

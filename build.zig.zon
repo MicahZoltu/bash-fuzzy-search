@@ -1,7 +1,7 @@
 .{
-    .name = .fzhist,
+    .name = .bash_fuzzy_history_search,
     .version = "0.1.0",
-    .fingerprint = 0x36e305d994d04e94,
+    .fingerprint = 0x5d6104a35d968394,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{

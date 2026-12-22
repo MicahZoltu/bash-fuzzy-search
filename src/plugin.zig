@@ -1,10 +1,10 @@
 //! The bash-history-autocomplete hint plugin, a bash loadable builtin that draws the rest of the newest matching history line in dim text at the prompt and provides the `delete` subcommand that deletes every history entry whose text matches the text it is given byte for byte.
 //!
 //! It assumes Linux on LP64 with glibc 2.34 or newer, where `dlsym` lives in libc and needs no `libdl`, and bash 5.2 or 5.3 with readline 8.2 or 8.3, whose LP64 C struct layouts it mirrors by hand in `WordDesc`, `WordList`, `Builtin` and `HistEntry`; only readline's version is checked at load, so the bash-side layouts are assumed.
-//! A load under a readline whose `rl_readline_version` reports anything other than 8.2 or 8.3 fails, naming the version it found, and a load also fails, naming the symbol, when the shell exports no address for any symbol in `Raw`: those include `remove_history` and `free_history_entry`, which only the `delete` subcommand uses, so a shell whose readline does not export them loses the hint as well.
+//! A load under a readline whose `rl_readline_version` reports anything other than 8.2 or 8.3 fails, naming the version it found, and a load also fails, naming the symbol, when the shell exports no address for any symbol in `Raw`: those include `remove_history`, `free_history_entry`, `where_history` and `history_set_pos`, which only the `delete` subcommand uses, so a shell whose readline does not export them loses the hint as well.
 //! `rl_point`, `rl_end`, `rl_key_sequence_length` and `history_length` are read from readline's live state and checked as far as those values allow: `currentLine` returns null when `point <= 0` or `end < point`, `guards` clamps both non-negative, `keyFallback` reads the key sequence readline reports only when its length matches the binding's, and the history walk stops at the array's null entry as well as at `history_length`, so a desynced length cannot walk past the terminator.
 //! What stays taken on trust, none of which a check inside the process can verify:
-//! - That readline's `remove_history` and `free_history_entry` act on the list `history_list` reports and that calling them from a builtin, including from inside a `bind -x` widget while readline is mid-dispatch, is safe because bash's own `history -d` makes the same calls.
+//! - That readline's `remove_history`, `free_history_entry`, `where_history` and `history_set_pos` act on the list `history_list` reports and on the position readline keeps for it, and that calling them from a builtin, including from inside a `bind -x` widget while readline is mid-dispatch, is safe because bash's own `history -d` makes the same calls.
 //! - That `history_length` agrees with that list at the instant of the call and that every entry's `line` is a NUL-terminated string, so a comparison that reads no further than the byte after the text it looks for stays inside the entry.
 //! - That `rl_line_buffer` holds the `rl_point` bytes readline reports there and `rl_executing_keyseq` holds the `rl_key_sequence_length` bytes it reports.
 
@@ -87,6 +87,12 @@ const RemoveHistoryFn = *const fn (c_int) callconv(.c) ?*HistEntry;
 /// `histdata_t free_history_entry (HIST_ENTRY *)`: frees an entry `remove_history` handed back, as bash's own `history -d` does with the entry it removes. Readline declares the result as `histdata_t`, which is `void *` rather than an entry pointer, and the plugin discards it.
 const FreeHistoryEntryFn = *const fn (*HistEntry) callconv(.c) ?*anyopaque;
 
+/// `int where_history (void)`: readline's current position in the history list, which equals `history_length` at a prompt that is not browsing history.
+const WhereHistoryFn = *const fn () callconv(.c) c_int;
+
+/// `int history_set_pos (int pos)`: moves readline's position in the history list, and returns 0 without moving it when the position lies outside the list.
+const HistorySetPosFn = *const fn (c_int) callconv(.c) c_int;
+
 const BindKeyseqFn = *const fn ([*:0]const u8, CommandFn, Keymap) callconv(.c) c_int;
 
 /// `rl_function_of_keyseq (const char *keyseq, Keymap map, int *type)`: the command a key sequence runs, and through `type` whether the entry holds a command at all.
@@ -109,6 +115,8 @@ const Raw = struct {
     history_length: *anyopaque,
     remove_history: *anyopaque,
     free_history_entry: *anyopaque,
+    where_history: *anyopaque,
+    history_set_pos: *anyopaque,
     rl_outstream: *anyopaque,
     rl_line_buffer: *anyopaque,
     rl_point: *anyopaque,
@@ -145,6 +153,8 @@ const Syms = struct {
     history_length: *c_int,
     remove_history: RemoveHistoryFn,
     free_history_entry: FreeHistoryEntryFn,
+    where_history: WhereHistoryFn,
+    history_set_pos: HistorySetPosFn,
     outstream: *?*anyopaque,
     line_buffer: *?[*:0]u8,
     point: *c_int,
@@ -401,6 +411,8 @@ fn resolveSyms() ?Syms {
         .history_length = resolved(*c_int, raw.history_length),
         .remove_history = resolved(RemoveHistoryFn, raw.remove_history),
         .free_history_entry = resolved(FreeHistoryEntryFn, raw.free_history_entry),
+        .where_history = resolved(WhereHistoryFn, raw.where_history),
+        .history_set_pos = resolved(HistorySetPosFn, raw.history_set_pos),
         .outstream = resolved(*?*anyopaque, raw.rl_outstream),
         .line_buffer = resolved(*?[*:0]u8, raw.rl_line_buffer),
         .point = resolved(*c_int, raw.rl_point),
@@ -499,6 +511,7 @@ fn lastMatchingIndex(entries: []const ?*HistEntry, text: []const u8) ?usize {
 /// The text arrives as the history line as bash stores it, which `src/main.zig`'s `finishChoice` carries out of the picker, and it matches byte for byte with no adjustment either side, so the entry the user selected is the entry that goes; a command spanning several lines of `history` output is one stored entry, so the text of one of its rows matches no entry on its own.
 /// The builtin returns 1 when this function deletes nothing, whether no entry stores the text or the removal did not shorten the list, the safe direction, and returns 2 for a usage error before this function runs.
 /// Every index is computed against the list as it stands, re-read from `history_list` and `history_length` on each pass, so no index outlives the list it was computed from. The returned count is the number of passes that shortened the list, and the entry `remove_history` hands back is freed only once its removal has been seen to shorten the list, so an entry handed back without a shortening stays unfreed because the list may still hold it.
+/// Each removal that shortened the list also moves readline's history position back inside the shorter list through `clampHistoryPos`, as bash's own `history -d` does, so the position a prompt stands at keeps pointing at the end of the list.
 fn deleteHistoryText(s: *const Syms, text: []const u8) usize {
     if (text.len == 0) return 0;
     var removed: usize = 0;
@@ -509,9 +522,15 @@ fn deleteHistoryText(s: *const Syms, text: []const u8) usize {
         const which = lastMatchingIndex(entries, text) orelse return removed;
         const entry = s.remove_history(@intCast(which));
         if (s.history_length.* >= length_before) return removed;
+        clampHistoryPos(s);
         if (entry) |removed_entry| _ = s.free_history_entry(removed_entry);
         removed += 1;
     }
+}
+
+/// Moves readline's history position back inside the shortened list: `remove_history` decrements `history_length` and leaves readline's position where it was, so a position that sat at the end of the list ends up one past the last entry, and readline's next Up rings the bell before it recalls anything. This is the adjustment bash's own `history -d` makes after each removal, and like that one it moves the position only when it has left the list, so a user browsing history keeps the entry they stand on.
+fn clampHistoryPos(s: *const Syms) void {
+    if (s.where_history() > s.history_length.*) _ = s.history_set_pos(s.history_length.*);
 }
 
 /// The suffix of the newest history entry that starts with `line`, or null when history holds none; `history_length` bounds the walk, the array's own null entry ends it, and the list itself may be absent.
@@ -1289,6 +1308,24 @@ fn fakeFreeHistoryEntry(entry: *HistEntry) callconv(.c) ?*anyopaque {
     return null;
 }
 
+/// The position readline's history pointer stands at in the deletion tests: the fake `history_set_pos` moves it, and no removal touches it, as readline's own `remove_history` leaves `history_offset` alone.
+var fake_history_offset: c_int = 0;
+
+/// Counts the calls the fake `history_set_pos` received, so a test can see a deletion that adjusted the position and one that left it alone.
+var fake_set_pos_calls: usize = 0;
+
+/// Stands in for `where_history`: the history pointer as the fixture last set it.
+fn fakeWhereHistory() callconv(.c) c_int {
+    return fake_history_offset;
+}
+
+/// Stands in for `history_set_pos`: it counts the call and moves the pointer the fake `where_history` reports, as readline does.
+fn fakeHistorySetPos(pos: c_int) callconv(.c) c_int {
+    fake_set_pos_calls += 1;
+    fake_history_offset = pos;
+    return 1;
+}
+
 /// The first of the two arrays the reallocating fake `history_list` hands out in turn, so consecutive calls return different addresses.
 var fake_alt_array_a: [8]?*HistEntry = @splat(null);
 
@@ -1360,6 +1397,8 @@ fn resetDeleteFixture() void {
     fake_alt_length = 0;
     fake_alt_next = 0;
     fake_alt_list_calls = 0;
+    fake_history_offset = 0;
+    fake_set_pos_calls = 0;
 }
 
 /// A `Syms` whose history fields point at the deletion fixture, so a test drives `deleteHistoryText` without readline.
@@ -1369,6 +1408,8 @@ fn deletionSyms() Syms {
     s.history_length = &fake_delete_length;
     s.remove_history = &fakeRemoveHistory;
     s.free_history_entry = &fakeFreeHistoryEntry;
+    s.where_history = &fakeWhereHistory;
+    s.history_set_pos = &fakeHistorySetPos;
     return s;
 }
 
@@ -1379,6 +1420,8 @@ fn reallocatingDeletionSyms() Syms {
     s.history_length = &fake_alt_length;
     s.remove_history = &fakeAltRemoveHistory;
     s.free_history_entry = &fakeFreeHistoryEntry;
+    s.where_history = &fakeWhereHistory;
+    s.history_set_pos = &fakeHistorySetPos;
     return s;
 }
 
@@ -1451,6 +1494,41 @@ test "delete removes every exact copy newest first and frees each removed entry"
     // Absent text removes nothing and does not call `remove_history`.
     try std.testing.expectEqual(@as(usize, 0), deleteHistoryText(&s, "echo three"));
     try std.testing.expectEqual(@as(usize, 2), fake_removed_count);
+}
+
+test "delete moves readline's history position back inside the shortened list" {
+    resetDeleteFixture();
+    defer resetDeleteFixture();
+
+    var one_text = "echo one".*;
+    var one_again_text = "echo one".*;
+    var ls_text = "ls ".*;
+    var one = HistEntry{ .line = &one_text, .timestamp = null, .data = null };
+    var one_again = HistEntry{ .line = &one_again_text, .timestamp = null, .data = null };
+    var ls = HistEntry{ .line = &ls_text, .timestamp = null, .data = null };
+    fake_delete_history[0] = &one;
+    fake_delete_history[1] = &ls;
+    fake_delete_history[2] = &one_again;
+    fake_delete_length = 3;
+    const s = deletionSyms();
+
+    // A prompt that is not browsing history stands at the end of the list, and every removal leaves the position past the last entry, so each of the two removals moves it back to the length that stands then.
+    fake_history_offset = 3;
+    try std.testing.expectEqual(@as(usize, 2), deleteHistoryText(&s, "echo one"));
+    try std.testing.expectEqual(@as(usize, 2), fake_set_pos_calls);
+    try std.testing.expectEqual(@as(c_int, 1), fake_history_offset);
+    try std.testing.expectEqual(@as(c_int, 1), fake_delete_length);
+
+    // A position inside the list is left where it is: a user browsing history keeps the entry they stand on.
+    resetDeleteFixture();
+    fake_delete_history[0] = &one;
+    fake_delete_history[1] = &one_again;
+    fake_delete_history[2] = &ls;
+    fake_delete_length = 3;
+    fake_history_offset = 0;
+    try std.testing.expectEqual(@as(usize, 2), deleteHistoryText(&s, "echo one"));
+    try std.testing.expectEqual(@as(c_int, 0), fake_history_offset);
+    try std.testing.expectEqual(@as(usize, 0), fake_set_pos_calls);
 }
 
 test "delete removes every copy across a reallocated history list" {

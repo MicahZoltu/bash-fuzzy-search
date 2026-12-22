@@ -27,6 +27,18 @@ Pressing Delete can permanently delete lines from your `~/.bash_history` that th
 
 There is no undo: making a copy of `~/.bash_history` before you use Delete is the only recovery for a line you delete by mistake.
 
+### The bash setup this targets
+
+The snippet below is written for this setup, and Delete behaves as this section describes under it:
+
+```bash
+HISTCONTROL=ignoreboth
+shopt -s histappend
+PROMPT_COMMAND='...;history -a;history -n;'
+```
+
+`shopt -s histappend` together with `history -a` and `history -n` in `PROMPT_COMMAND` is the part that matters: `history -a` appends each command to your history file as you run it and `history -n` reads in the lines another terminal appended, so your history file and every shell's history stay in step, which is what the snippet's own `history -n` and `history -w` rest on. `HISTCONTROL=ignoreboth` is the common companion setting and changes nothing about a deletion. Other setups work too, as far as the three warnings above allow.
+
 Add these lines to the end of `~/.bashrc`:
 
 ```bash
@@ -43,7 +55,6 @@ bash-fuzzy-history-search-widget() {
       history -n || echo 'bash-fuzzy-history-search: history -n failed; other shells may still keep the entry' >&2
       bash_history_autocomplete delete "$line" || return 0
       history -w || echo 'bash-fuzzy-history-search: history -w failed; the deletion is not written' >&2
-      unset line
       return 0
       ;;
     126|127)
@@ -60,13 +71,21 @@ bind -x '"\C-r": bash-fuzzy-history-search-widget'
 
 Reload your shell configuration with `source ~/.bashrc`, or open a new terminal. Then press Ctrl-R at the prompt, type part of a past command, and press Enter. The selected command is placed on your prompt; press Enter again to run it, or edit it first.
 
+`HISTTIMEFORMAT=` in that snippet clears the timestamp format the picker must not see: with `HISTTIMEFORMAT` set, `history` prints a date in front of every command, and piping that timestamped output into the picker by hand leaves the date in each row's text, so Delete on such a row matches no stored line and deletes nothing.
+
 Pressing Delete instead of Enter deletes at once, with no confirmation and no undo: bash-fuzzy-history-search closes and returns the status `2` instead of a command for your prompt. The snippet passes the entry as bash stores it to the hint plugin's `delete` subcommand and then writes your history out to your history file, so the text is deleted there too. This needs the hint plugin: see [Hint plugin in bash](#hint-plugin-in-bash).
 
-If `history -n` fails, the deletion is still written to your history file, and the `history -w` that writes it rewrites the file from this shell's memory, so a line another shell has just appended to that file is removed from the file even though this shell never had it and never deleted it; the snippet prints a warning naming the step that failed. If `history -w` fails, the deletion is not written. bash writes your history to a temporary file and renames it over your history file, so a `history -w` that fails before that rename, in an unwritable directory for instance, leaves your history file as it was; a write that stops partway through, under a file-size limit or on a full disk, still puts the incomplete file in place, because bash 5.2.37 reports that write as a success and your history file is left truncated or incomplete.
+If `history -n` fails, the deletion still runs and `history -w` still rewrites your history file from this shell's memory, which loses another terminal's command as the second warning above describes. If `history -w` fails, the deletion is not written. A `history -w` that cannot write your history file at all, in an unwritable directory for instance, leaves the file as it was, and one that stops partway through, under a file-size limit or on a full disk, still reports success and leaves the file truncated or incomplete. The snippet prints a warning naming the step that failed.
 
-When the `delete` subcommand fails it deleted nothing, and the snippet skips `history -w` and leaves your history file alone. A deletion that matched no line prints a notice saying your history is unchanged; a `delete` the subcommand cannot read as `delete <text>`, an empty text for instance, prints its usage line instead. The snippet also checks that the hint plugin is really loaded before it calls the subcommand, so without the plugin nothing is deleted, your history file is not rewritten, and a program named `bash_history_autocomplete` on your `PATH` is never run with your history text. When the plugin is not loaded the snippet prints a notice on your terminal, so a Delete never fails silently. The snippet then probes the plugin by running `delete` with no text: the current plugin rejects that with status `2`, while a plugin from before the `delete` subcommand answers `0`, so anything other than `2` means the plugin is stale. With a stale plugin the snippet prints a notice on your terminal and leaves your history file alone, instead of running `history -w` after a deletion that removed nothing. If you use an older version of the snippet, Delete does nothing until you replace it with the snippet above.
+When the `delete` subcommand fails it deleted nothing, and the snippet skips `history -w` and leaves your history file alone. A deletion that matched no line prints a notice saying your history is unchanged; a `delete` the subcommand cannot read as `delete <text>`, an empty text for instance, prints its usage line instead.
 
-Another open shell still holds the line in its own history and writes it back when it exits, so the text can reappear in your history file. If the line does come back, press Delete on it again in the shell that wrote it.
+The snippet checks that the hint plugin is really loaded before it calls the subcommand. Without the plugin nothing is deleted, your history file is not rewritten, and a program named `bash_history_autocomplete` on your `PATH` is never run with your history text. So a Delete never fails silently: the snippet prints a notice on your terminal whenever it stops without deleting.
+
+The snippet also probes the loaded plugin with `delete` and no text and requires the exit status `2`, which is what the `delete` subcommand in this repository answers there. A plugin that answers anything else gets a notice on your terminal saying the hint plugin is stale, with your history file left alone, instead of the snippet running `history -w` after a deletion that removed nothing. Replace any older copy of the snippet with the one above.
+
+Another open shell still holds the line in its own history, but its exit does not put the line back: bash appends to the history file only the lines that shell added since its last `history -a`, so a shell that merely exits leaves the deletion in place. What puts the line back is a shell rewriting its whole history file while its own history still holds the line, and a Delete that removes a line in that shell does exactly that, since the snippet runs `history -w` there. If the line does come back, press Delete on it again in the shell that rewrote the file.
+
+A deletion also makes your history file shorter, and another shell's `history -n` counts the lines it has already seen by their position in the file. So a shell whose count is ahead of the shortened file passes over the lines another shell appends between the deletion and that shell's next `history -n`; lines appended after that are imported as usual. Run `history -n` in your other shells, or press Delete in them too, and their counts line up again.
 
 ## Keys
 
@@ -75,7 +94,7 @@ Another open shell still holds the line in its own history and writes it back wh
 | Type | Add to the search text |
 | Backspace | Delete the last character; Ctrl-H (0x08), which many terminals send for Backspace, deletes the last word |
 | Ctrl-Backspace, Alt-Backspace | Delete the last word |
-| Delete | Delete every history entry with the selected match's text (needs the hint plugin) |
+| Delete | Delete every history entry whose stored line reads as the selected match does, which is not always the text the row shows (needs the hint plugin; see the note below this table) |
 | Up | Move selection to the previous match, stopping at the first |
 | Down | Move selection to the next match, stopping at the last |
 | Enter | Put the selected command on the prompt |
@@ -83,7 +102,7 @@ Another open shell still holds the line in its own history and writes it back wh
 
 With no matches, Enter and Delete close bash-fuzzy-history-search the way Esc does, leaving your prompt unchanged.
 
-Pressing Delete deletes every copy of the selected match's text from your history at once, with no confirmation and no undo. Esc and Ctrl-C cancel the whole search without deleting anything.
+Pressing Delete deletes every copy of the selected match's stored line from your history at once, with no confirmation and no undo. Esc and Ctrl-C cancel the whole search without deleting anything.
 
 The hint plugin's `delete` subcommand deletes a history line only when the whole line reads exactly as the text bash-fuzzy-history-search passes on, and for a deletion that text is the selected entry as bash stores it, not as the row shows it. So an entry stored with leading whitespace, or with a trailing carriage return, deletes exactly the entry you selected: the whitespace and the carriage return travel with the text, and a row that shows less than its entry stores still deletes that entry and no other. A past command that spans more than one row is the exception: it is one stored entry, but each of its rows is one line of the history listing, so the text passed on is that row's line alone, which matches no entry unless another entry stores exactly that line.
 

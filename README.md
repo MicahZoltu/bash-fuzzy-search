@@ -2,7 +2,7 @@
 
 A tiny fuzzy search for bash history that replaces bash's built-in Ctrl-R. You type a few letters; bash-fuzzy-history-search shows the matches with the letters you typed highlighted, best match first.
 
-Each row starts with a marker, `>` on the selected match and a space on the others, followed by that match's rank. Press Enter to put the selected command on your prompt.
+Each row starts with a marker, `>` on the selected match and a space on the others, followed by that match's rank. The box shows a window of up to nine result rows that scrolls to keep the selected match in view, and the ranks are positions in the whole match list, not in the window, so they do not restart at 1 as the window scrolls; a selected match that wraps onto extra lines shows its marker and rank on its first line only. Press Enter to put the selected command on your prompt.
 
 An optional hint plugin adds an as-you-type hint and provides the `delete` subcommand; see [Hint plugin in bash](#hint-plugin-in-bash).
 
@@ -19,7 +19,7 @@ sudo cp zig-out/bin/bash-fuzzy-history-search /usr/local/bin/bash-fuzzy-history-
 
 ## Replace bash's Ctrl-R
 
-Delete has no undo; it deletes every copy of the selected command's text from your history and your history file, not only the row you selected. Copy `~/.bash_history` first, because that copy is the only way back. Close your other terminals before you press Delete.
+Delete has no undo; it deletes every copy of the selected command's text from your history and your history file, not only the row you selected. Copy `~/.bash_history` first, because that copy is the only way back. Close your other terminals before you press Delete: the snippet's `history -w` rewrites your whole history file from this shell's memory, so a command another terminal added that this shell has not read yet is lost, and the file ends up no longer than your history, `HISTSIZE` lines.
 
 Add these two snippets to the end of `~/.bashrc`, in this order.
 
@@ -51,7 +51,7 @@ bind -x '"\C-r": bash-fuzzy-history-search-widget'
 
 Reload your shell configuration with `source ~/.bashrc`, or open a new terminal. Then press Ctrl-R at the prompt, type part of a past command, and press Enter. The selected command is placed on your prompt; press Enter again to run it, or edit it first.
 
-Pressing Delete instead of Enter deletes the selected match at once and needs the hint plugin; see [Hint plugin in bash](#hint-plugin-in-bash). The snippet writes your history out only when Delete deletes a match. If `bash-fuzzy-history-search` is not on your `PATH`, Ctrl-R prints bash's `command not found` error and leaves your prompt line as it was.
+Pressing Delete instead of Enter deletes the selected match at once and needs the hint plugin; see [Hint plugin in bash](#hint-plugin-in-bash). The snippet writes your history out only when Delete deletes a match. Without the plugin, bash prints `bash: bash_history_autocomplete: command not found`, nothing is deleted, and the snippet writes nothing to the history file. If `bash-fuzzy-history-search` is not on your `PATH`, Ctrl-R prints bash's `command not found` error and leaves your prompt line as it was.
 
 ## Keys
 
@@ -70,7 +70,7 @@ With no matches, Enter and Delete close bash-fuzzy-history-search the way Esc do
 
 ## Hint plugin in bash
 
-On 64-bit Linux, the build also emits the hint plugin, which draws the rest of the newest past command that starts with what you typed, in dim text after the cursor.
+On 64-bit Linux, the build also emits the hint plugin, which draws the rest of a past command that starts with what you typed, in dim text after the cursor. The hint appears only while the cursor is at the end of the line and both your line and the past command are plain printable ASCII, and when the newest matching command cannot be drawn, the next matching command that can is shown instead.
 
 The hint plugin needs glibc 2.34 or newer, bash 5.2 or 5.3 built with loadable builtins, and readline 8.2 or 8.3.
 

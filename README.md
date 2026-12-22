@@ -19,7 +19,7 @@ sudo cp zig-out/bin/bash-fuzzy-history-search /usr/local/bin/bash-fuzzy-history-
 
 ## Replace bash's Ctrl-R
 
-Delete has no undo; it deletes every copy of the selected command's text from your history and your history file, not only the row you selected. Copy `~/.bash_history` first, because that copy is the only way back. Close your other terminals before you press Delete: the snippet's `history -w` rewrites your whole history file from this shell's memory, so a command another terminal added that this shell has not read yet is lost, and the file ends up no longer than your history, `HISTSIZE` lines.
+Delete removes every copy of the selected command's text from your history and your history file, not only the row you selected; a command spanning several lines is one history entry whose rows carry one line each, so Delete cannot remove it. Copy `~/.bash_history` first, because that copy is the only way back. Close your other terminals before you press Delete: the snippet's `history -w` rewrites your whole history file from this shell's memory, so a command another terminal added that this shell has not read yet is lost, and the file ends up no longer than your history, `HISTSIZE` lines.
 
 Add these two snippets to the end of `~/.bashrc`, in this order.
 
@@ -51,7 +51,7 @@ bind -x '"\C-r": bash-fuzzy-history-search-widget'
 
 Reload your shell configuration with `source ~/.bashrc`, or open a new terminal. Then press Ctrl-R at the prompt, type part of a past command, and press Enter. The selected command is placed on your prompt; press Enter again to run it, or edit it first.
 
-Pressing Delete instead of Enter deletes the selected match at once and needs the hint plugin; see [Hint plugin in bash](#hint-plugin-in-bash). The snippet writes your history out only when Delete deletes a match. Without the plugin, bash prints `bash: bash_history_autocomplete: command not found`, nothing is deleted, and the snippet writes nothing to the history file. If `bash-fuzzy-history-search` is not on your `PATH`, Ctrl-R prints bash's `command not found` error and leaves your prompt line as it was.
+Pressing Delete instead of Enter deletes the selected match at once; see [Hint plugin in bash](#hint-plugin-in-bash). The snippet writes your history out only when Delete deletes a match. Without the plugin, bash prints `bash: bash_history_autocomplete: command not found`, nothing is deleted, and the snippet writes nothing to the history file. If `bash-fuzzy-history-search` is not on your `PATH`, Ctrl-R prints bash's `command not found` error and leaves your prompt line as it was.
 
 ## Keys
 
@@ -66,7 +66,7 @@ Pressing Delete instead of Enter deletes the selected match at once and needs th
 | Enter | Put the selected command on the prompt |
 | Esc, Ctrl-C | Cancel (leaves your prompt unchanged) |
 
-With no matches, Enter and Delete close bash-fuzzy-history-search the way Esc does, leaving your prompt unchanged. Delete has no confirmation and no undo, and it needs the hint plugin.
+With no matches, Enter and Delete close bash-fuzzy-history-search the way Esc does, leaving your prompt unchanged. Delete has no confirmation and no undo.
 
 ## Hint plugin in bash
 
@@ -85,7 +85,7 @@ enable -f /usr/local/lib/libbash_history_autocomplete.so bash_history_autocomple
 
 Add the second line to `~/.bashrc`, then reload your shell configuration as in [Replace bash's Ctrl-R](#replace-bashs-ctrl-r).
 
-The `.so` file you copied must be owned by root or by you and writable by no other user, since loading it runs its code in every shell that enables the hint plugin.
+The `.so` file you copied should be owned by root or by you and writable by no other user, since loading it runs its code in every shell that enables the hint plugin.
 
 Right, End, and Tab accept the hint; Enter clears any hint on screen and submits the line as typed, without accepting it. With no hint on screen, Right, End, and Tab run the command they had before, so Tab still completes file names.
 
@@ -95,4 +95,4 @@ The hint plugin also provides the `delete` subcommand:
 bash_history_autocomplete delete 'make test'
 ```
 
-The `delete` subcommand deletes every line in your history whose text is the text you give it, byte for byte; `make test` above is only an example. It leaves your prompt as it was, and when no line matches it deletes nothing and says so on your terminal. It does not touch your history file, so the line stays there until something writes your history out; run `history -w` after a deletion, or use the snippet in [Replace bash's Ctrl-R](#replace-bashs-ctrl-r), which does it.
+The `delete` subcommand deletes every line in your history whose text is the text you give it, byte for byte; `make test` above is only an example. It leaves the line you are editing untouched, and when no line matches it deletes nothing and says so on your terminal. It does not touch your history file, so the line stays there until something writes your history out; run `history -w` after a deletion, or use the snippet in [Replace bash's Ctrl-R](#replace-bashs-ctrl-r), which does it.

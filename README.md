@@ -2,7 +2,7 @@
 
 A small Ctrl-R history search for bash that replaces bash's built-in Ctrl-R. Type one or more words separated by spaces: bash-fuzzy-history-search lists the past commands that contain every word in the order you typed, ignoring case, newest first, with the words you typed highlighted.
 
-Each row starts with a marker, `>` on the selected match and a space on the others, followed by that match's rank. A past command that spans several lines is one row, with a space where each line break was. The box shows a window of up to nine result rows that scrolls to keep the selected match in view, and the ranks are positions in the whole match list, not in the window, so they do not restart at 1 as the window scrolls; a selected match that wraps onto extra lines shows its marker and rank on its first line only. Press Enter to put the selected command on your prompt. The Ctrl-R command and an as-you-type hint come from a plugin; see [Hint plugin in bash](#hint-plugin-in-bash).
+Each row starts with a marker, `>` on the selected match and a space on the others, followed by that match's rank. A past command that spans several lines is one row, with a space where each line break was, and the command keeps its line breaks when you accept it. The box shows a window of up to nine result rows that scrolls to keep the selected match in view, and the ranks are positions in the whole match list, not in the window, so they do not restart at 1 as the window scrolls; a selected match that wraps onto extra lines shows its marker and rank on its first line only. Press Enter to put the selected command on your prompt. The Ctrl-R command and an as-you-type hint come from a plugin; see [Hint plugin in bash](#hint-plugin-in-bash).
 
 ## Build
 
@@ -18,29 +18,29 @@ sudo cp zig-out/lib/libbash_history_autocomplete.so /usr/local/lib/libbash_histo
 
 ## Replace bash's Ctrl-R
 
-Both the plugin and `bash-fuzzy-history-search` are required: the plugin draws the hint and runs `bash-fuzzy-history-search` on Ctrl-R, and they need 64-bit Linux, glibc 2.34 or newer, bash 5.2 or 5.3 built with loadable builtins, and readline 8.2 or 8.3, with `HISTFILE` set as bash's default `~/.bash_history` and `bash-fuzzy-history-search` on your `PATH`.
+The plugin is required and needs 64-bit Linux, glibc 2.34 or newer, bash 5.2 or 5.3 built with loadable builtins, and readline 8.2 or 8.3; `HISTFILE` must be set (bash's default is `~/.bash_history`), and `bash-fuzzy-history-search` must be on your `PATH`. Nothing else named `bash-fuzzy-history-search` may precede it on your `PATH`, including one in `.`, in a relative `PATH` element, in an empty `PATH` element (which means the current directory) or in a world-writable directory, because the plugin resolves that name in your live `PATH` at every Ctrl-R and hands whatever it finds your whole history on every invocation.
 
-Delete removes every copy of the selected command from your history and your history file, not only the row you selected.
+Delete deletes every copy of the selected command from your history and your history file, not only the row you selected.
 
-Add this block to the end of `~/.bashrc`. Replace the `...` with what your `PROMPT_COMMAND` already runs, or use `PROMPT_COMMAND='history -a;history -n;'` if you have none.
+Add this block to the end of `~/.bashrc`. If your `PROMPT_COMMAND` already runs something, add `history -a;` to the end of it instead of using the `PROMPT_COMMAND` line below.
 
 ```bash
 # --- bash-fuzzy-history-search: Ctrl-R history search ---
-# Load the plugin: the history reload, the Ctrl-R search and the hint all live in this builtin.
+# The history reload, the Ctrl-R search and the hint all come from this plugin.
 enable -f /usr/local/lib/libbash_history_autocomplete.so bash_history_autocomplete
-# Give each entry a boundary in the history file, so a command spanning several lines reloads whole.
+# A command spanning several lines reloads whole only when each entry has a boundary in the history file.
 HISTTIMEFORMAT='%F %T '
-# Append to the history file instead of replacing it when a shell exits, so your shells share one file.
+# Your shells share one history file only if a shell appends to it on exit instead of replacing it.
 shopt -s histappend
-# Write each command to the file as it runs, and pull in what other shells wrote.
-PROMPT_COMMAND='...;history -a;history -n;'
-# Replace bash's Ctrl-R with bash-fuzzy-history-search.
+# Ctrl-R reloads your history from your history file, so a command you have not appended yet would be lost.
+PROMPT_COMMAND='history -a;'
+# Without this binding Ctrl-R runs bash's own history search instead of bash-fuzzy-history-search.
 bind -x '"\C-r": bash_history_autocomplete pick'
 ```
 
-Reload your shell configuration with `source ~/.bashrc`, or open a new terminal. Then press Ctrl-R at the prompt, type part of a past command, and press Enter. The selected command is placed on your prompt; press Enter again to run it, or edit it first. Pressing Delete instead of Enter deletes the selected match at once; see [Hint plugin in bash](#hint-plugin-in-bash).
+`history -a` in `PROMPT_COMMAND` is required: without it, a command you typed in this shell and have not appended to `HISTFILE` is lost at the next Ctrl-R. Reload your shell configuration with `source ~/.bashrc`, or open a new terminal. Then press Ctrl-R at the prompt, type part of a past command, and press Enter. The selected command is placed on your prompt exactly as bash stored it, leading spaces and line breaks included, as bash's own history recall does; press Enter again to run it, or edit it first. Pressing Delete instead of Enter deletes the selected match at once; see [Hint plugin in bash](#hint-plugin-in-bash).
 
-Other terminals see a deletion at their next Ctrl-R. Delete rewrites your history file from this shell's list, at most `HISTSIZE` entries and cut to `HISTFILESIZE`, so a history file longer than `HISTSIZE` shrinks to `HISTSIZE` lines, and a command another terminal appends between the reload and the rewrite can be lost. Copy `~/.bash_history` first, because that copy is the only way back.
+Other shells keep a deleted line until their next Ctrl-R. Delete rewrites your history file from this shell's list, at most `HISTSIZE` entries and cut to `HISTFILESIZE`, so a line another shell appends in the moment between the read and the rewrite can be lost. Copy `~/.bash_history` first, because that copy is the only way back from a deletion you did not mean.
 
 ## Keys
 
@@ -59,8 +59,8 @@ With no matches, Enter and Delete close bash-fuzzy-history-search the way Esc do
 
 ## Hint plugin in bash
 
-The plugin draws the rest of a past command that starts with what you typed, in dim text after the cursor. The hint appears only while the cursor is at the end of the line and both your line and the past command are plain printable ASCII, and when the newest matching command cannot be drawn, the next matching command that can is shown instead.
+The plugin draws the rest of a past command that starts with what you typed, in dim text after the cursor. The hint appears only while the cursor is at the end of the line and both your line and the past command are plain printable ASCII, and when the newest matching command cannot be drawn, the next matching command that can is shown instead. The same plugin is what Ctrl-R runs: it starts `bash-fuzzy-history-search`, where the keys in [Keys](#keys) apply, and puts the selected command on your prompt or deletes every copy of that command from your history and your history file.
 
-The `.so` file you copied should be owned by root or by you and writable by no other user, since loading it runs its code in every shell that enables the plugin.
+The `.so` file you copied should be owned by root or by you and writable by no other user, since loading it runs its code in every shell that enables the plugin. Its directory needs the same treatment, because a `.so` that passes that requirement is still another user's code if that user can replace it there.
 
 Right, End, and Tab accept the hint; Enter clears any hint on screen and submits the line as typed, without accepting it. With no hint on screen, Right, End, and Tab run the command they had before, so Tab still completes file names.

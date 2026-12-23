@@ -1,25 +1,32 @@
 //! The bash-history-autocomplete hint plugin, a bash loadable builtin that draws the rest of the newest matching history line in dim text at the prompt and provides the `pick` subcommand, which reloads the history file, runs `bash-fuzzy-history-search` over a NUL-framed entry stream, and applies its reply inside the shell.
 //!
+//! The contract this file rests on: a load verifies readline's version and the symbols `Raw` resolves, and every other property of bash and readline named below is taken on trust.
 //! It assumes Linux on LP64 with glibc 2.34 or newer, where `dlsym` lives in libc and needs no `libdl`, and bash 5.2 or 5.3 with readline 8.2 or 8.3, whose LP64 C struct layouts it mirrors by hand in `WordDesc`, `WordList`, `Builtin` and `HistEntry`; only readline's version is checked at load, so the bash-side layouts are assumed.
-//! A load under a readline whose `rl_readline_version` reports anything other than 8.2 or 8.3 fails, naming the version it found, and a load also fails, naming the symbol, when the shell exports no address for any symbol in `Raw`: those include the readline history functions `clear_history`, `read_history`, `read_history_range`, `using_history`, `write_history`, `history_truncate_file`, `remove_history`, `free_history_entry`, `history_list`, `where_history` and `history_set_pos`, bash's `get_string_value` and `bind_variable`, and the counters `history_lines_in_file`, `history_lines_read_from_file` and `history_lines_this_session`, so a shell that exports no address for any one of them loses the hint as well.
+//! It also assumes `HISTTIMEFORMAT` is set, so bash marks each entry's boundary in the history file and a command spanning several lines reloads as one entry.
+//! A load under a readline whose `rl_readline_version` reports anything other than 8.2 or 8.3 fails, naming the version it found, and a load also fails, naming the symbol, when the shell exports no address for any symbol in `Raw`: those include the readline history functions `clear_history`, `read_history`, `read_history_range`, `using_history`, `write_history`, `history_truncate_file`, `remove_history`, `free_history_entry`, `history_list`, `where_history` and `history_set_pos`, bash's `get_string_value` and `bind_variable`, and the counters `history_lines_in_file`, `history_lines_read_from_file` and `history_lines_this_session`, so a shell that exports no address for any one of them loses the hint as well. `history_lines_in_file` and `history_lines_this_session` are bash's alone, where libreadline 8.2 exports neither, while `history_lines_read_from_file` lives in readline and libreadline 8.2 exports it: the bash measured here links readline statically (`ldd /bin/bash` lists only libtinfo and libc), so `nm -D /bin/bash` lists all three counters and `RTLD_DEFAULT` resolves its own copies.
 //! `pick` allocates its frame buffer and the copies it hands to `bind_variable` and `deleteHistoryText` with the C allocator and frees every buffer it owns before it returns.
 //! `rl_point`, `rl_end`, `rl_key_sequence_length` and `history_length` are read from readline's live state and checked as far as those values allow: `currentLine` returns null when `point <= 0` or `end < point`, `guards` clamps both non-negative, `keyFallback` reads the key sequence readline reports only when its length matches the binding's, and the history walk stops at the array's null entry as well as at `history_length`, so a desynced length cannot walk past the terminator.
 //! What stays taken on trust, none of which a check inside the process can verify:
 //! - That readline's history functions act on the list `history_list` reports and on the position readline keeps for it, and that calling them from a builtin, including from inside a `bind -x` widget while readline is mid-dispatch, is safe because bash's own `history -r`, `history -d`, `history -a` and `history -w` make the same calls.
 //! - That `history_length` agrees with that list at the instant of the call and that every entry's `line` is a NUL-terminated string, so a comparison that reads no further than the byte after the text it looks for stays inside the entry and no entry text holds a NUL byte that would blur a frame boundary.
-//! - That `history_lines_read_from_file` counts the non-timestamp physical lines of the history file from its start, the offset `history -n` passes as `from`, and that the counters `refreshHistory` and `persistHistory` set are the ones `history -a` and `history -n` read.
+//! - That `history_lines_in_file` is the offset `history -n` passes as `from`, and that `history_lines_read_from_file` is the non-timestamp physical line count readline sets from the file's start on each read, which `history -n` copies into `history_lines_in_file` after that read, so that unit is the read side's while `history -a` advances the same counter one per appended entry and leaves it below the file's physical line count after a multi-line command, as `persistHistory`'s doc describes, and that the counters `refreshHistory` and `persistHistory` set are the ones `history -a` and `history -n` read.
 //! - That `bind_variable ("READLINE_LINE", ...)` and `bind_variable ("READLINE_POINT", ...)` inside `bind -x` replace the prompt line and place the cursor at the point.
 //! - That `rl_line_buffer` holds the `rl_point` bytes readline reports there and `rl_executing_keyseq` holds the `rl_key_sequence_length` bytes it reports.
+//! - That the frame write to the picker, the reply read from it and the wait for it to exit have no timeout, so a picker that never reads its stdin, never writes a reply and never exits, including a different `bash-fuzzy-history-search` earlier on `PATH`, blocks the shell until it does.
 
 const std = @import("std");
+const wire = @import("wire.zig");
+
+/// The reply type comes from the shared wire module, which holds both sides of the wire contract.
+const Reply = wire.Reply;
 
 comptime {
     if (@import("builtin").os.tag != .linux) @compileError("bash_history_autocomplete only builds for Linux: it mirrors the Linux bash and readline LP64 ABI and loads as a Linux shared object");
     if (@sizeOf(usize) != 8) @compileError("bash_history_autocomplete only builds for 64-bit targets: it mirrors the LP64 Linux bash and readline ABI");
 }
 
-// The plugin's whole libc surface, so an auditor reads every libc entry point in one place.
-// `writeStderr` and `writeFrames` read `std.posix.errno`, and the SIGPIPE guard calls `std.posix.sigaction`, the one libc call std mediates so the kernel's `Sigaction` layout stays std's; both consult libc only because `build.zig` links libc, so the plugin's dependence on libc outlives these declarations.
+// The plugin's own libc surface, so an auditor reads every libc entry point the plugin calls in one place; the tests reach four more through `std.c` (`chdir`, `dup`, `fmemopen` and `fclose`) and declare `ftell` beside the paint fixture that uses it.
+// `writeStderr`, `writeFrames`, `readReply` and `waitChild` read `std.posix.errno`, and the signal guards call `std.posix.sigaction`, `std.posix.sigemptyset` and `std.posix.sigaddset`, the libc calls std mediates so the kernel's `Sigaction` and glibc's `sigset_t` layouts stay std's; all of them consult libc only because `build.zig` links libc, so the plugin's dependence on libc outlives these declarations.
 
 /// `void *dlsym (void *handle, const char *name)`: resolves a readline symbol out of the shell that loaded the plugin, so the library links no readline symbol and every readline address arrives by name at load time.
 extern "c" fn dlsym(handle: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
@@ -56,14 +63,20 @@ extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
 /// `pid_t fork (void)`: starts the picker child; returns the child's pid to the parent, 0 in the child and -1 on failure.
 extern "c" fn fork() c_int;
 
-/// `int execv (const char *path, char *const argv[])`: replaces the child with the picker whose path `resolvePicker` found in the shell's `PATH`, returning only on failure.
-extern "c" fn execv(path: [*:0]const u8, argv: [*]const ?[*:0]const u8) c_int;
+/// `int execv (const char *path, char *const argv[])`: replaces the child with the picker whose path `resolvePicker` found in the shell's `PATH`, returning only on failure. `execv` reads the argument array up to its terminating null pointer, and the parameter type carries that terminator so no caller can pass an array that ends without one.
+extern "c" fn execv(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
 
 /// `int access (const char *, int)`: checks whether a candidate on `PATH` is executable, returning 0 when it is, so `resolvePicker` reads the `PATH` the shell exports now instead of the one libc's `execvp` would read from bash's startup environment.
 extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
 
+/// `int statx (int dirfd, const char *path, int flags, unsigned mask, struct statx *buf)`: asks the kernel for a candidate's file type, because `access (path, X_OK)` is true for a directory as well, so a directory named like the picker earlier on `PATH` would be resolved and `execv` would then fail with `EACCES` where `execvp` would have gone on to the next `PATH` entry. The `statx` layout is the kernel's and the same on every architecture, so it comes from `std.os.linux.Statx` rather than a hand mirror.
+extern "c" fn statx(dirfd: c_int, path: [*:0]const u8, flags: c_int, mask: c_uint, buf: *std.os.linux.Statx) c_int;
+
 /// `pid_t waitpid (pid_t pid, int *wstatus, int options)`: reaps the picker child, returning its pid on success or -1 with `errno` set.
 extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
+
+/// `int sigprocmask (int how, const sigset_t *set, sigset_t *oldset)`: blocks `SIGCHLD` from before `fork` until after `waitpid`, so an interactive bash's `SIGCHLD` handler cannot reap the picker child first and leave `waitpid` returning `ECHILD` with the exit status lost; returns 0 on success. `std.posix.sigset_t` is glibc's 1024-bit `sigset_t`, which is the set this call reads and writes.
+extern "c" fn sigprocmask(how: c_int, set: ?*const std.posix.sigset_t, oldset: ?*std.posix.sigset_t) c_int;
 
 /// `void _exit (int status)`: ends the forked child without running an allocator's or atexit's cleanup when the exec fails.
 extern "c" fn _exit(status: c_int) noreturn;
@@ -408,7 +421,7 @@ const keymap_isfunc: c_int = 0;
 /// The fail-closed initialiser `replaceBinding` hands `rl_function_of_keyseq` as its `type` argument: whatever readline does or does not write through it, a value left here is neither `ISFUNC` nor anything else the plugin may bind over, so the key is skipped rather than bound over an entry of unknown kind.
 const keymap_kind_unknown: c_int = -1;
 
-// The plugin's mutable global state. Each of these is shared by at least two of load, prep, deprep, unload and accept, and these invariants hold across all of them.
+// The plugin's mutable global state, each slot shared by at least two of load, prep, deprep, unload and accept, and every invariant below holding across all of them:
 // `syms` holds the table a successful load resolved until the process exits, so a second load installs nothing twice and the widgets still have a table to read after an unload; a load whose readline version check fails clears it again, so a refused shell keeps no table, and the test-only `resetHookState` clears it between fixtures.
 // `prep_depth` counts the readline sessions the prep wrapper is inside, so exactly one outermost prep installs the redisplay and completion hooks and the key bindings, and exactly one outermost deprep takes them out again.
 // `term_hooked` with `original_prep` and `original_deprep`, `saved_redisplay`, `saved_completion` with `completion_hooked`, and `saved_bindings` record only what the plugin itself displaced: each is set only while the plugin holds that slot and cleared only once the outermost deprep or the unload has put it back, so no prep can record the plugin's own widget as its predecessor.
@@ -600,7 +613,7 @@ fn lastMatchingIndex(entries: []const ?*HistEntry, text: []const u8) ?usize {
     return null;
 }
 
-/// Deletes every history entry whose text matches `text` byte for byte and returns how many were removed, touching no file; `pick` calls `persistHistory` afterwards to write the shortened list out. `text` must be non-empty, which `pick` meets by deriving it from a stored entry, and this function returns early on without reading the list, so no entry whose stored text is empty can be deleted.
+/// Deletes every history entry whose text matches `text` byte for byte and returns how many were removed, touching no file; `pick` calls `persistHistory` afterwards when this returns non-zero to write the shortened list out. `text` must be non-empty, which `pick` meets by deriving it from a stored entry, and this function returns early on without reading the list, so no entry whose stored text is empty can be deleted.
 /// The text arrives as the picked entry's stored text, which `pick` copies out of the history list, and it matches byte for byte with no adjustment either side, so the entry the user selected is the entry that goes; a command spanning several lines is one stored entry, so the copy matches it whole.
 /// Every index is computed against the list as it stands, re-read from `history_list` and `history_length` on each pass, so no index outlives the list it was computed from. The returned count is the number of passes that shortened the list, and the entry `remove_history` hands back is freed only once its removal has been seen to shorten the list, so an entry handed back without a shortening stays unfreed because the list may still hold it.
 /// Each removal that shortened the list also moves readline's history position back inside the shorter list through `clampHistoryPos`, as bash's own `history -d` does, so the position a prompt stands at keeps pointing at the end of the list.
@@ -625,43 +638,29 @@ fn clampHistoryPos(s: *const Syms) void {
     if (s.where_history() > s.history_length.*) _ = s.history_set_pos(s.history_length.*);
 }
 
-/// Builds the picker's stdin from `entries` in list order: each entry's exact bytes followed by one NUL, oldest first, so frame `i` is history index `i`. A null entry ends the list, and an entry with no text is `error.MissingEntryText` rather than a skipped frame, because skipping it would shift every later index.
-fn marshalEntries(gpa: std.mem.Allocator, entries: []const ?*HistEntry) ![]u8 {
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(gpa);
+/// The ways building the picker's input stream can fail, each with its own diagnostic in `pick`, so an allocation failure is not reported as an entry without text and a history too large for the picker is not reported as either.
+const HistoryMarshalError = error{ MissingEntryText, OutOfMemory, HistoryTooLarge };
+
+/// Builds the picker's stdin from `entries` in list order, framed as `wire.parseEntries` reads it, so frame `i` is history index `i`.
+/// A null entry ends the list, and an entry with no text is `error.MissingEntryText` rather than a skipped frame, because skipping it would shift every later index; an entry whose text is empty is a zero-length frame, which `parseEntries` keeps as an empty entry, so one blank entry in the history does not break the pick.
+/// The whole framed stream is measured before anything is marshalled, NUL terminators included, so a stream larger than `wire.max_input_bytes` is `error.HistoryTooLarge` here: the plugin neither allocates nor writes a stream the picker is documented to refuse, and `pick` names the size rather than leaving a picker that exited without a reply to explain it.
+fn marshalHistoryEntries(gpa: std.mem.Allocator, entries: []const ?*HistEntry) HistoryMarshalError![]u8 {
+    var texts = std.ArrayList(wire.Entry).empty;
+    defer texts.deinit(gpa);
+    var framed: usize = 0;
     for (entries) |maybe| {
         const entry = maybe orelse break;
         const line = entry.line orelse return error.MissingEntryText;
-        try out.appendSlice(gpa, std.mem.span(line));
-        try out.append(gpa, 0);
+        const text = std.mem.span(line);
+        framed = framed +| (text.len +| 1);
+        if (framed > wire.max_input_bytes) return error.HistoryTooLarge;
+        try texts.append(gpa, .{ .text = text });
     }
-    return out.toOwnedSlice(gpa);
+    return wire.marshalEntries(gpa, texts.items);
 }
 
-/// The picker's reply, written by `src/main.zig`'s `replyBytes`: `a<dec>\n` accepts the history index, `d<dec>\n` deletes it, and `c\n` cancels, with the index in decimal and no padding.
-const Reply = union(enum) {
-    accept: usize,
-    delete: usize,
-    cancel,
-};
-
-/// Parses the picker's reply, accepting only the exact grammar `Reply` names: a short read, junk, an index that overflows `usize`, trailing bytes or an empty reply is `.cancel`, so a picker that failed or wrote nothing leaves the prompt and history unchanged.
-fn parseReply(bytes: []const u8) Reply {
-    if (std.mem.eql(u8, bytes, "c\n")) return .cancel;
-    if (bytes.len < 3 or bytes[bytes.len - 1] != '\n') return .cancel;
-    const digits = bytes[1 .. bytes.len - 1];
-    for (digits) |c| {
-        if (!std.ascii.isDigit(c)) return .cancel;
-    }
-    const index = std.fmt.parseInt(usize, digits, 10) catch return .cancel;
-    return switch (bytes[0]) {
-        'a' => .{ .accept = index },
-        'd' => .{ .delete = index },
-        else => .cancel,
-    };
-}
-
-/// Physical lines an entry text occupies when bash writes it followed by a newline: one plus each newline inside the text, so a line that looks like a history timestamp counts like any other.
+/// The lines an entry text occupies when `write_history` writes it followed by a newline: one plus each newline inside the text.
+/// It is the unit readline's read side counts — `history_lines_read_from_file` holds the file's non-timestamp physical lines, and `history_lines_in_file` and `read_history_range`'s `from` are offsets in those lines — so the `#<epoch>` lines a timestamped write puts before each entry add nothing, and a text line that looks like a timestamp counts like any other line.
 fn countLines(bytes: []const u8) usize {
     return 1 + std.mem.count(u8, bytes, "\n");
 }
@@ -676,37 +675,57 @@ fn entryTextAt(s: *const Syms, index: usize) ?[:0]const u8 {
     return std.mem.span(line);
 }
 
-/// Reloads the in-memory history list from `histfile`. A missing file returns non-zero from `read_history` harmlessly, leaving an empty list. `history_lines_read_from_file` counts the non-timestamp physical lines read from the file's start, which is the offset `history -n` passes as `from`, so `history_lines_in_file` takes that count and a following `history -n` re-reads nothing, while `history_lines_this_session` resets to 0 so `history -a` writes nothing again. `using_history` runs because a read leaves the history position at 0, where the next submitted line would blank entry 1.
+/// Reloads the in-memory history list from `histfile`, and leaves `history_lines_in_file` as the offset the next `history -n` passes as `read_history_range`'s `from`: the non-timestamp physical lines the read scanned, which is what `history_lines_read_from_file` counts, and 0 when the read failed.
+/// The failed read takes 0 rather than the counter, because that counter is read only after a successful read, so a readline that left it at a previous read's value cannot put the offset above the file's start and hide what other shells append; `history_lines_this_session` resets to 0 so the next `history -a` writes nothing again, and `using_history` runs because a read leaves the history position at 0, where the next submitted line would blank entry 1.
 fn refreshHistory(s: *const Syms, histfile: [*:0]const u8) void {
     s.clear_history();
-    _ = s.read_history(histfile);
-    s.history_lines_in_file.* = s.history_lines_read_from_file.*;
+    const read_ok = s.read_history(histfile) == 0;
+    s.history_lines_in_file.* = if (read_ok) s.history_lines_read_from_file.* else 0;
     s.history_lines_this_session.* = 0;
     s.using_history();
 }
 
-/// Writes the shortened history list back to `histfile` after a delete, then sets bash's counters so the next prompt's `history -a` and `history -n` stay correct. `read_history_range` pulls what other shells appended since this shell last read the file, starting at `history_lines_in_file`, the offset `history -n` uses; a missing file returns non-zero harmlessly, so the pull is best-effort, and `using_history` runs after it because the pull does not move the history position. `write_history` writes the whole list, one `#<epoch>` line per entry when `HISTTIMEFORMAT` is set, and a non-zero return fails the persist so `pick` reports it. `HISTFILESIZE` truncates the file when it parses to zero or more; `history_lines_in_file` then takes the physical line count of the entries written, each entry's own newlines included, or `HISTFILESIZE` when the file was cut to it, and `history_lines_this_session` resets to 0 so the next `history -a` re-appends nothing. `using_history` runs again at the end because the counter fix-up follows the pull that left the position where it was.
-fn persistHistory(s: *const Syms, histfile: [*:0]const u8) !void {
-    _ = s.read_history_range(histfile, s.history_lines_in_file.*, -1);
-    s.using_history();
-    if (s.write_history(histfile) != 0) return error.HistoryWriteFailed;
+/// The line count `history_lines_in_file` has to hold after a rewrite: `countLines` over each entry's text, and nothing for an entry with no text, which `write_history` writes nothing for.
+/// `marshalHistoryEntries` fails the whole pick on such an entry, so the skip only covers an entry that loses its line after the marshal, and the `#<epoch>` lines a timestamped write adds count as none because readline counts none of them: on readline 8.2 under bash 5.2.37 a file of 7 timestamped entries, six one-line and one three lines long, reports 9, and a `read_history_range` from 9 reads nothing there while a `from` of 6 reads the three-line entry whole.
+fn historyLineCount(entries: []const ?*HistEntry) usize {
     var lines: usize = 0;
-    if (s.history_list()) |list| {
-        for (historyEntries(list, s.history_length.*)) |maybe| {
-            const entry = maybe orelse break;
-            const line = entry.line orelse continue;
-            lines += countLines(std.mem.span(line));
-        }
+    for (entries) |maybe| {
+        const entry = maybe orelse break;
+        const line = entry.line orelse continue;
+        lines += countLines(std.mem.span(line));
     }
+    return lines;
+}
+
+/// The ways `persistHistory` can fail: `write_history` returned non-zero, so the shortened list did not reach the file.
+const HistoryPersistError = error{HistoryWriteFailed};
+
+/// Writes the shortened history list back to `histfile` after a delete and leaves `history_lines_in_file` and `history_lines_this_session` as the next prompt's `history -a` and `history -n` need them, or reports `HistoryWriteFailed` when `write_history` could not write the file.
+/// `read_history_range` first pulls what other shells appended since this shell last read the file, starting at `history_lines_in_file`, the offset `history -n` passes as `from`; a missing or unreadable file returns non-zero, which makes the pull best-effort, and `using_history` runs because the pull does not move the history position.
+/// The pull sets `history_lines_read_from_file` to the non-timestamp physical lines it scanned from the file's start — readline's read-side count, which bash's own `history -n` copies into `history_lines_in_file` — so a failed pull's counter is not taken and `history_lines_in_file` keeps the offset it held, while a failed `write_history` after a successful pull sets it to the post-pull count so the next `history -n` reads from where the pull left off rather than re-reading what it added.
+/// On success `history_lines_in_file` takes `historyLineCount` over the entries written, because readline's read side counts the file's non-timestamp physical lines while its write side counts entries, and that count holds only until the next `history -a` advances the counter one per appended entry: after a multi-line command the counter sits below the file's line count, so a later `history -n` can re-read that command's remaining lines and duplicate them in memory, which is upstream readline behavior the plugin cannot fix.
+/// `history_truncate_file` then cuts the file to `HISTFILESIZE` whenever the variable parses to zero or more, keeping the last `limit` of the file's non-timestamp physical lines — the unit of the count it sets, because the resolved symbol is bash's own function of that name and not libreadline's, which counts `#<epoch>` lines too — so the count becomes the smaller of the limit and the lines written; a non-zero return leaves the file at the lines `write_history` wrote and the counter at their full count, because clamping a failed truncation would sit below the file's real line count and let the next `history -n` re-read the tail.
+/// `history_lines_this_session` resets to 0 so the next `history -a` appends nothing again.
+fn persistHistory(s: *const Syms, histfile: [*:0]const u8) HistoryPersistError!void {
+    const pulled = s.read_history_range(histfile, s.history_lines_in_file.*, -1) == 0;
+    s.using_history();
+    if (s.write_history(histfile) != 0) {
+        if (pulled) s.history_lines_in_file.* = s.history_lines_read_from_file.*;
+        return error.HistoryWriteFailed;
+    }
+    const entries = if (s.history_list()) |list| historyEntries(list, s.history_length.*) else &[_]?*HistEntry{};
+    var lines = historyLineCount(entries);
     if (s.get_string_value("HISTFILESIZE")) |value| {
         if (std.fmt.parseInt(c_int, std.mem.span(value), 10)) |limit| {
             if (limit >= 0) {
-                _ = s.history_truncate_file(histfile, limit);
-                lines = @min(lines, @as(usize, @intCast(limit)));
+                if (s.history_truncate_file(histfile, limit) == 0) {
+                    const keep: usize = @intCast(limit);
+                    lines = @min(lines, keep);
+                }
             }
         } else |_| {}
     }
-    // Truncating to HISTFILESIZE can cut mid-entry or drop an entry's `#<epoch>` line, which a later reload may split across entries: a limit of bash's history file format.
+    // `history_truncate_file` counts non-timestamp lines and keeps the last `limit` of them, so a limit that falls inside a multi-line command cuts it into a fragment that the file's next reload splits, which is a limit of bash's history file format.
     s.history_lines_in_file.* = @intCast(lines);
     s.history_lines_this_session.* = 0;
     s.using_history();
@@ -715,21 +734,28 @@ fn persistHistory(s: *const Syms, histfile: [*:0]const u8) !void {
 /// The program `pick` resolves on the shell's `PATH` and `runPicker` execs.
 const picker_name: [*:0]const u8 = "bash-fuzzy-history-search";
 
-/// The byte cap on the picker's reply: a reply holds a letter, at most 20 decimal digits and a newline, so a child that writes more is cut off and the extra bytes make `parseReply` cancel.
-const max_reply_bytes: usize = 32;
+/// Whether `candidate` is a regular file the shell can execute. `access` answers for a directory too, since `X_OK` on a directory means search permission, so the file type comes from `statx` as well: a candidate whose type cannot be read, or that is not a regular file, is passed over so the `PATH` walk goes on to the next entry as `execvp` would. `statx` follows a symbolic link the way `access` and `execv` do, so a link to the picker resolves.
+fn executableFile(candidate: [*:0]const u8) bool {
+    if (access(candidate, std.posix.X_OK) != 0) return false;
+    var buf: std.os.linux.Statx = undefined;
+    if (statx(std.posix.AT.FDCWD, candidate, 0, @bitCast(std.os.linux.STATX{ .TYPE = true }), &buf) != 0) return false;
+    return std.os.linux.S.ISREG(buf.mode);
+}
 
-/// The path of the picker executable: the shell's `PATH` split on `:` with an empty part meaning the current directory, returning the first candidate `access` reports executable, or null when `path_value` is null or names none. `pick` resolves it before `fork` because libc's `execvp` reads the environment bash started with, not the `PATH` the shell exports now.
-fn resolvePicker(gpa: std.mem.Allocator, path_value: ?[]const u8) !?[:0]u8 {
+/// The ways resolving the picker can fail: building a candidate path cannot be allocated.
+const PickerPathError = error{OutOfMemory};
+
+/// The path of the picker executable: the shell's `PATH` split on `:` with an empty part meaning the current directory, returning the first candidate `executableFile` accepts, or null when `path_value` is null or names none. `pick` resolves it before `fork` because libc's `execvp` reads the environment bash started with, not the `PATH` the shell exports now.
+fn resolvePicker(gpa: std.mem.Allocator, path_value: ?[]const u8) PickerPathError!?[:0]u8 {
     const path = path_value orelse return null;
     const name = std.mem.span(picker_name);
-    if (std.mem.indexOfScalar(u8, name, '/') != null) return try std.fmt.allocPrintSentinel(gpa, "{s}", .{name}, 0);
     var parts = std.mem.splitScalar(u8, path, ':');
     while (parts.next()) |dir| {
         const candidate = if (dir.len == 0)
             try std.fmt.allocPrintSentinel(gpa, "./{s}", .{name}, 0)
         else
             try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir, name }, 0);
-        if (access(candidate.ptr, std.posix.X_OK) == 0) return candidate;
+        if (executableFile(candidate.ptr)) return candidate;
         gpa.free(candidate);
     }
     return null;
@@ -759,7 +785,22 @@ fn writeFrames(fd: c_int, frames: []const u8) bool {
     return true;
 }
 
-/// Reaps the picker child, retrying `waitpid` on `EINTR`; returns the raw wait status, or null when the wait itself failed.
+/// Reads the picker's reply from `fd` into `buf`, stopping when `buf` is full or the child closes its end, and returns the bytes read or null when a read failed for a reason other than `EINTR`. `buf` is `wire.max_reply_bytes` bytes, the reply cap: a reply longer than it fills `buf` and is cut off there rather than read whole, so a child that floods stdout cannot allocate without limit; `wire.parseReply`'s doc explains why a full buffer is rejected.
+fn readReply(fd: c_int, buf: []u8) ?usize {
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = read(fd, buf[len..].ptr, buf.len - len);
+        if (n < 0) {
+            if (std.posix.errno(n) == .INTR) continue;
+            return null;
+        }
+        if (n == 0) break;
+        len += @intCast(n);
+    }
+    return len;
+}
+
+/// Reaps the picker child, retrying `waitpid` on `EINTR`; returns the raw wait status, or null when the wait itself failed. `runPicker` calls this with `SIGCHLD` blocked from before the fork, so a `SIGCHLD` handler in the shell cannot have reaped the child first and turned the wait into `ECHILD`.
 fn waitChild(pid: c_int) ?c_int {
     var status: c_int = 0;
     while (true) {
@@ -769,41 +810,110 @@ fn waitChild(pid: c_int) ?c_int {
     }
 }
 
-/// Runs the picker at `picker_path` over `frames`: it owns the two pipes and the child, writes the frames on the child's stdin, reads one bounded reply from its stdout, reaps the child and returns the parsed reply. Every failure, whether a pipe, a fork, a failed frame write, a failed reply read or a failed wait, is one error, so `pick` reports it with one line.
-fn runPicker(picker_path: [:0]const u8, frames: []const u8) !Reply {
+/// The exit status `runPicker`'s child takes when it cannot start the picker, and the status `execFailed` recognizes: 127 is the shell's conventional "command not found", so a picker is told never to exit 127 itself (`wire.Reply`'s doc states that precondition where a picker author reads the protocol).
+const child_setup_failed_status: c_int = 127;
+
+/// Whether a wait status reports the child's own `_exit` with `child_setup_failed_status`: the child takes that exit itself both when `execv` fails and when either `dup2` fails, because in both cases the picker program never gets its stdin and stdout and no reply can exist, and a failed `dup2` shares the exec-failure status and diagnostic because either way the picker could not be started. A child that did not exit normally has no exit status at all — the low seven bits hold the signal number there, or 0x7f for a stopped child — so only a normal exit reads its status from the next byte, and 127 in those bits marks a stopped child rather than the `_exit (127)` this asks about. `runPicker` only asks this question when the child wrote no reply, because the same status from a picker that did answer is a picker's own exit code and its reply stands.
+fn execFailed(status: c_int) bool {
+    return (status & 0x7f) == 0 and ((status >> 8) & 0xff) == child_setup_failed_status;
+}
+
+/// The signal that killed the child when the wait status reports a signalled death, or null when it reports something else: the low seven bits hold the signal number there, 0 marks a normal exit, and 0x7f marks a stopped child rather than a signalled one.
+fn killedBySignal(status: c_int) ?u8 {
+    const low: u8 = @intCast(status & 0x7f);
+    if (low == 0 or low == 0x7f) return null;
+    return low;
+}
+
+/// The distinct ways `runPicker` can fail, each with its own diagnostic, so a fork failure under descriptor pressure is not reported as a picker problem and a picker that exits without answering is not reported as a cancel. A child the wait reports as killed by a signal is not one of these, because its diagnostic names the signal number that no error value can carry: `PickOutcome.killed` carries that outcome instead.
+const PickerError = error{
+    PickerPipeFailed,
+    PickerSignalBlockFailed,
+    PickerForkFailed,
+    PickerFrameWriteFailed,
+    PickerReplyReadFailed,
+    PickerWaitFailed,
+    PickerExecFailed,
+    PickerNoReply,
+};
+
+/// The one diagnostic line `pick` writes for a `PickerError`; the frame-write message does not claim the picker never ran, because the picker may have exited and printed its own diagnosis, the signal-block, setup and wait failures name the shell's own step, and the no-reply message covers a picker that exited normally without answering, whose empty reply would otherwise read as a cancel and leave Ctrl-R silent. A child killed by a signal gets `pickerKilledMessage`'s line instead, because that line names the signal number.
+fn pickerFailureMessage(err: PickerError) []const u8 {
+    return switch (err) {
+        error.PickerPipeFailed => "bash_history_autocomplete: could not create the pipes for the picker\n",
+        error.PickerSignalBlockFailed => "bash_history_autocomplete: could not block SIGCHLD before running the picker\n",
+        error.PickerForkFailed => "bash_history_autocomplete: could not fork to run the picker\n",
+        error.PickerFrameWriteFailed => "bash_history_autocomplete: the picker stopped before the history was sent\n",
+        error.PickerReplyReadFailed => "bash_history_autocomplete: could not read the picker's reply\n",
+        error.PickerWaitFailed => "bash_history_autocomplete: could not wait for the picker\n",
+        error.PickerExecFailed => "bash_history_autocomplete: could not start the picker\n",
+        error.PickerNoReply => "bash_history_autocomplete: the picker exited without a reply\n",
+    };
+}
+
+/// What one pick produced: the picker's reply, or why there is none. A child the wait reports as killed by a signal carries the signal number in its own outcome, because no `PickerError` value can carry it and the diagnostic names it.
+const PickOutcome = union(enum) {
+    reply: Reply,
+    failed: PickerError,
+    killed: u8,
+};
+
+/// The one diagnostic line `pick` writes for a picker child the wait reports as killed by `killed_signal`, which is the number in the wait status; `buf` holds the longest line the message can be, a three-digit number and a newline included.
+fn pickerKilledMessage(buf: *[96]u8, killed_signal: u8) []const u8 {
+    return std.fmt.bufPrint(buf, "bash_history_autocomplete: the picker was killed by signal {d}\n", .{killed_signal}) catch unreachable;
+}
+
+/// Runs the picker at `picker_path` over `frames` and returns a `PickOutcome`: it owns the two pipes and the child, writes the frames on the child's stdin, reads one bounded reply from its stdout, reaps the child and gives back the parsed reply, or the reason there is none. Each failure — a pipe, a signal mask that could not be set, a fork, a failed frame write, a failed reply read, a failed wait, a child that exited with `child_setup_failed_status` because it could not set up or exec the picker, or a child that exited without writing a reply — is its own `PickerError`, so `pick` reports the shell's step rather than calling a fork failure a picker problem; a frame write fails once the picker has already exited, which is a case where the picker printed its own diagnosis and the shell's line does not claim it never ran. A child that writes no reply is `PickerNoReply` rather than a silent cancel, because an empty reply parses as a cancel and `pick` would print nothing at all for a picker that exited non-zero having printed nothing, while a child the wait reports as killed by a signal is `PickOutcome.killed` so that its line can name the signal.
+/// A reply that the child wrote is honored on both paths: on the normal one, and also when the frame write failed, because a picker that answered and then closed its stdin early leaves a reply the write's `EPIPE` says nothing about. The setup-failure diagnosis is made only when no reply was read, so a picker that writes a reply and then exits with that status — a wrapper script whose last command is not found does exactly that — is honored rather than reported as one that could not start.
+fn runPicker(picker_path: [:0]const u8, frames: []const u8) PickOutcome {
     // Pipes: one pipe for the frames the picker reads on stdin and one for the reply it writes on stdout.
     var input_fds: [2]c_int = undefined;
-    if (pipe(&input_fds) != 0) return error.PickerFailed;
+    if (pipe(&input_fds) != 0) return .{ .failed = error.PickerPipeFailed };
     var output_fds: [2]c_int = undefined;
     if (pipe(&output_fds) != 0) {
         _ = close(input_fds[0]);
         _ = close(input_fds[1]);
-        return error.PickerFailed;
+        return .{ .failed = error.PickerPipeFailed };
+    }
+
+    // Block `SIGCHLD` before the fork: an interactive bash installs a `SIGCHLD` handler that reaps its children, so without the block that handler can reap the picker between its exit and `waitpid`, leaving the wait failing with `ECHILD` and the exit status — which distinguishes an exec failure from a picker that exited without a reply — lost. The set holds only `SIGCHLD`, the shell's previous mask is saved to restore afterwards, and the child restores it before `execv` so the picker inherits the shell's own mask.
+    var chld_set = std.posix.sigemptyset();
+    std.posix.sigaddset(&chld_set, .CHLD);
+    var saved_mask: std.posix.sigset_t = undefined;
+    if (sigprocmask(std.posix.SIG.BLOCK, &chld_set, &saved_mask) != 0) {
+        _ = close(input_fds[0]);
+        _ = close(input_fds[1]);
+        _ = close(output_fds[0]);
+        _ = close(output_fds[1]);
+        return .{ .failed = error.PickerSignalBlockFailed };
     }
 
     // Fork: the child runs the picker while the parent feeds it and reads its reply.
     const child = fork();
     if (child < 0) {
+        _ = sigprocmask(std.posix.SIG.SETMASK, &saved_mask, null);
         _ = close(input_fds[0]);
         _ = close(input_fds[1]);
         _ = close(output_fds[0]);
         _ = close(output_fds[1]);
-        return error.PickerFailed;
+        return .{ .failed = error.PickerForkFailed };
     }
     if (child == 0) {
-        // Child side: the child `dup2`s the pipes onto stdin and stdout and closes the other ends, and a failed exec calls `_exit(127)` because a forked child must not run an allocator's or atexit's cleanup.
+        // Child side: the child restores the signal mask first, using only async-signal-safe calls before `execv`, because it inherits the blocked mask from the parent and the picker must start with the shell's own mask. It then `dup2`s the pipes onto stdin and stdout and closes the other ends, and a failed `dup2` or `execv` exits with `child_setup_failed_status` because a forked child must not run an allocator's or atexit's cleanup.
+        if (sigprocmask(std.posix.SIG.SETMASK, &saved_mask, null) != 0) _exit(child_setup_failed_status);
         _ = close(input_fds[1]);
         _ = close(output_fds[0]);
-        if (dup2(input_fds[0], std.posix.STDIN_FILENO) < 0) _exit(127);
-        if (dup2(output_fds[1], std.posix.STDOUT_FILENO) < 0) _exit(127);
-        _ = close(input_fds[0]);
-        _ = close(output_fds[1]);
-        var argv = [_]?[*:0]const u8{ picker_name, null };
+        if (dup2(input_fds[0], std.posix.STDIN_FILENO) < 0) _exit(child_setup_failed_status);
+        // Close each pipe end right after its `dup2` and only when its number is not the standard descriptor it was moved to: if the shell had descriptor 0 or 1 closed, `pipe` can hand back 0 or 1, and closing that number after both `dup2`s would close the child's new stdin or stdout instead of the old end.
+        if (input_fds[0] != std.posix.STDIN_FILENO) _ = close(input_fds[0]);
+        if (dup2(output_fds[1], std.posix.STDOUT_FILENO) < 0) _exit(child_setup_failed_status);
+        if (output_fds[1] != std.posix.STDOUT_FILENO) _ = close(output_fds[1]);
+        const argv = [_:null]?[*:0]const u8{picker_name};
         _ = execv(picker_path.ptr, &argv);
-        _exit(127);
+        _exit(child_setup_failed_status);
     }
 
-    // Parent side: the parent closes the ends it does not use, so the child sees EOF on stdin once the frames are written and the parent's read ends when the child exits; the SIGPIPE disposition is saved and restored around the frame write, because a picker that dies early would otherwise kill the user's shell on `EPIPE`.
+    // Parent side: the parent closes the ends it does not use, so the child sees EOF on stdin once the frames are written and the parent's read ends when the child exits; the SIGPIPE disposition is saved and restored around the frame write, because a picker that dies early would otherwise kill the user's shell on `EPIPE`. The parent `dup2`s nothing, so a pipe end numbered 0 or 1 fills a descriptor the shell had closed, and closing it both restores that closed descriptor and releases the pipe end.
     _ = close(input_fds[0]);
     _ = close(output_fds[1]);
     const ignore = std.posix.Sigaction{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
@@ -812,34 +922,42 @@ fn runPicker(picker_path: [:0]const u8, frames: []const u8) !Reply {
     _ = replaceSigpipe(previous);
     _ = close(input_fds[1]);
     if (!wrote) {
+        // The frame write failed, which happens once the picker has stopped reading, but a picker that answered and then closed its stdin did write a reply, so the reply is read on this path too and honored when there is one.
+        var early_buf: [wire.max_reply_bytes]u8 = undefined;
+        const early_len = readReply(output_fds[0], &early_buf);
         _ = close(output_fds[0]);
-        _ = waitChild(child);
-        return error.PickerFailed;
+        const early_status = waitChild(child);
+        _ = sigprocmask(std.posix.SIG.SETMASK, &saved_mask, null);
+        const status = early_status orelse return .{ .failed = error.PickerWaitFailed };
+        const len = early_len orelse return .{ .failed = error.PickerReplyReadFailed };
+        if (len > 0) return .{ .reply = wire.parseReply(early_buf[0..len]) };
+        if (execFailed(status)) return .{ .failed = error.PickerExecFailed };
+        return .{ .failed = error.PickerFrameWriteFailed };
     }
 
-    // Wait: the reply read is bounded so a child that floods stdout cannot allocate without limit, `waitpid` is retried on `EINTR`, and the child's exit status carries no meaning, since the reply is the one failure channel.
-    var reply_buf: [max_reply_bytes]u8 = undefined;
-    var reply_len: usize = 0;
-    var read_ok = true;
-    while (reply_len < reply_buf.len) {
-        const n = read(output_fds[0], reply_buf[reply_len..].ptr, reply_buf.len - reply_len);
-        if (n < 0) {
-            if (std.posix.errno(n) == .INTR) continue;
-            read_ok = false;
-            break;
-        }
-        if (n == 0) break;
-        reply_len += @intCast(n);
-    }
+    // Wait: the reply read is bounded so a child that floods stdout cannot allocate without limit, `waitpid` is retried on `EINTR`, and the exit status matters only for the child's own `child_setup_failed_status`, since the reply is otherwise the failure channel; a child that wrote no reply at all is a failure of its own, because an empty reply parses as a cancel and would leave the user with a Ctrl-R that did nothing.
+    var reply_buf: [wire.max_reply_bytes]u8 = undefined;
+    const reply_len = readReply(output_fds[0], &reply_buf);
     _ = close(output_fds[0]);
     const status = waitChild(child);
-    if (!read_ok or status == null) return error.PickerFailed;
-    // The child exits 127 when `execvp` failed, which is the one picker failure no reply can report.
-    if ((status.? & 0x7f) == 0 and ((status.? >> 8) & 0xff) == 127) return error.PickerFailed;
-    return parseReply(reply_buf[0..reply_len]);
+    _ = sigprocmask(std.posix.SIG.SETMASK, &saved_mask, null);
+    // Both paths check the wait before the reply read, so a failed wait beside a failed read reports the same step whichever path the pick took.
+    const wait_status = status orelse return .{ .failed = error.PickerWaitFailed };
+    const len = reply_len orelse return .{ .failed = error.PickerReplyReadFailed };
+    // A child that exits with `child_setup_failed_status` could not have `execv`ed the picker, which is the one picker failure no reply can report; that diagnosis is made only when the child wrote no reply, so a reply that arrived beside such an exit, from a wrapper script of its own, still counts. A child the wait reports as killed by a signal is its own outcome, because no `PickerError` value can carry the signal number its line names.
+    if (len == 0) {
+        if (execFailed(wait_status)) return .{ .failed = error.PickerExecFailed };
+        if (killedBySignal(wait_status)) |killed_signal| return .{ .killed = killed_signal };
+        return .{ .failed = error.PickerNoReply };
+    }
+    return .{ .reply = wire.parseReply(reply_buf[0..len]) };
 }
 
-/// The `pick` subcommand: reloads the history file, hands every entry to the picker over a NUL-framed stream, and applies the reply. Accept puts the picked entry on the prompt through `READLINE_LINE` and `READLINE_POINT`, delete removes the picked entry and every byte-equal copy from the history list and rewrites the history file, and cancel leaves the prompt and history alone. Every failure writes one line naming no history text to stderr and leaves the prompt unchanged; the return is always 0 so a `bind -x` widget never errors the prompt.
+/// The one line `pick` writes when the reload left nothing to pick, whether the shell handed back no history list at all or an empty one.
+const empty_history_message = "bash_history_autocomplete: history is empty\n";
+
+/// The `pick` subcommand: reloads the history file, hands every entry to the picker over a NUL-framed stream, and applies the reply; every failure writes at most one diagnostic line naming no history text and returns 0, so a `bind -x` widget never errors the prompt.
+/// Accept puts the picked entry on the prompt through `READLINE_LINE` and `READLINE_POINT`, delete removes the picked entry and every byte-equal copy from the history list and rewrites the history file when it removed at least one, so a delete that matches nothing leaves the file untouched, and cancel leaves the prompt alone; every reply follows the reload `refreshHistory` does before the picker runs, which replaces the in-memory list with the history file's contents and so drops any command this shell had not yet appended with `history -a`. A delete of an entry whose stored text is empty writes a diagnostic instead of silently doing nothing, and cancel writes nothing. The prompt is unchanged on every failure except a `READLINE_POINT` that fails after `READLINE_LINE` took, whose message says the line has the picked command.
 fn pick(s: *const Syms) c_int {
     const gpa = std.heap.c_allocator;
     const histfile = s.get_string_value("HISTFILE") orelse {
@@ -847,26 +965,25 @@ fn pick(s: *const Syms) c_int {
         return 0;
     };
     refreshHistory(s, histfile);
-    const list = s.history_list() orelse {
-        writeStderr("bash_history_autocomplete: history is empty\n");
-        return 0;
-    };
-    const entries = historyEntries(list, s.history_length.*);
+    const entries = if (s.history_list()) |list| historyEntries(list, s.history_length.*) else &[_]?*HistEntry{};
     if (entries.len == 0) {
-        writeStderr("bash_history_autocomplete: history is empty\n");
+        writeStderr(empty_history_message);
         return 0;
     }
-    const frames = marshalEntries(gpa, entries) catch |err| {
+    const frames = marshalHistoryEntries(gpa, entries) catch |err| {
         const msg = switch (err) {
             error.MissingEntryText => "bash_history_autocomplete: a history entry has no text\n",
-            else => "bash_history_autocomplete: out of memory\n",
+            error.OutOfMemory => "bash_history_autocomplete: out of memory\n",
+            error.HistoryTooLarge => "bash_history_autocomplete: the history is larger than the picker accepts\n",
         };
         writeStderr(msg);
         return 0;
     };
     defer gpa.free(frames);
-    const picker = resolvePicker(gpa, if (s.get_string_value("PATH")) |value| std.mem.span(value) else null) catch {
-        writeStderr("bash_history_autocomplete: out of memory\n");
+    const picker = resolvePicker(gpa, if (s.get_string_value("PATH")) |value| std.mem.span(value) else null) catch |err| {
+        switch (err) {
+            error.OutOfMemory => writeStderr("bash_history_autocomplete: out of memory\n"),
+        }
         return 0;
     };
     const picker_path = picker orelse {
@@ -874,14 +991,23 @@ fn pick(s: *const Syms) c_int {
         return 0;
     };
     defer gpa.free(picker_path);
-    const reply = runPicker(picker_path, frames) catch {
-        writeStderr("bash_history_autocomplete: could not run the picker\n");
-        return 0;
+    const reply: Reply = switch (runPicker(picker_path, frames)) {
+        .reply => |parsed| parsed,
+        .failed => |err| {
+            writeStderr(pickerFailureMessage(err));
+            return 0;
+        },
+        .killed => |killed_signal| {
+            var line_buf: [96]u8 = undefined;
+            writeStderr(pickerKilledMessage(&line_buf, killed_signal));
+            return 0;
+        },
     };
+    // The shell is blocked inside `pick`, so the history list cannot change between the marshal and this reply: an index past that list can only be one the picker was never sent, which only a foreign or wrapper `bash-fuzzy-history-search` on `PATH` answers with.
     switch (reply) {
         .accept => |index| {
             const text = entryTextAt(s, index) orelse {
-                writeStderr("bash_history_autocomplete: the picked entry is no longer in the history list\n");
+                writeStderr("bash_history_autocomplete: the picker answered with an index outside the list it was sent\n");
                 return 0;
             };
             const line_copy = strdup(text.ptr) orelse {
@@ -894,34 +1020,38 @@ fn pick(s: *const Syms) c_int {
                 return 0;
             }
             var point_buf: [32]u8 = undefined;
-            const point_text = std.mem.printSentinel(&point_buf, "{d}", .{text.len}, 0) catch {
-                writeStderr("bash_history_autocomplete: out of memory\n");
-                return 0;
-            };
+            // A usize in decimal is at most 20 digits, which with the sentinel fits the 32-byte buffer, so the formatter cannot fail here.
+            const point_text = std.mem.printSentinel(&point_buf, "{d}", .{text.len}, 0) catch unreachable;
             const point_copy = strdup(point_text.ptr) orelse {
                 writeStderr("bash_history_autocomplete: out of memory\n");
                 return 0;
             };
             defer free(point_copy);
             if (s.bind_variable("READLINE_POINT", point_copy, 0) == null) {
-                writeStderr("bash_history_autocomplete: cannot set READLINE_POINT, so the cursor is unchanged\n");
+                writeStderr("bash_history_autocomplete: cannot set READLINE_POINT, so the prompt line has the picked command and the cursor keeps its old position\n");
                 return 0;
             }
         },
         .delete => |index| {
             const text = entryTextAt(s, index) orelse {
-                writeStderr("bash_history_autocomplete: the picked entry is no longer in the history list\n");
+                writeStderr("bash_history_autocomplete: the picker answered with an index outside the list it was sent\n");
                 return 0;
             };
+            if (text.len == 0) {
+                writeStderr("bash_history_autocomplete: the picked entry is empty, so there is nothing to delete\n");
+                return 0;
+            }
             const copy = strdup(text.ptr) orelse {
                 writeStderr("bash_history_autocomplete: out of memory\n");
                 return 0;
             };
             defer free(copy);
-            _ = deleteHistoryText(s, std.mem.span(copy));
-            persistHistory(s, histfile) catch {
-                writeStderr("bash_history_autocomplete: could not write the history file\n");
-                return 0;
+            if (deleteHistoryText(s, std.mem.span(copy)) == 0) return 0;
+            persistHistory(s, histfile) catch |err| switch (err) {
+                error.HistoryWriteFailed => {
+                    writeStderr("bash_history_autocomplete: could not write the history file\n");
+                    return 0;
+                },
             };
         },
         .cancel => {},
@@ -1244,7 +1374,7 @@ fn builtinDispatch(list: ?*WordList) callconv(.c) c_int {
 
 const bash_history_autocomplete_long_doc = [_]?[*:0]const u8{
     "bash_history_autocomplete draws the rest of the newest matching history line in dim text at the prompt and returns 0 when run with no arguments.",
-    "bash_history_autocomplete pick reloads the history file, runs bash-fuzzy-history-search over the history and applies its reply: Enter puts the selected command on the prompt, Delete removes every copy of it from the history and rewrites the history file, and cancel leaves both alone; it writes one diagnostic line to stderr and leaves the prompt unchanged when it cannot run the picker or write the history file, and returns 0.",
+    "bash_history_autocomplete pick reloads the history file, runs bash-fuzzy-history-search over the history and applies its reply: Enter puts the selected command on the prompt, Delete deletes every copy of it from the history and rewrites the history file, and cancel leaves the prompt unchanged; the reload pick does first replaces the in-memory history list with the history file's contents, so a command this shell has not appended with history -a is dropped from the list by any pick. It writes one diagnostic line to stderr and returns 0 when it cannot run the picker, cannot write the history file, or is asked to delete an entry stored with empty text.",
     null,
 };
 
@@ -1253,7 +1383,7 @@ export var bash_history_autocomplete_struct: Builtin = .{
     .function = builtinDispatch,
     .flags = 0x01, // `BUILTIN_ENABLED`.
     .long_doc = &bash_history_autocomplete_long_doc,
-    .short_doc = "Draw the rest of the newest matching history line in dim text at the prompt and pick a history entry",
+    .short_doc = "Draw the rest of the newest matching history line in dim text at the prompt",
     .handle = null,
 };
 
@@ -2068,11 +2198,28 @@ test "entries are framed NUL-terminated oldest first" {
     var third = HistEntry{ .line = &third_text, .timestamp = null, .data = null };
     const entries = [_]?*HistEntry{ &first, &second, &third };
 
-    const frames = try marshalEntries(gpa, &entries);
+    const frames = try marshalHistoryEntries(gpa, &entries);
     defer gpa.free(frames);
 
     // Oldest first, each entry's exact bytes and a NUL: frame i is history index i.
     try std.testing.expectEqualStrings("echo one\x00cat <<EOF\nhi\nEOF\n\x00pwd\x00", frames);
+}
+
+test "an empty entry is a zero-length frame in its own place" {
+    const gpa = std.testing.allocator;
+    var one_text = "echo one".*;
+    var empty_text = "".*;
+    var two_text = "echo two".*;
+    var one = HistEntry{ .line = &one_text, .timestamp = null, .data = null };
+    var empty = HistEntry{ .line = &empty_text, .timestamp = null, .data = null };
+    var two = HistEntry{ .line = &two_text, .timestamp = null, .data = null };
+    const entries = [_]?*HistEntry{ &one, &empty, &two };
+
+    const frames = try marshalHistoryEntries(gpa, &entries);
+    defer gpa.free(frames);
+
+    // Frame 1 is empty and still occupies its place, so the picker's frame 2 is history index 2 and no later index shifts.
+    try std.testing.expectEqualStrings("echo one\x00\x00echo two\x00", frames);
 }
 
 test "an entry with no text fails the marshal instead of shifting indices" {
@@ -2083,39 +2230,1122 @@ test "an entry with no text fails the marshal instead of shifting indices" {
     const entries = [_]?*HistEntry{ &one, &missing };
 
     // Skipping the entry would make the next one frame 1, so the whole marshal fails instead.
-    try std.testing.expectError(error.MissingEntryText, marshalEntries(gpa, &entries));
+    try std.testing.expectError(error.MissingEntryText, marshalHistoryEntries(gpa, &entries));
 }
 
-test "a reply names an index, a delete or a cancel" {
-    const cases = [_]struct { bytes: []const u8, want: Reply }{
-        .{ .bytes = "a0\n", .want = .{ .accept = 0 } },
-        .{ .bytes = "a12\n", .want = .{ .accept = 12 } },
-        .{ .bytes = "d0\n", .want = .{ .delete = 0 } },
-        .{ .bytes = "d42\n", .want = .{ .delete = 42 } },
-        .{ .bytes = "c\n", .want = .cancel },
-        // Anything outside the grammar is a cancel: an empty reply, a missing newline, trailing bytes, junk and an index too large for usize.
-        .{ .bytes = "", .want = .cancel },
-        .{ .bytes = "a1", .want = .cancel },
-        .{ .bytes = "a1\nx", .want = .cancel },
-        .{ .bytes = "x1\n", .want = .cancel },
-        .{ .bytes = "a\n", .want = .cancel },
-        .{ .bytes = "a-1\n", .want = .cancel },
-        .{ .bytes = "a 1\n", .want = .cancel },
-        .{ .bytes = "c\r\n", .want = .cancel },
-        .{ .bytes = "a999999999999999999999999999999999999999999\n", .want = .cancel },
-    };
-    for (cases) |case| {
-        try std.testing.expectEqual(case.want, parseReply(case.bytes));
+test "a history larger than the picker's input cap is refused before it is marshalled" {
+    const gpa = std.testing.allocator;
+
+    // The cap counts the whole framed stream, the NUL after each entry included: an entry of `max_input_bytes - 1` bytes frames to exactly the cap, which the picker's `readAllBounded` accepts, so it marshals.
+    {
+        const at_cap = try gpa.allocSentinel(u8, wire.max_input_bytes - 1, 0);
+        defer gpa.free(at_cap);
+        @memset(at_cap, 'x');
+        var fits = HistEntry{ .line = at_cap.ptr, .timestamp = null, .data = null };
+        const fitting = [_]?*HistEntry{&fits};
+        const frames = try marshalHistoryEntries(gpa, &fitting);
+        defer gpa.free(frames);
+        try std.testing.expectEqual(@as(usize, wire.max_input_bytes), frames.len);
+    }
+
+    // One byte more would frame to `max_input_bytes + 1`, which the picker rejects, so the plugin refuses it before allocating anything for the stream.
+    {
+        const over_cap = try gpa.allocSentinel(u8, wire.max_input_bytes, 0);
+        defer gpa.free(over_cap);
+        @memset(over_cap, 'y');
+        var overflows = HistEntry{ .line = over_cap.ptr, .timestamp = null, .data = null };
+        const overflowing = [_]?*HistEntry{&overflows};
+        try std.testing.expectError(error.HistoryTooLarge, marshalHistoryEntries(gpa, &overflowing));
+    }
+
+    // The cap is on the sum over the entries: two entries of half the cap each frame to two bytes past it and are refused just the same.
+    {
+        const half = try gpa.allocSentinel(u8, wire.max_input_bytes / 2, 0);
+        defer gpa.free(half);
+        @memset(half, 'z');
+        var first = HistEntry{ .line = half.ptr, .timestamp = null, .data = null };
+        var second = HistEntry{ .line = half.ptr, .timestamp = null, .data = null };
+        const split = [_]?*HistEntry{ &first, &second };
+        try std.testing.expectError(error.HistoryTooLarge, marshalHistoryEntries(gpa, &split));
     }
 }
 
-test "count lines counts physical lines, timestamps included" {
-    // A single-line entry is one physical line and each newline inside the text adds one, including a trailing newline.
+test "count lines counts the lines an entry text is written as, timestamp lines excluded" {
+    // A single-line entry takes one line and each newline inside the text adds one, including a trailing newline: these are the non-timestamp physical lines `read_history_range` counts.
     try std.testing.expectEqual(@as(usize, 1), countLines("echo one"));
     try std.testing.expectEqual(@as(usize, 2), countLines("echo one\necho two"));
     try std.testing.expectEqual(@as(usize, 4), countLines("cat <<EOF\nhi\nEOF\n"));
-    // A line that looks like a history timestamp is an ordinary physical line, not skipped.
+    // The `#<epoch>` line bash writes before an entry is no entry's text, so nothing here counts one; a text line that itself looks like a timestamp is text, and the function reads no further into the meaning of a line than that.
     try std.testing.expectEqual(@as(usize, 2), countLines("#1700000000\necho one"));
+}
+
+test "only a child that exited 127 counts as a failed exec" {
+    // The child takes `_exit(127)` itself when `execv` fails, so a normal exit with status 127 is the one status the exit path claims.
+    try std.testing.expect(execFailed(127 << 8));
+
+    // Every other status carries whatever the reply channel already said: the child's own exit codes, and a child killed by a signal, whose low seven bits hold the signal number rather than a status.
+    try std.testing.expect(!execFailed(0));
+    try std.testing.expect(!execFailed(1 << 8));
+    try std.testing.expect(!execFailed(126 << 8));
+    try std.testing.expect(!execFailed(9));
+    try std.testing.expect(!execFailed(127));
+
+    // Both bytes are read independently: a signal in the low byte leaves the status not an exit, and an exit status beside it is still judged by the exit status alone.
+    try std.testing.expect(!execFailed((127 << 8) | 1));
+}
+
+test "a wait status reports a signal only for a signalled death" {
+    // The low seven bits hold the signal number for a signalled death and 0 for a normal exit, and only that byte is read, so an exit status in the byte above leaves a normal exit a normal exit.
+    try std.testing.expectEqual(@as(?u8, null), killedBySignal(0));
+    try std.testing.expectEqual(@as(?u8, null), killedBySignal(1 << 8));
+    try std.testing.expectEqual(@as(?u8, null), killedBySignal(127 << 8));
+
+    // 0x7f in those bits marks a stopped child rather than a signalled one, and no signal carries that number.
+    try std.testing.expectEqual(@as(?u8, null), killedBySignal(0x7f));
+
+    try std.testing.expectEqual(@as(?u8, 9), killedBySignal(9));
+    try std.testing.expectEqual(@as(?u8, 15), killedBySignal(15));
+}
+
+test "the frame writer sends every byte of the stream and reports a picker that has gone" {
+    // A stream the reader drains byte for byte arrives whole, so `writeFrames` loops until every frame is out.
+    var fds: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), pipe(&fds));
+    defer _ = close(fds[0]);
+    defer _ = close(fds[1]);
+    const frames = "echo one\x00cat <<EOF\nhi\nEOF\n\x00";
+    try std.testing.expect(writeFrames(fds[1], frames));
+    var got: [frames.len]u8 = undefined;
+    var off: usize = 0;
+    while (off < got.len) {
+        const n = read(fds[0], got[off..].ptr, got.len - off);
+        try std.testing.expect(n > 0);
+        off += @intCast(n);
+    }
+    try std.testing.expectEqualStrings(frames, &got);
+
+    // With the read end closed the write is an `EPIPE` error return rather than a dead shell, because the caller has `SIGPIPE` ignored, and the write reports it as a failure.
+    var dead: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), pipe(&dead));
+    defer _ = close(dead[1]);
+    _ = close(dead[0]);
+    const ignore = std.posix.Sigaction{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    const previous = replaceSigpipe(ignore);
+    defer _ = replaceSigpipe(previous);
+    try std.testing.expect(!writeFrames(dead[1], "ls\x00"));
+}
+
+test "the reply reader reads a whole reply and cuts off one longer than its buffer" {
+    // A well-formed reply arrives whole and parses.
+    var ok_fds: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), pipe(&ok_fds));
+    defer _ = close(ok_fds[0]);
+    const reply = "a12\n";
+    try std.testing.expectEqual(@as(isize, reply.len), write(ok_fds[1], reply.ptr, reply.len));
+    _ = close(ok_fds[1]);
+    var ok_buf: [wire.max_reply_bytes]u8 = undefined;
+    const ok_len = readReply(ok_fds[0], &ok_buf) orelse return error.TestUnexpectedOutput;
+    try std.testing.expectEqualStrings(reply, ok_buf[0..ok_len]);
+    try std.testing.expectEqual(Reply{ .accept = 12 }, wire.parseReply(ok_buf[0..ok_len]));
+
+    // A reply longer than the buffer fills it and is cut off there: the read stops at 32 bytes and leaves the rest unread, and the full buffer cancels for the reason `wire.parseReply`'s doc gives.
+    var long_fds: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), pipe(&long_fds));
+    defer _ = close(long_fds[0]);
+    var long: [37]u8 = undefined;
+    long[0] = 'a';
+    @memset(long[1..31], '1');
+    long[31] = '\n';
+    @memcpy(long[32..], "extra");
+    try std.testing.expectEqual(@as(isize, long.len), write(long_fds[1], &long, long.len));
+    _ = close(long_fds[1]);
+    var long_buf: [wire.max_reply_bytes]u8 = undefined;
+    const long_len = readReply(long_fds[0], &long_buf) orelse return error.TestUnexpectedOutput;
+    try std.testing.expectEqual(wire.max_reply_bytes, long_len);
+    try std.testing.expectEqualStrings(long[0..wire.max_reply_bytes], long_buf[0..long_len]);
+    try std.testing.expectEqual(Reply.cancel, wire.parseReply(long_buf[0..long_len]));
+    var rest: [long.len - wire.max_reply_bytes]u8 = undefined;
+    const rest_len = read(long_fds[0], &rest, rest.len);
+    try std.testing.expectEqual(@as(isize, rest.len), rest_len);
+    try std.testing.expectEqualStrings(long[wire.max_reply_bytes..], &rest);
+
+    // A 32-byte reply padded with leading zeros still cancels, for the reason `wire.parseReply`'s doc gives.
+    var padded_fds: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), pipe(&padded_fds));
+    defer _ = close(padded_fds[0]);
+    var padded: [wire.max_reply_bytes]u8 = undefined;
+    padded[0] = 'a';
+    @memset(padded[1..30], '0');
+    padded[30] = '1';
+    padded[31] = '\n';
+    try std.testing.expectEqual(@as(isize, wire.max_reply_bytes), write(padded_fds[1], &padded, padded.len));
+    _ = close(padded_fds[1]);
+    var padded_buf: [wire.max_reply_bytes]u8 = undefined;
+    const padded_len = readReply(padded_fds[0], &padded_buf) orelse return error.TestUnexpectedOutput;
+    try std.testing.expectEqual(wire.max_reply_bytes, padded_len);
+    try std.testing.expectEqual(Reply.cancel, wire.parseReply(padded_buf[0..padded_len]));
+
+    // An empty reply reads as zero bytes rather than a failure and parses as a cancel.
+    var empty_fds: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), pipe(&empty_fds));
+    defer _ = close(empty_fds[0]);
+    _ = close(empty_fds[1]);
+    var empty_buf: [wire.max_reply_bytes]u8 = undefined;
+    const empty_len = readReply(empty_fds[0], &empty_buf) orelse return error.TestUnexpectedOutput;
+    try std.testing.expectEqual(@as(usize, 0), empty_len);
+    try std.testing.expectEqual(Reply.cancel, wire.parseReply(empty_buf[0..empty_len]));
+}
+
+/// The calls the fake history functions record, in call order, so a test can see that a step ran and where in the sequence it ran.
+const FakeHistoryCall = enum { clear, read, read_range, using, write, truncate };
+
+/// The call log the `refreshHistory` and `persistHistory` tests fill.
+var fake_history_calls: [16]FakeHistoryCall = undefined;
+
+/// How many entries of `fake_history_calls` hold a call.
+var fake_history_call_count: usize = 0;
+
+/// Appends one call to the log the `refreshHistory` and `persistHistory` tests read.
+fn recordFakeHistoryCall(call: FakeHistoryCall) void {
+    fake_history_calls[fake_history_call_count] = call;
+    fake_history_call_count += 1;
+}
+
+/// The history file path the fake `read_history`, `read_history_range`, `write_history` and `history_truncate_file` were last handed.
+var fake_history_path: ?[]const u8 = null;
+
+/// The range the fake `read_history_range` was given, so a test can see the offset the pull started at.
+var fake_range_from: c_int = 0;
+var fake_range_to: c_int = 0;
+
+/// The line count the fake `read_history_range` leaves in `history_lines_read_from_file`, as readline sets it to the non-timestamp physical lines it scanned from the file's start.
+var fake_range_lines_scanned: c_int = 0;
+
+/// The line limit the fake `history_truncate_file` was last given, how often it was called, and the return code it reports.
+var fake_truncate_lines: c_int = 0;
+var fake_truncate_calls: usize = 0;
+var fake_truncate_rc: c_int = 0;
+
+/// The value the fake `read_history` returns, so a test can fail a reload.
+var fake_read_rc: c_int = 0;
+
+/// The value the fake `read_history_range` returns, so a test can fail the pull `persistHistory` makes; a failed pull leaves the read counter alone and appends nothing, as a pull that could not open the file does.
+var fake_range_rc: c_int = 0;
+
+/// The entry text the fake `read_history_range` appends to the fake history list when it succeeds, so a test can see the pull change the list the count is taken over; null leaves the list as it was.
+var fake_range_pull_line: ?[*:0]u8 = null;
+
+/// The value the fake `write_history` returns, so a test can fail a write.
+var fake_write_rc: c_int = 0;
+
+/// The value the fake `get_string_value` reports for `HISTFILESIZE`, or null when the shell has not set it.
+var fake_histfilesize: ?[*:0]const u8 = null;
+
+/// The counters a reload or a rewrite reads and sets, held where the shell's readline holds them.
+var fake_lines_in_file: c_int = 0;
+var fake_lines_read_from_file: c_int = 0;
+var fake_lines_this_session: c_int = 0;
+
+fn fakeClearHistory() callconv(.c) void {
+    recordFakeHistoryCall(.clear);
+}
+
+fn fakeReadHistory(path: [*:0]const u8) callconv(.c) c_int {
+    recordFakeHistoryCall(.read);
+    fake_history_path = std.mem.span(path);
+    return fake_read_rc;
+}
+
+fn fakeReadHistoryRange(path: [*:0]const u8, from: c_int, to: c_int) callconv(.c) c_int {
+    recordFakeHistoryCall(.read_range);
+    fake_history_path = std.mem.span(path);
+    fake_range_from = from;
+    fake_range_to = to;
+    if (fake_range_rc != 0) return fake_range_rc;
+    fake_lines_read_from_file = fake_range_lines_scanned;
+    if (fake_range_pull_line) |line| {
+        std.debug.assert(fake_delete_length < fake_delete_history.len - 1);
+        fake_history_entry_storage[@intCast(fake_delete_length)] = .{ .line = line, .timestamp = null, .data = null };
+        fake_delete_history[@intCast(fake_delete_length)] = &fake_history_entry_storage[@intCast(fake_delete_length)];
+        fake_delete_length += 1;
+    }
+    return 0;
+}
+
+fn fakeUsingHistory() callconv(.c) void {
+    recordFakeHistoryCall(.using);
+}
+
+fn fakeWriteHistory(path: [*:0]const u8) callconv(.c) c_int {
+    recordFakeHistoryCall(.write);
+    fake_history_path = std.mem.span(path);
+    return fake_write_rc;
+}
+
+fn fakeHistoryTruncateFile(path: [*:0]const u8, nlines: c_int) callconv(.c) c_int {
+    recordFakeHistoryCall(.truncate);
+    fake_history_path = std.mem.span(path);
+    fake_truncate_lines = nlines;
+    fake_truncate_calls += 1;
+    return fake_truncate_rc;
+}
+
+fn fakeGetStringValue(name: [*:0]const u8) callconv(.c) ?[*:0]const u8 {
+    if (!std.mem.eql(u8, std.mem.span(name), "HISTFILESIZE")) return null;
+    return fake_histfilesize;
+}
+
+/// Clears the call log, the recorded arguments and the three counters of the history file fixture, so a test starts from a shell whose counters and `HISTFILESIZE` are whatever it sets next.
+fn resetHistoryFileFixture() void {
+    fake_history_call_count = 0;
+    fake_history_path = null;
+    fake_range_from = 0;
+    fake_range_to = 0;
+    fake_range_lines_scanned = 0;
+    fake_read_rc = 0;
+    fake_range_rc = 0;
+    fake_range_pull_line = null;
+    fake_truncate_lines = 0;
+    fake_truncate_calls = 0;
+    fake_truncate_rc = 0;
+    fake_write_rc = 0;
+    fake_histfilesize = null;
+    fake_lines_in_file = 0;
+    fake_lines_read_from_file = 0;
+    fake_lines_this_session = 0;
+}
+
+/// A `Syms` whose history file functions and counters are the fakes above and whose history list is the deletion fixture's, so a test drives `refreshHistory` and `persistHistory` without readline.
+fn historyFileSyms() Syms {
+    var s = deletionSyms();
+    s.clear_history = &fakeClearHistory;
+    s.read_history = &fakeReadHistory;
+    s.read_history_range = &fakeReadHistoryRange;
+    s.using_history = &fakeUsingHistory;
+    s.write_history = &fakeWriteHistory;
+    s.history_truncate_file = &fakeHistoryTruncateFile;
+    s.get_string_value = &fakeGetStringValue;
+    s.history_lines_in_file = &fake_lines_in_file;
+    s.history_lines_read_from_file = &fake_lines_read_from_file;
+    s.history_lines_this_session = &fake_lines_this_session;
+    return s;
+}
+
+/// Installs `lines` as the fake history list, oldest first, so a `refreshHistory` or `persistHistory` test counts the entries it means to; an empty slice leaves the list empty.
+fn setFakeHistoryLines(lines: []const [*:0]u8) void {
+    fake_delete_history = @splat(null);
+    for (lines, 0..) |line, i| {
+        fake_history_entry_storage[i] = .{ .line = line, .timestamp = null, .data = null };
+        fake_delete_history[i] = &fake_history_entry_storage[i];
+    }
+    fake_delete_length = @intCast(lines.len);
+}
+
+/// The entries `setFakeHistoryLines` installs, kept at file scope so their addresses outlive one test.
+var fake_history_entry_storage: [8]HistEntry = undefined;
+
+test "a reload reads the file, takes the lines just read as the file offset and resets the session count" {
+    resetDeleteFixture();
+    defer resetDeleteFixture();
+    resetHistoryFileFixture();
+    defer resetHistoryFileFixture();
+    const s = historyFileSyms();
+    fake_lines_read_from_file = 10;
+    fake_lines_in_file = 3;
+    fake_lines_this_session = 4;
+    var histfile = "/tmp/hist".*;
+
+    refreshHistory(&s, &histfile);
+
+    // The list is cleared and read before the position is reset, so the next submitted line appends to the reloaded list instead of blanking entry 1.
+    try std.testing.expectEqualSlices(FakeHistoryCall, &.{ .clear, .read, .using }, fake_history_calls[0..fake_history_call_count]);
+    try std.testing.expectEqualStrings("/tmp/hist", fake_history_path.?);
+
+    // The file offset becomes what readline counted from the file's start, the unit `read_history_range`'s `from` takes, and the session count resets so `history -a` re-appends nothing.
+    try std.testing.expectEqual(@as(c_int, 10), fake_lines_in_file);
+    try std.testing.expectEqual(@as(c_int, 0), fake_lines_this_session);
+}
+
+test "a failed reload sets the file offset to zero rather than to a counter a readline left behind" {
+    resetDeleteFixture();
+    defer resetDeleteFixture();
+    resetHistoryFileFixture();
+    defer resetHistoryFileFixture();
+    const s = historyFileSyms();
+    // The fake read fails, as readline does on a missing or unreadable HISTFILE, and it leaves history_lines_read_from_file at a previous read's 10, which is the value the reload must not take: an offset above the file's start would hide every line other shells append until the file grew past it.
+    fake_read_rc = 2;
+    fake_lines_read_from_file = 10;
+    fake_lines_in_file = 3;
+    fake_lines_this_session = 4;
+    var histfile = "/tmp/hist".*;
+
+    refreshHistory(&s, &histfile);
+
+    try std.testing.expectEqualSlices(FakeHistoryCall, &.{ .clear, .read, .using }, fake_history_calls[0..fake_history_call_count]);
+    // Readline 8.2 zeroes that counter before it opens the file, so a real failed read agrees with the 0 set here; the plugin sets it itself so the offset does not depend on that.
+    try std.testing.expectEqual(@as(c_int, 0), fake_lines_in_file);
+    try std.testing.expectEqual(@as(c_int, 0), fake_lines_this_session);
+}
+
+test "a rewrite sets the file offset to the lines the entries take, not to the timestamps or the entries" {
+    resetDeleteFixture();
+    defer resetDeleteFixture();
+    resetHistoryFileFixture();
+    defer resetHistoryFileFixture();
+    const s = historyFileSyms();
+    var first = "echo one".*;
+    var multi = "cat <<EOF\nhello\nEOF".*;
+    var last = "echo last".*;
+    setFakeHistoryLines(&.{ &first, &multi, &last });
+    fake_lines_in_file = 7;
+    fake_lines_this_session = 2;
+    var histfile = "/tmp/hist".*;
+
+    try persistHistory(&s, &histfile);
+
+    // The pull comes first, from the offset the shell holds, then the position reset it needs, then the write, and the position is reset again after the counters are set.
+    try std.testing.expectEqualSlices(FakeHistoryCall, &.{ .read_range, .using, .write, .using }, fake_history_calls[0..fake_history_call_count]);
+    try std.testing.expectEqual(@as(c_int, 7), fake_range_from);
+    try std.testing.expectEqual(@as(c_int, -1), fake_range_to);
+
+    // The three entries take 1, 3 and 1 lines, which is what readline counts for the file written with a `#<epoch>` line before each entry: the entries' own newlines are counted and the timestamp lines are not.
+    try std.testing.expectEqual(@as(c_int, 5), fake_lines_in_file);
+    try std.testing.expectEqual(@as(c_int, 0), fake_lines_this_session);
+
+    // An unset HISTFILESIZE truncates nothing, so the file keeps every entry the shell holds.
+    try std.testing.expectEqual(@as(usize, 0), fake_truncate_calls);
+}
+
+test "HISTFILESIZE cuts the file to a number of non-timestamp lines and the offset to them" {
+    resetDeleteFixture();
+    defer resetDeleteFixture();
+    resetHistoryFileFixture();
+    defer resetHistoryFileFixture();
+    const s = historyFileSyms();
+    var first = "a".*;
+    var multi = "b\nb2\nb3".*;
+    var last = "c".*;
+    setFakeHistoryLines(&.{ &first, &multi, &last });
+    fake_histfilesize = "2";
+    var histfile = "/tmp/hist".*;
+
+    try persistHistory(&s, &histfile);
+
+    // readline's `history_truncate_file` counts the file's non-timestamp physical lines, not entries, so a limit of 2 on the five lines these entries write leaves 2 lines, cutting the three-line entry to its last line. The fake records only the argument, so this pins the plugin's recomputation, not readline's truncation.
+    try std.testing.expectEqual(@as(usize, 1), fake_truncate_calls);
+    try std.testing.expectEqual(@as(c_int, 2), fake_truncate_lines);
+    try std.testing.expectEqual(@as(c_int, 2), fake_lines_in_file);
+    try std.testing.expectEqual(@as(c_int, 0), fake_lines_this_session);
+
+    // A limit larger than the file's line count truncates nothing, so the count stays the lines the file holds.
+    resetHistoryFileFixture();
+    fake_histfilesize = "10";
+    try persistHistory(&s, &histfile);
+    try std.testing.expectEqual(@as(usize, 1), fake_truncate_calls);
+    try std.testing.expectEqual(@as(c_int, 10), fake_truncate_lines);
+    try std.testing.expectEqual(@as(c_int, 5), fake_lines_in_file);
+
+    // A limit of zero empties the file, so no entry is left to count.
+    resetHistoryFileFixture();
+    fake_histfilesize = "0";
+    try persistHistory(&s, &histfile);
+    try std.testing.expectEqual(@as(usize, 1), fake_truncate_calls);
+    try std.testing.expectEqual(@as(c_int, 0), fake_truncate_lines);
+    try std.testing.expectEqual(@as(c_int, 0), fake_lines_in_file);
+}
+
+test "a failed HISTFILESIZE truncation leaves the offset at the lines written" {
+    resetDeleteFixture();
+    defer resetDeleteFixture();
+    resetHistoryFileFixture();
+    defer resetHistoryFileFixture();
+    const s = historyFileSyms();
+    var first = "a".*;
+    var multi = "b\nb2\nb3".*;
+    var last = "c".*;
+    setFakeHistoryLines(&.{ &first, &multi, &last });
+    fake_histfilesize = "2";
+    fake_truncate_rc = -1;
+    var histfile = "/tmp/hist".*;
+
+    try persistHistory(&s, &histfile);
+
+    // The truncation failed, so the file still holds every line write_history wrote; clamping the offset to 2 would sit below the file's real line count, so the offset stays at the full 1 + 3 + 1 = 5 lines.
+    try std.testing.expectEqual(@as(usize, 1), fake_truncate_calls);
+    try std.testing.expectEqual(@as(c_int, 2), fake_truncate_lines);
+    try std.testing.expectEqual(@as(c_int, 5), fake_lines_in_file);
+    try std.testing.expectEqual(@as(c_int, 0), fake_lines_this_session);
+}
+
+test "a rewrite sets history_lines_in_file, the offset history -n passes, and leaves history_lines_read_from_file to the pull" {
+    resetDeleteFixture();
+    defer resetDeleteFixture();
+    resetHistoryFileFixture();
+    defer resetHistoryFileFixture();
+    const s = historyFileSyms();
+    var first = "echo one".*;
+    var multi = "cat <<EOF\nhello\nEOF".*;
+    var last = "echo last".*;
+    setFakeHistoryLines(&.{ &first, &multi, &last });
+    // The pull starts at the offset the shell holds and scans a file of 11 non-timestamp lines, which readline records in history_lines_read_from_file; the rewritten file holds 1 + 3 + 1 = 5 lines.
+    fake_lines_in_file = 7;
+    fake_lines_read_from_file = 2;
+    fake_range_lines_scanned = 11;
+    var histfile = "/tmp/hist".*;
+
+    try persistHistory(&s, &histfile);
+
+    try std.testing.expectEqual(@as(c_int, 7), fake_range_from);
+    // history -n passes history_lines_in_file as `from`, so that is the counter the rewrite must set, and it must not be taken from history_lines_read_from_file, which only records the pull's scan and is overwritten by the next read.
+    try std.testing.expectEqual(@as(c_int, 5), fake_lines_in_file);
+    try std.testing.expectEqual(@as(c_int, 11), fake_lines_read_from_file);
+}
+
+test "a HISTFILESIZE that names no line limit truncates nothing" {
+    resetDeleteFixture();
+    defer resetDeleteFixture();
+    resetHistoryFileFixture();
+    defer resetHistoryFileFixture();
+    const s = historyFileSyms();
+    var first = "echo one".*;
+    var last = "echo two".*;
+    setFakeHistoryLines(&.{ &first, &last });
+    var histfile = "/tmp/hist".*;
+
+    // A value that is not a number and a negative one are both limits the shell did not set, and the whole line count stands.
+    for ([_][*:0]const u8{ "many", "-3" }) |value| {
+        resetHistoryFileFixture();
+        fake_histfilesize = value;
+        try persistHistory(&s, &histfile);
+        try std.testing.expectEqual(@as(usize, 0), fake_truncate_calls);
+        try std.testing.expectEqual(@as(c_int, 2), fake_lines_in_file);
+        try std.testing.expectEqual(@as(c_int, 0), fake_lines_this_session);
+    }
+}
+
+test "an entry with no text adds no line to the count" {
+    resetDeleteFixture();
+    defer resetDeleteFixture();
+    resetHistoryFileFixture();
+    defer resetHistoryFileFixture();
+    const s = historyFileSyms();
+    var first = "a".*;
+    var last = "b\nb2".*;
+    // The middle entry holds no text, which the count skips rather than counting a line write_history never writes; marshalHistoryEntries would fail this list before persistHistory counted it, so the two never see the same list in one pick.
+    var first_entry = HistEntry{ .line = &first, .timestamp = null, .data = null };
+    var blank_entry = HistEntry{ .line = null, .timestamp = null, .data = null };
+    var last_entry = HistEntry{ .line = &last, .timestamp = null, .data = null };
+    fake_delete_history = @splat(null);
+    fake_delete_history[0] = &first_entry;
+    fake_delete_history[1] = &blank_entry;
+    fake_delete_history[2] = &last_entry;
+    fake_delete_length = 3;
+    var histfile = "/tmp/hist".*;
+
+    try persistHistory(&s, &histfile);
+
+    try std.testing.expectEqual(@as(c_int, 3), fake_lines_in_file);
+}
+
+test "a failed write sets the offset to the post-pull count and still resets the position" {
+    resetDeleteFixture();
+    defer resetDeleteFixture();
+    resetHistoryFileFixture();
+    defer resetHistoryFileFixture();
+    const s = historyFileSyms();
+    var first = "echo one".*;
+    var last = "echo two".*;
+    setFakeHistoryLines(&.{ &first, &last });
+    fake_lines_in_file = 9;
+    fake_lines_this_session = 3;
+    fake_range_lines_scanned = 12;
+    fake_write_rc = -1;
+    var histfile = "/tmp/hist".*;
+
+    try std.testing.expectError(error.HistoryWriteFailed, persistHistory(&s, &histfile));
+
+    // The pull ran and advanced history_lines_read_from_file to the 12 lines it scanned; because the write failed after that pull, history_lines_in_file takes the post-pull offset instead of the stale 9, so the next history -n does not re-read the lines the pull appended. No truncation is asked for after a failed write.
+    try std.testing.expectEqualSlices(FakeHistoryCall, &.{ .read_range, .using, .write }, fake_history_calls[0..fake_history_call_count]);
+    try std.testing.expectEqual(@as(c_int, 12), fake_lines_in_file);
+    try std.testing.expectEqual(@as(c_int, 12), fake_lines_read_from_file);
+    try std.testing.expectEqual(@as(c_int, 3), fake_lines_this_session);
+    try std.testing.expectEqual(@as(usize, 0), fake_truncate_calls);
+}
+
+test "a pull that appends an entry is counted in the offset the rewrite sets" {
+    resetDeleteFixture();
+    defer resetDeleteFixture();
+    resetHistoryFileFixture();
+    defer resetHistoryFileFixture();
+    const s = historyFileSyms();
+    var first = "echo one".*;
+    var pulled = "echo pulled".*;
+    setFakeHistoryLines(&.{&first});
+    fake_lines_in_file = 1;
+    // The pull appends the entry another shell wrote, so the list the rewrite counts holds it too, and the offset has to cover its line as well as the line already in memory.
+    fake_range_pull_line = &pulled;
+    fake_range_lines_scanned = 2;
+    var histfile = "/tmp/hist".*;
+
+    try persistHistory(&s, &histfile);
+
+    try std.testing.expectEqual(@as(c_int, 1), fake_range_from);
+    try std.testing.expectEqual(@as(c_int, 2), fake_delete_length);
+    try std.testing.expectEqualStrings("echo one", std.mem.span(fake_delete_history[0].?.line.?));
+    try std.testing.expectEqualStrings("echo pulled", std.mem.span(fake_delete_history[1].?.line.?));
+    // Two entries of one line each are two lines once write_history writes them, which is the file's content after the pull, not the one line the list held before it.
+    try std.testing.expectEqual(@as(c_int, 2), fake_lines_in_file);
+    try std.testing.expectEqual(@as(c_int, 0), fake_lines_this_session);
+}
+
+test "a failed pull leaves the file offset where it was instead of taking a counter the pull never set" {
+    resetDeleteFixture();
+    defer resetDeleteFixture();
+    resetHistoryFileFixture();
+    defer resetHistoryFileFixture();
+    const s = historyFileSyms();
+    var first = "echo one".*;
+    var last = "echo two".*;
+    setFakeHistoryLines(&.{ &first, &last });
+    // The pull fails, as readline does when the history file has gone missing, and history_lines_read_from_file holds a stale 12 that the pull never set; the offset must stay at the 9 the shell held, because a stale-low offset would make the next history -n re-read lines already in memory and duplicate them.
+    fake_range_rc = 2;
+    fake_lines_in_file = 9;
+    fake_lines_read_from_file = 12;
+    fake_lines_this_session = 3;
+    fake_write_rc = -1;
+    var histfile = "/tmp/hist".*;
+
+    try std.testing.expectError(error.HistoryWriteFailed, persistHistory(&s, &histfile));
+
+    try std.testing.expectEqualSlices(FakeHistoryCall, &.{ .read_range, .using, .write }, fake_history_calls[0..fake_history_call_count]);
+    try std.testing.expectEqual(@as(c_int, 9), fake_range_from);
+    try std.testing.expectEqual(@as(c_int, 9), fake_lines_in_file);
+    try std.testing.expectEqual(@as(c_int, 3), fake_lines_this_session);
+}
+
+/// Builds the three `PATH` elements the `resolvePicker` tests walk, under `tmp`: one holding the picker as an executable regular file, one holding a directory named like the picker, and one holding a file named like the picker with no execute bit. The paths are absolute, so the tests need no working directory of their own.
+fn makePickerFixture(gpa: std.mem.Allocator, tmp: *std.testing.TmpDir) !struct { executable: []u8, directory: []u8, not_executable: []u8 } {
+    const io = std.testing.io;
+    const dir_mode = std.Io.Dir.Permissions.fromMode(0o755);
+    try tmp.dir.createDir(io, "executable", dir_mode);
+    try tmp.dir.createDir(io, "directory", dir_mode);
+    try tmp.dir.createDir(io, "not_executable", dir_mode);
+    try tmp.dir.writeFile(io, .{ .sub_path = "executable/bash-fuzzy-history-search", .data = "" });
+    try tmp.dir.setFilePermissions(io, "executable/bash-fuzzy-history-search", std.Io.Dir.Permissions.fromMode(0o755), .{});
+    try tmp.dir.createDir(io, "directory/bash-fuzzy-history-search", dir_mode);
+    // A file `writeFile` creates carries no execute bit for anyone, so this one is executable by nobody.
+    try tmp.dir.writeFile(io, .{ .sub_path = "not_executable/bash-fuzzy-history-search", .data = "" });
+
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+    return .{
+        .executable = try std.fmt.allocPrint(gpa, "{s}/executable", .{root}),
+        .directory = try std.fmt.allocPrint(gpa, "{s}/directory", .{root}),
+        .not_executable = try std.fmt.allocPrint(gpa, "{s}/not_executable", .{root}),
+    };
+}
+
+test "the picker is the first regular executable file on PATH" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fixture = try makePickerFixture(gpa, &tmp);
+    defer gpa.free(fixture.executable);
+    defer gpa.free(fixture.directory);
+    defer gpa.free(fixture.not_executable);
+    var want_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const want = try std.fmt.bufPrint(&want_buf, "{s}/bash-fuzzy-history-search", .{fixture.executable});
+
+    // No PATH at all names nothing.
+    try std.testing.expect(try resolvePicker(gpa, null) == null);
+
+    // A single element holding the picker resolves to that element's candidate.
+    {
+        const found = (try resolvePicker(gpa, fixture.executable)).?;
+        defer gpa.free(found);
+        try std.testing.expectEqualStrings(want, found);
+    }
+
+    // A directory named like the picker earlier on PATH is passed over rather than resolved, which is what `execv` could not have done itself, and a file with no execute bit is passed over too.
+    {
+        const path = try std.fmt.allocPrint(gpa, "{s}:{s}:{s}", .{ fixture.directory, fixture.not_executable, fixture.executable });
+        defer gpa.free(path);
+        const found = (try resolvePicker(gpa, path)).?;
+        defer gpa.free(found);
+        try std.testing.expectEqualStrings(want, found);
+    }
+
+    // The same elements with nothing executable after them resolve nothing: the walk ends rather than returning a candidate `execv` would fail on.
+    {
+        const path = try std.fmt.allocPrint(gpa, "{s}:{s}", .{ fixture.directory, fixture.not_executable });
+        defer gpa.free(path);
+        try std.testing.expect(try resolvePicker(gpa, path) == null);
+    }
+
+    // A trailing colon leaves an empty element last, and the picker's own directory before it still resolves.
+    {
+        const path = try std.fmt.allocPrint(gpa, "{s}:", .{fixture.executable});
+        defer gpa.free(path);
+        const found = (try resolvePicker(gpa, path)).?;
+        defer gpa.free(found);
+        try std.testing.expectEqualStrings(want, found);
+    }
+}
+
+test "an empty PATH element means the current directory" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "bash-fuzzy-history-search", .data = "" });
+    try tmp.dir.setFilePermissions(io, "bash-fuzzy-history-search", std.Io.Dir.Permissions.fromMode(0o755), .{});
+    try tmp.dir.createDir(io, "empty", std.Io.Dir.Permissions.fromMode(0o755));
+
+    // The picker is in the current directory for these cases, so the tests move there and put the process back afterwards. `std.c.chdir` changes the working directory of the whole process, so this test is sound only while the test runner runs one test at a time: a parallelised runner would run another test in this directory.
+    var here_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const here_len = try tmp.dir.realPath(io, &here_buf);
+    here_buf[here_len] = 0;
+    var saved_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const saved_len = try std.Io.Dir.cwd().realPath(io, &saved_buf);
+    saved_buf[saved_len] = 0;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(here_buf[0..here_len :0].ptr));
+    defer _ = std.c.chdir(saved_buf[0..saved_len :0].ptr);
+
+    // An empty `PATH` is one empty element, and an empty element is the current directory, so the candidate is `./bash-fuzzy-history-search`.
+    {
+        const found = (try resolvePicker(gpa, "")).?;
+        defer gpa.free(found);
+        try std.testing.expectEqualStrings("./bash-fuzzy-history-search", found);
+    }
+
+    // A directory that holds no picker leaves the empty element resolving nothing, so an empty element does not name anything but the directory it stands for.
+    var empty_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const empty_len = try tmp.dir.realPathFile(io, "empty", &empty_buf);
+    empty_buf[empty_len] = 0;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(empty_buf[0..empty_len :0].ptr));
+    try std.testing.expect(try resolvePicker(gpa, ":") == null);
+}
+
+/// A fake `bind_variable` call recorded in order, so a pick test can check the shell variables a reply set.
+const FakeBindCall = struct {
+    name: [32]u8 = undefined,
+    name_len: usize = 0,
+    value: [256]u8 = undefined,
+    value_len: usize = 0,
+};
+
+/// The `bind_variable` calls the last pick recorded, and how many.
+var fake_bind_calls: [4]FakeBindCall = undefined;
+var fake_bind_count: usize = 0;
+
+/// A non-null address `fakeBindVariable` returns so the binding reports success.
+var fake_bind_var: u8 = 0;
+
+fn fakeBindVariable(name: [*:0]const u8, value: [*:0]u8, flags: c_int) callconv(.c) ?*anyopaque {
+    _ = flags;
+    const n = std.mem.span(name);
+    const v = std.mem.span(value);
+    std.debug.assert(fake_bind_count < fake_bind_calls.len);
+    std.debug.assert(n.len <= fake_bind_calls[0].name.len);
+    std.debug.assert(v.len <= fake_bind_calls[0].value.len);
+    var call = FakeBindCall{};
+    @memcpy(call.name[0..n.len], n);
+    call.name_len = n.len;
+    @memcpy(call.value[0..v.len], v);
+    call.value_len = v.len;
+    fake_bind_calls[fake_bind_count] = call;
+    fake_bind_count += 1;
+    return &fake_bind_var;
+}
+
+fn fakeBindName(index: usize) []const u8 {
+    return fake_bind_calls[index].name[0..fake_bind_calls[index].name_len];
+}
+
+fn fakeBindValue(index: usize) []const u8 {
+    return fake_bind_calls[index].value[0..fake_bind_calls[index].value_len];
+}
+
+/// The `HISTFILE` and `PATH` the pick fixture's `get_string_value` reports, and the `HISTFILESIZE` it reports through the history file fixture.
+var fake_pick_histfile: [*:0]const u8 = "/tmp/pick-hist";
+var fake_pick_path: ?[*:0]const u8 = null;
+
+fn fakePickGetStringValue(name: [*:0]const u8) callconv(.c) ?[*:0]const u8 {
+    const key = std.mem.span(name);
+    if (std.mem.eql(u8, key, "HISTFILE")) return fake_pick_histfile;
+    if (std.mem.eql(u8, key, "PATH")) return fake_pick_path;
+    if (std.mem.eql(u8, key, "HISTFILESIZE")) return fake_histfilesize;
+    return null;
+}
+
+/// Resets the deletion, history-file and binding fixtures so a pick test starts with no recorded calls and no picker path.
+fn resetPickFixture() void {
+    resetDeleteFixture();
+    resetHistoryFileFixture();
+    fake_bind_count = 0;
+    fake_pick_path = null;
+}
+
+/// A `Syms` whose history fields and file functions are the deletion and history-file fixtures, whose `get_string_value` also answers `HISTFILE` and `PATH`, and whose `bind_variable` records the shell variables a reply sets.
+fn pickerSyms() Syms {
+    var s = historyFileSyms();
+    s.get_string_value = &fakePickGetStringValue;
+    s.bind_variable = &fakeBindVariable;
+    return s;
+}
+
+/// Writes an executable `bash-fuzzy-history-search` script into an absolute directory under `tmp` and returns its absolute path as a `PATH` element.
+fn makePickerDir(gpa: std.mem.Allocator, tmp: *std.testing.TmpDir, dir_name: []const u8, script: []const u8) ![:0]u8 {
+    const io = std.testing.io;
+    const mode = std.Io.Dir.Permissions.fromMode(0o755);
+    try tmp.dir.createDir(io, dir_name, mode);
+    const sub_path = try std.fmt.allocPrint(gpa, "{s}/bash-fuzzy-history-search", .{dir_name});
+    defer gpa.free(sub_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = script });
+    try tmp.dir.setFilePermissions(io, sub_path, mode, .{});
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    return try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ root_buf[0..root_len], dir_name }, 0);
+}
+
+/// A `pick` call's status and the diagnostic bytes it wrote to stderr.
+const PickResult = struct {
+    status: c_int,
+    message: []const u8,
+};
+
+/// Redirects stderr to a pipe around one `pick` call, restores it, and returns the status and the diagnostic bytes read into `buf`.
+fn pickCapturingStderr(s: *const Syms, buf: []u8) PickResult {
+    var fds: [2]c_int = undefined;
+    std.debug.assert(pipe(&fds) == 0);
+    const saved = std.c.dup(std.posix.STDERR_FILENO);
+    std.debug.assert(saved >= 0);
+    std.debug.assert(dup2(fds[1], std.posix.STDERR_FILENO) >= 0);
+    _ = close(fds[1]);
+    const status = pick(s);
+    _ = dup2(saved, std.posix.STDERR_FILENO);
+    _ = close(saved);
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = read(fds[0], buf[len..].ptr, buf.len - len);
+        if (n <= 0) break;
+        len += @intCast(n);
+    }
+    _ = close(fds[0]);
+    return .{ .status = status, .message = buf[0..len] };
+}
+
+/// Whether this test process has no child left to reap, so a `runPicker` path that forgot its `waitChild` fails the test.
+fn noChildrenLeft() bool {
+    var status: c_int = 0;
+    const rc = waitpid(-1, &status, 1); // `WNOHANG`.
+    return rc == -1 and std.posix.errno(rc) == .CHILD;
+}
+
+/// A custom `SIGPIPE` handler whose delivery count proves `runPicker` ignored the signal around the frame write.
+var test_sigpipe_deliveries: usize = 0;
+
+fn testSigpipeHandler(sig: std.posix.SIG) callconv(.c) void {
+    _ = sig;
+    test_sigpipe_deliveries += 1;
+}
+
+/// A `SIGCHLD` handler that reaps every exited child the way an interactive bash's handler does, with counters for the deliveries it saw and the children it reaped; `runPicker` must block `SIGCHLD` so this handler never runs between its fork and its `waitChild`.
+var test_sigchld_deliveries: usize = 0;
+
+var test_sigchld_reaped_children: usize = 0;
+
+fn testSigchldReaper(sig: std.posix.SIG) callconv(.c) void {
+    _ = sig;
+    var status: c_int = 0;
+    while (waitpid(-1, &status, 1) > 0) test_sigchld_reaped_children += 1; // `WNOHANG`.
+    test_sigchld_deliveries += 1;
+}
+
+test "pick maps accept, delete and cancel replies from a real child" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const accept_dir = try makePickerDir(gpa, &tmp, "accept", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'a1\\n'\n");
+    defer gpa.free(accept_dir);
+    const delete_dir = try makePickerDir(gpa, &tmp, "delete", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'd1\\n'\n");
+    defer gpa.free(delete_dir);
+    const cancel_dir = try makePickerDir(gpa, &tmp, "cancel", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'c\\n'\n");
+    defer gpa.free(cancel_dir);
+
+    var echo_one = "echo one".*;
+    var multi = "cat <<EOF\nhi\nEOF".*;
+    var echo_two = "echo two".*;
+    var out_buf: [256]u8 = undefined;
+
+    // Accept: index 1 is the multi-line entry, and its exact bytes go to READLINE_LINE while READLINE_POINT gets its byte length.
+    resetPickFixture();
+    defer resetPickFixture();
+    setFakeHistoryLines(&.{ &echo_one, &multi, &echo_two });
+    fake_lines_read_from_file = 4;
+    fake_pick_path = accept_dir.ptr;
+    var s = pickerSyms();
+    var result = pickCapturingStderr(&s, &out_buf);
+    try std.testing.expectEqual(@as(c_int, 0), result.status);
+    try std.testing.expectEqualStrings("", result.message);
+    try std.testing.expectEqual(@as(usize, 2), fake_bind_count);
+    try std.testing.expectEqualStrings("READLINE_LINE", fakeBindName(0));
+    try std.testing.expectEqualStrings("cat <<EOF\nhi\nEOF", fakeBindValue(0));
+    try std.testing.expectEqualStrings("READLINE_POINT", fakeBindName(1));
+    try std.testing.expectEqualStrings("16", fakeBindValue(1));
+    try std.testing.expectEqual(@as(usize, 0), fake_removed_count);
+    try std.testing.expectEqual(@as(c_int, 3), fake_delete_length);
+    try std.testing.expect(std.mem.indexOfScalar(FakeHistoryCall, fake_history_calls[0..fake_history_call_count], .write) == null);
+    try std.testing.expect(noChildrenLeft());
+
+    // Delete: index 1 goes, the list shrinks to two entries, and persistHistory writes the shortened list and sets the file offset to its two lines.
+    resetPickFixture();
+    setFakeHistoryLines(&.{ &echo_one, &multi, &echo_two });
+    fake_lines_read_from_file = 4;
+    fake_pick_path = delete_dir.ptr;
+    result = pickCapturingStderr(&s, &out_buf);
+    try std.testing.expectEqual(@as(c_int, 0), result.status);
+    try std.testing.expectEqualStrings("", result.message);
+    try std.testing.expectEqual(@as(usize, 0), fake_bind_count);
+    try std.testing.expectEqual(@as(usize, 1), fake_removed_count);
+    try std.testing.expectEqual(@as(c_int, 1), fake_removed_indices[0]);
+    try std.testing.expectEqual(@as(c_int, 2), fake_delete_length);
+    try std.testing.expectEqualStrings("echo one", std.mem.span(fake_delete_history[0].?.line.?));
+    try std.testing.expectEqualStrings("echo two", std.mem.span(fake_delete_history[1].?.line.?));
+    try std.testing.expectEqualSlices(FakeHistoryCall, &.{ .clear, .read, .using, .read_range, .using, .write, .using }, fake_history_calls[0..fake_history_call_count]);
+    try std.testing.expectEqual(@as(c_int, 2), fake_lines_in_file);
+    try std.testing.expect(noChildrenLeft());
+
+    // Cancel: no binding, no removal and no write, though the reload before the picker has already run.
+    resetPickFixture();
+    setFakeHistoryLines(&.{ &echo_one, &multi, &echo_two });
+    fake_lines_read_from_file = 4;
+    fake_pick_path = cancel_dir.ptr;
+    result = pickCapturingStderr(&s, &out_buf);
+    try std.testing.expectEqual(@as(c_int, 0), result.status);
+    try std.testing.expectEqualStrings("", result.message);
+    try std.testing.expectEqual(@as(usize, 0), fake_bind_count);
+    try std.testing.expectEqual(@as(usize, 0), fake_removed_count);
+    try std.testing.expectEqual(@as(c_int, 3), fake_delete_length);
+    try std.testing.expectEqualSlices(FakeHistoryCall, &.{ .clear, .read, .using }, fake_history_calls[0..fake_history_call_count]);
+    try std.testing.expectEqual(@as(c_int, 4), fake_lines_in_file);
+    try std.testing.expect(noChildrenLeft());
+}
+
+test "pick reports an out-of-range index, an empty entry delete and a picker that cannot execute" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const accept_past_dir = try makePickerDir(gpa, &tmp, "accept_past", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'a99\\n'\n");
+    defer gpa.free(accept_past_dir);
+    const delete_past_dir = try makePickerDir(gpa, &tmp, "delete_past", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'd99\\n'\n");
+    defer gpa.free(delete_past_dir);
+    const delete_empty_dir = try makePickerDir(gpa, &tmp, "delete_empty", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'd0\\n'\n");
+    defer gpa.free(delete_empty_dir);
+    const broken_dir = try makePickerDir(gpa, &tmp, "broken", "not an executable image\n");
+    defer gpa.free(broken_dir);
+
+    var echo_one = "echo one".*;
+    var empty_text = "".*;
+    var echo_two = "echo two".*;
+    var out_buf: [256]u8 = undefined;
+
+    resetPickFixture();
+    defer resetPickFixture();
+    setFakeHistoryLines(&.{ &echo_one, &echo_two });
+    fake_pick_path = accept_past_dir.ptr;
+    var s = pickerSyms();
+
+    // An accept index past the list, which only a picker that was never sent that index can answer with, writes the out-of-range line and touches no variable.
+    var result = pickCapturingStderr(&s, &out_buf);
+    try std.testing.expectEqual(@as(c_int, 0), result.status);
+    try std.testing.expectEqualStrings("bash_history_autocomplete: the picker answered with an index outside the list it was sent\n", result.message);
+    try std.testing.expectEqual(@as(usize, 0), fake_bind_count);
+
+    // The delete branch writes the same line for an index past the list.
+    resetPickFixture();
+    setFakeHistoryLines(&.{ &echo_one, &echo_two });
+    fake_pick_path = delete_past_dir.ptr;
+    result = pickCapturingStderr(&s, &out_buf);
+    try std.testing.expectEqualStrings("bash_history_autocomplete: the picker answered with an index outside the list it was sent\n", result.message);
+    try std.testing.expectEqual(@as(usize, 0), fake_removed_count);
+
+    // Deleting an entry whose stored text is empty reports it and leaves the list and the file untouched, so no write_history call is made.
+    resetPickFixture();
+    setFakeHistoryLines(&.{ &empty_text, &echo_one });
+    fake_pick_path = delete_empty_dir.ptr;
+    result = pickCapturingStderr(&s, &out_buf);
+    try std.testing.expectEqualStrings("bash_history_autocomplete: the picked entry is empty, so there is nothing to delete\n", result.message);
+    try std.testing.expectEqual(@as(usize, 0), fake_removed_count);
+    try std.testing.expectEqual(@as(c_int, 2), fake_delete_length);
+    try std.testing.expectEqualSlices(FakeHistoryCall, &.{ .clear, .read, .using }, fake_history_calls[0..fake_history_call_count]);
+
+    // A picker resolvePicker accepted but execv cannot run exits 127, which pick reports as the exec-failure line rather than as a missing reply.
+    resetPickFixture();
+    setFakeHistoryLines(&.{ &echo_one, &echo_two });
+    fake_pick_path = broken_dir.ptr;
+    result = pickCapturingStderr(&s, &out_buf);
+    try std.testing.expectEqualStrings("bash_history_autocomplete: could not start the picker\n", result.message);
+    try std.testing.expectEqual(@as(usize, 0), fake_bind_count);
+    try std.testing.expectEqual(@as(usize, 0), fake_removed_count);
+    try std.testing.expect(noChildrenLeft());
+}
+
+test "runPicker reads a reply, reports an unread frame stream and an exec failure, and restores SIGPIPE and the SIGCHLD mask" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const ok_dir = try makePickerDir(gpa, &tmp, "ok", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'a1\\n'\n");
+    defer gpa.free(ok_dir);
+    const early_dir = try makePickerDir(gpa, &tmp, "early", "#!/bin/sh\nexit 0\n");
+    defer gpa.free(early_dir);
+
+    const ok_path = try std.fmt.allocPrintSentinel(gpa, "{s}/bash-fuzzy-history-search", .{ok_dir}, 0);
+    defer gpa.free(ok_path);
+    const early_path = try std.fmt.allocPrintSentinel(gpa, "{s}/bash-fuzzy-history-search", .{early_dir}, 0);
+    defer gpa.free(early_path);
+
+    // A live child that reads the frames and prints a reply returns the parsed reply, and the child is reaped.
+    const frames = "echo one\x00echo two\x00";
+    try std.testing.expectEqual(PickOutcome{ .reply = .{ .accept = 1 } }, runPicker(ok_path, frames));
+    try std.testing.expect(noChildrenLeft());
+
+    // A child that exits before reading a stream larger than the pipe buffer makes the frame write fail; the child's own exit 0 is not an exec failure, and the child is reaped.
+    const big = try gpa.alloc(u8, 128 * 1024);
+    defer gpa.free(big);
+    @memset(big, 'x');
+
+    // The SIGPIPE disposition is ignored during the frame write and put back afterwards, so an EPIPE delivers no signal and the caller's own handler survives. The `SIGCHLD` block is lifted on this path as well as on the normal one: with the reaper installed the child's `SIGCHLD` sits pending until the mask stops blocking it, so a restore this path dropped would leave the counter at 0.
+    const custom = std.posix.Sigaction{ .handler = .{ .handler = &testSigpipeHandler }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    const original = replaceSigpipe(custom);
+    defer _ = replaceSigpipe(original);
+    test_sigpipe_deliveries = 0;
+    {
+        const reaper = std.posix.Sigaction{ .handler = .{ .handler = &testSigchldReaper }, .mask = std.posix.sigemptyset(), .flags = 0 };
+        var previous_chld: std.posix.Sigaction = undefined;
+        std.posix.sigaction(.CHLD, &reaper, &previous_chld);
+        defer std.posix.sigaction(.CHLD, &previous_chld, null);
+        test_sigchld_deliveries = 0;
+        test_sigchld_reaped_children = 0;
+        try std.testing.expectEqual(PickOutcome{ .failed = error.PickerFrameWriteFailed }, runPicker(early_path, big));
+        try std.testing.expect(test_sigchld_deliveries >= 1);
+        try std.testing.expectEqual(@as(usize, 0), test_sigchld_reaped_children);
+    }
+    try std.testing.expectEqual(@as(usize, 0), test_sigpipe_deliveries);
+    var current: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.PIPE, null, &current);
+    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, &testSigpipeHandler), current.handler.handler);
+    try std.testing.expect(noChildrenLeft());
+
+    // A path that does not exist fails execv in the child and is reported as an exec failure with the child reaped.
+    try std.testing.expectEqual(PickOutcome{ .failed = error.PickerExecFailed }, runPicker("/nonexistent/bash-fuzzy-history-search", frames));
+    try std.testing.expect(noChildrenLeft());
+
+    // A picker that reads the frames and then dies by a signal without writing a reply is its own outcome rather than a picker that exited without a reply, so the line `pick` writes can name the signal.
+    const killed_dir = try makePickerDir(gpa, &tmp, "killed", "#!/bin/sh\ncat >/dev/null || exit 1\nkill -9 $$\n");
+    defer gpa.free(killed_dir);
+    const killed_path = try std.fmt.allocPrintSentinel(gpa, "{s}/bash-fuzzy-history-search", .{killed_dir}, 0);
+    defer gpa.free(killed_path);
+    try std.testing.expectEqual(PickOutcome{ .killed = 9 }, runPicker(killed_path, frames));
+    try std.testing.expect(noChildrenLeft());
+
+    // A picker that writes a reply and then exits with the setup-failure status is honored: a foreign `bash-fuzzy-history-search` on PATH is such a wrapper when its last command is not found, and the reply it wrote is the answer it was asked for.
+    const answered_dir = try makePickerDir(gpa, &tmp, "answered", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'a1\\n'\nno-such-command\n");
+    defer gpa.free(answered_dir);
+    const answered_path = try std.fmt.allocPrintSentinel(gpa, "{s}/bash-fuzzy-history-search", .{answered_dir}, 0);
+    defer gpa.free(answered_path);
+    try std.testing.expectEqual(PickOutcome{ .reply = .{ .accept = 1 } }, runPicker(answered_path, frames));
+    try std.testing.expect(noChildrenLeft());
+
+    // A picker that answers and then closes its stdin early loses the frame stream, and the reply it wrote is honored on that path too rather than reported as a stopped picker.
+    const answered_early_dir = try makePickerDir(gpa, &tmp, "answered_early", "#!/bin/sh\nprintf 'd1\\n'\nexec 0<&-\nexit 0\n");
+    defer gpa.free(answered_early_dir);
+    const answered_early_path = try std.fmt.allocPrintSentinel(gpa, "{s}/bash-fuzzy-history-search", .{answered_early_dir}, 0);
+    defer gpa.free(answered_early_path);
+    try std.testing.expectEqual(PickOutcome{ .reply = .{ .delete = 1 } }, runPicker(answered_early_path, big));
+    try std.testing.expect(noChildrenLeft());
+
+    // With descriptors 0 and 1 closed, the pipes take those numbers; the child's fd-numbering guard keeps its own stdin and stdout open, so the picker still reads the frames and replies.
+    {
+        const saved_in = std.c.dup(std.posix.STDIN_FILENO);
+        const saved_out = std.c.dup(std.posix.STDOUT_FILENO);
+        std.debug.assert(saved_in >= 0 and saved_out >= 0);
+        defer {
+            _ = dup2(saved_in, std.posix.STDIN_FILENO);
+            _ = dup2(saved_out, std.posix.STDOUT_FILENO);
+            _ = close(saved_in);
+            _ = close(saved_out);
+        }
+        _ = close(std.posix.STDIN_FILENO);
+        _ = close(std.posix.STDOUT_FILENO);
+        try std.testing.expectEqual(PickOutcome{ .reply = .{ .accept = 1 } }, runPicker(ok_path, frames));
+        try std.testing.expect(noChildrenLeft());
+    }
+}
+
+test "runPicker honors the reply when a SIGCHLD handler in the process reaps children" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const ok_dir = try makePickerDir(gpa, &tmp, "reaper_ok", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'a1\\n'\n");
+    defer gpa.free(ok_dir);
+    const ok_path = try std.fmt.allocPrintSentinel(gpa, "{s}/bash-fuzzy-history-search", .{ok_dir}, 0);
+    defer gpa.free(ok_path);
+
+    // Install the kind of `SIGCHLD` handler an interactive bash has before calling `runPicker`: it reaps every exited child with `waitpid(-1, ..., WNOHANG)`. Without the block across the fork and the wait, the handler reaps the picker before `waitChild` runs and `runPicker` reports a failed wait instead of the reply; with the block it runs only after `waitChild` has reaped the child, so it reaps nothing and the reply is honored.
+    const reaper = std.posix.Sigaction{ .handler = .{ .handler = &testSigchldReaper }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    var previous: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.CHLD, &reaper, &previous);
+    defer std.posix.sigaction(.CHLD, &previous, null);
+    test_sigchld_deliveries = 0;
+    test_sigchld_reaped_children = 0;
+
+    try std.testing.expectEqual(PickOutcome{ .reply = .{ .accept = 1 } }, runPicker(ok_path, "echo one\x00"));
+    try std.testing.expect(test_sigchld_deliveries >= 1);
+    try std.testing.expectEqual(@as(usize, 0), test_sigchld_reaped_children);
+    try std.testing.expect(noChildrenLeft());
+}
+
+test "every runPicker failure has its own diagnostic line" {
+    // The pipe, signal-block, fork, reply-read and wait failures cannot be provoked without exhausting or corrupting the process's resources, so their mapping is pinned here while the real-child tests drive the exec, frame-write, signalled-child and reply paths.
+    const cases = [_]struct { err: PickerError, want: []const u8 }{
+        .{ .err = error.PickerPipeFailed, .want = "bash_history_autocomplete: could not create the pipes for the picker\n" },
+        .{ .err = error.PickerSignalBlockFailed, .want = "bash_history_autocomplete: could not block SIGCHLD before running the picker\n" },
+        .{ .err = error.PickerForkFailed, .want = "bash_history_autocomplete: could not fork to run the picker\n" },
+        .{ .err = error.PickerFrameWriteFailed, .want = "bash_history_autocomplete: the picker stopped before the history was sent\n" },
+        .{ .err = error.PickerReplyReadFailed, .want = "bash_history_autocomplete: could not read the picker's reply\n" },
+        .{ .err = error.PickerWaitFailed, .want = "bash_history_autocomplete: could not wait for the picker\n" },
+        .{ .err = error.PickerExecFailed, .want = "bash_history_autocomplete: could not start the picker\n" },
+        .{ .err = error.PickerNoReply, .want = "bash_history_autocomplete: the picker exited without a reply\n" },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case.want, pickerFailureMessage(case.err));
+    }
+
+    // A child killed by a signal is no `PickerError` at all: its line names the signal number the wait status carried, so a signalled death never reads as a picker that exited without a reply.
+    var killed_buf: [96]u8 = undefined;
+    try std.testing.expectEqualStrings("bash_history_autocomplete: the picker was killed by signal 9\n", pickerKilledMessage(&killed_buf, 9));
+
+    // Every variant of `PickerError` appears in the table, iterated from the error set itself, so a variant added without a line fails here rather than reaching a user as silence.
+    inline for (@typeInfo(PickerError).error_set.error_names.?) |name| {
+        var listed = false;
+        for (cases) |case| {
+            if (std.mem.eql(u8, @errorName(case.err), name)) listed = true;
+        }
+        try std.testing.expect(listed);
+    }
+
+    // The lines are pairwise distinct, so no two failures read the same to a user trying to tell them apart.
+    for (cases, 0..) |case, i| {
+        for (cases[i + 1 ..]) |other| {
+            try std.testing.expect(!std.mem.eql(u8, pickerFailureMessage(case.err), pickerFailureMessage(other.err)));
+        }
+    }
 }
 
 test "an index past the history list reads no entry" {
@@ -2154,8 +3384,8 @@ test "bare bash_history_autocomplete succeeds and pick with extra arguments is a
     syms = deletionSyms();
 
     var pick_word = "pick".*;
-    var delete_word = "delete".*;
     var extra = "extra".*;
+    var bogus_word = "bogus".*;
     var nodes: [2]WordList = undefined;
     var descs: [2]WordDesc = undefined;
 
@@ -2166,9 +3396,9 @@ test "bare bash_history_autocomplete succeeds and pick with extra arguments is a
     var extra_args = [_][*:0]u8{ &pick_word, &extra };
     try std.testing.expectEqual(@as(c_int, 2), builtinDispatch(argList(&extra_args, &nodes, &descs)));
 
-    // `delete` is no longer a subcommand and takes the usage path like any other unknown word.
-    var delete_args = [_][*:0]u8{&delete_word};
-    try std.testing.expectEqual(@as(c_int, 2), builtinDispatch(argList(&delete_args, &nodes, &descs)));
+    // A word that is not `pick` is a usage error on its own, with no second word to blame.
+    var bogus_args = [_][*:0]u8{&bogus_word};
+    try std.testing.expectEqual(@as(c_int, 2), builtinDispatch(argList(&bogus_args, &nodes, &descs)));
 
     // None of them touched the history list.
     try std.testing.expectEqual(@as(usize, 0), fake_removed_count);
@@ -2241,7 +3471,7 @@ fn fakeGetScreenSize(rows: *c_int, cols: *c_int) callconv(.c) void {
     cols.* = fake_cols;
 }
 
-/// `long ftell (FILE *)`: the paint test's stream reports how many bytes `writeOut` gave it, which is the length the fixture used to read back out of its file.
+/// `long ftell (FILE *)`: the paint test's in-memory stream reports how many bytes `writeOut` has written to it.
 extern "c" fn ftell(stream: *anyopaque) c_long;
 
 /// The bytes the paint test's stream holds: `writeOut` goes through `fwrite`, so the fixture needs a real `FILE *`, and `fmemopen` keeps what it writes in memory instead of in a file the test would have to create somewhere writable.

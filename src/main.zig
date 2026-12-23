@@ -1,5 +1,10 @@
 const std = @import("std");
 const posix = std.posix;
+const wire = @import("wire.zig");
+
+/// The picker's entry type and frame decoder come from the shared wire module, which holds both sides of the wire contract.
+const Entry = wire.Entry;
+const parseEntries = wire.parseEntries;
 
 const Fg = enum { default, cmd, flag, string, variable, comment, op };
 
@@ -45,11 +50,6 @@ fn escapeStyle(s: Style, buf: *[16]u8) []const u8 {
     return buf[0..n];
 }
 
-const Entry = struct {
-    /// The entry's exact bytes as the plugin sent them; the picker shows, matches and accepts the same bytes and never re-derives them.
-    text: []const u8,
-};
-
 /// One match: `index` is the entry's bash history index, the value the reply carries, in newest-first display order.
 const Match = struct {
     index: usize,
@@ -86,21 +86,6 @@ fn matchesQuery(line: []const u8, query: []const u8) bool {
         from = pos + word.len;
     }
     return true;
-}
-
-/// Splits `input` into entries in the wire order the plugin sends them: each entry's exact bytes followed by one `0x00`, oldest first, so slice `i` is bash's history index `i`. A NUL cannot occur inside an entry because bash stores a C string, so frames need no escaping; the bytes are kept byte-exact (newlines, leading whitespace and a trailing newline included), and `sanitize` renders each C0 byte as a space, so a multi-line entry is still one row. A stream that does not end in NUL, or that holds an empty frame, is `error.BadFraming`.
-fn parseEntries(gpa: std.mem.Allocator, input: []const u8) ![]Entry {
-    if (input.len == 0 or input[input.len - 1] != 0) return error.BadFraming;
-    var list = std.ArrayList(Entry).empty;
-    errdefer list.deinit(gpa);
-    var start: usize = 0;
-    for (input, 0..) |c, i| {
-        if (c != 0) continue;
-        if (i == start) return error.BadFraming;
-        try list.append(gpa, .{ .text = input[start..i] });
-        start = i + 1;
-    }
-    return list.toOwnedSlice(gpa);
 }
 
 /// Walks `entries` backwards so matches come newest first while `Match.index` stays the history index, which needs no mapping table because the shell is blocked inside the plugin's `pick` for the whole pick.
@@ -423,7 +408,7 @@ fn renderRow(gpa: std.mem.Allocator, out: *std.ArrayList(u8), raw_line: []const 
 }
 
 /// Writes all of `bytes` to `fd`, treating a `write` that reports no progress as a failure, so a descriptor that accepts nothing cannot spin this loop forever.
-fn writeAll(fd: posix.fd_t, bytes: []const u8) !void {
+fn writeAll(fd: posix.fd_t, bytes: []const u8) error{WriteFailed}!void {
     var off: usize = 0;
     while (off < bytes.len) {
         const rc = posix.system.write(fd, bytes.ptr + off, bytes.len - off);
@@ -606,11 +591,11 @@ fn ttyBoxGeometry(tty: posix.fd_t) BoxGeometry {
     return boxGeometry(ws.row, ws.col);
 }
 
-/// Appends a cursor-up move of `lines` rows. Zero emits nothing, because a terminal reads `CSI 0 A` as one row.
+/// Appends a cursor-up move of `lines` rows. Zero emits nothing, because a terminal reads `CSI 0 A` as one row. The buffer holds the widest move a `usize` can name — the two introducer bytes, 20 digits and the final `A` — so the sequence cannot overflow it and the buffer's size is not a failure the picker has to report.
 fn appendCursorUp(gpa: std.mem.Allocator, out: *std.ArrayList(u8), lines: usize) !void {
     if (lines == 0) return;
-    var buf: [16]u8 = undefined;
-    try out.appendSlice(gpa, try std.fmt.bufPrint(&buf, "\x1b[{d}A", .{lines}));
+    var buf: [24]u8 = undefined;
+    try out.appendSlice(gpa, std.fmt.bufPrint(&buf, "\x1b[{d}A", .{lines}) catch unreachable);
 }
 
 /// Appends the sequence that opens the box: the cursor is hidden, autowrap is turned off so a row a terminal draws wider than it was measured overwrites its own last column instead of wrapping onto a row the box never reserved, and `box_rows` line feeds create fresh rows below the prompt line, scrolling the screen when it is full rather than overwriting what is already there. The cursor ends on the box's last row in column 1, which is the anchor every later move is measured from.
@@ -696,7 +681,7 @@ fn draw(
     matches: []const Match,
     query: []const u8,
     sel: usize,
-) !void {
+) error{ OutOfMemory, WriteFailed }!void {
     var out = std.ArrayList(u8).empty;
     defer out.deinit(gpa);
     try renderFrame(gpa, &out, geo, entries, matches, query, sel);
@@ -740,16 +725,18 @@ const Key = union(enum) {
     eof,
 };
 
-fn readByte(fd: posix.fd_t) !?u8 {
+/// Reads one byte from `fd`, returning null at end of file; a failed read or poll is `ReadFailed`, the read-side failure the picker's diagnostics name.
+fn readByte(fd: posix.fd_t) error{ReadFailed}!?u8 {
     var buf: [1]u8 = undefined;
-    const n = try posix.read(fd, &buf);
+    const n = posix.read(fd, &buf) catch return error.ReadFailed;
     if (n == 0) return null;
     return buf[0];
 }
 
-fn pollReadable(fd: posix.fd_t, timeout_ms: i32) !bool {
+/// Waits up to `timeout_ms` for `fd` to become readable, returning whether it did; a failed poll is `ReadFailed`, the same read-side failure a failed read is.
+fn pollReadable(fd: posix.fd_t, timeout_ms: i32) error{ReadFailed}!bool {
     var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
-    const n = try posix.poll(&fds, timeout_ms);
+    const n = posix.poll(&fds, timeout_ms) catch return error.ReadFailed;
     return n > 0;
 }
 
@@ -822,29 +809,17 @@ fn readKey(fd: posix.fd_t) !Key {
     }
 }
 
-/// The picker's one-line reply on stdout, written by `replyBytes` and parsed by `src/plugin.zig`'s `parseReply`: `a<dec>\n` accepts the history index, `d<dec>\n` deletes it, and `c\n` cancels, with the index in decimal and no padding; the picker's exit status carries no meaning, because the reply is the one failure channel.
-const Reply = union(enum) {
-    accept: usize,
-    delete: usize,
-    cancel,
-};
-
 /// The history index the selection `sel` points at, or null when no match is shown. A `sel` at or past `matches.len` is a stale selection that is clamped to the last match, the way `windowTop`, `moveSelection` and `layoutRows` clamp it.
 fn selectedIndex(matches: []const Match, sel: usize) ?usize {
     if (matches.len == 0) return null;
     return matches[@min(sel, matches.len - 1)].index;
 }
 
-/// The bytes one reply writes on stdout: `a<dec>\n` for accept, `d<dec>\n` for delete and `c\n` for cancel. `buf` holds 32 bytes because a `usize` has at most 20 decimal digits, so the longest reply is 22 bytes including its letter and newline.
-fn replyBytes(buf: *[32]u8, reply: Reply) []const u8 {
-    return switch (reply) {
-        .accept => |index| std.fmt.bufPrint(buf, "a{d}\n", .{index}) catch unreachable,
-        .delete => |index| std.fmt.bufPrint(buf, "d{d}\n", .{index}) catch unreachable,
-        .cancel => "c\n",
-    };
-}
+/// The ways `runInteractive` can fail, each with its own diagnostic in `main`: `NoTerminal` when `/dev/tty` cannot be opened or put into raw mode, `ReadFailed` when a read or poll of it fails, `WriteFailed` when a write to it fails, and `OutOfMemory` when a match, layout or render buffer cannot be allocated.
+const InteractiveError = error{ NoTerminal, ReadFailed, WriteFailed, OutOfMemory };
 
-fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) !Reply {
+/// Draws the results box on `/dev/tty` and reads keys from it until a key ends the pick.
+fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) InteractiveError!wire.Reply {
     const tty = posix.openat(posix.AT.FDCWD, "/dev/tty", .{ .ACCMODE = .RDWR }, 0) catch return error.NoTerminal;
     const orig = posix.tcgetattr(tty) catch {
         _ = posix.system.close(tty);
@@ -943,10 +918,11 @@ fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) !Reply {
     }
 }
 
-const max_input_bytes: usize = 64 * 1024 * 1024;
+/// The ways reading the picker's input can fail, each with its own diagnostic in `main`, so an allocation failure is not reported as a read failure.
+const ReadError = error{ ReadFailed, InputTooLarge, OutOfMemory };
 
 /// Reads `fd` to end of file, refusing input larger than `max_bytes`.
-fn readAllBounded(gpa: std.mem.Allocator, fd: posix.fd_t, max_bytes: usize) ![]u8 {
+fn readAllBounded(gpa: std.mem.Allocator, fd: posix.fd_t, max_bytes: usize) ReadError![]u8 {
     var list = std.ArrayList(u8).empty;
     errdefer list.deinit(gpa);
     var buf: [65536]u8 = undefined;
@@ -959,23 +935,28 @@ fn readAllBounded(gpa: std.mem.Allocator, fd: posix.fd_t, max_bytes: usize) ![]u
     return list.toOwnedSlice(gpa);
 }
 
+/// The ways `readInput` fails: `ReadError`'s three, plus `IsTerminal` for a terminal on stdin.
+const InputError = error{ IsTerminal, ReadFailed, InputTooLarge, OutOfMemory };
+
 /// A terminal on standard input carries no piped entries, so it is refused instead of blocking.
-fn readInput(gpa: std.mem.Allocator) ![]u8 {
+fn readInput(gpa: std.mem.Allocator) InputError![]u8 {
     if (posix.tcgetattr(posix.STDIN_FILENO)) |_| {
         return error.IsTerminal;
     } else |_| {}
 
-    return readAllBounded(gpa, posix.STDIN_FILENO, max_input_bytes);
+    return readAllBounded(gpa, posix.STDIN_FILENO, wire.max_input_bytes);
 }
 
-/// Exit status 0 means a reply from `replyBytes` was written on stdout and 1 means none was; the status is not part of the protocol.
+/// Exit status 0 means a reply from `wire.replyBytes` was written on stdout and 1 means none was, and the status is otherwise not part of the protocol, so the plugin reads the reply line alone; the 127 precondition the picker must respect is `wire.Reply`'s.
 pub fn main() !void {
     const gpa = std.heap.smp_allocator;
 
     const input = readInput(gpa) catch |err| {
         const msg = switch (err) {
             error.IsTerminal => "bash-fuzzy-history-search: no entries on stdin; this picker is run by bash_history_autocomplete pick\n",
-            else => "bash-fuzzy-history-search: cannot read history\n",
+            error.InputTooLarge => "bash-fuzzy-history-search: history stream on stdin is too large\n",
+            error.ReadFailed => "bash-fuzzy-history-search: cannot read history\n",
+            error.OutOfMemory => "bash-fuzzy-history-search: out of memory\n",
         };
         writeAll(posix.STDERR_FILENO, msg) catch {};
         std.process.exit(1);
@@ -985,59 +966,30 @@ pub fn main() !void {
     const entries = parseEntries(gpa, input) catch |err| {
         const msg = switch (err) {
             error.BadFraming => "bash-fuzzy-history-search: malformed entry stream on stdin\n",
-            else => "bash-fuzzy-history-search: out of memory\n",
+            error.OutOfMemory => "bash-fuzzy-history-search: out of memory\n",
         };
         writeAll(posix.STDERR_FILENO, msg) catch {};
         std.process.exit(1);
     };
     defer gpa.free(entries);
-
-    if (entries.len == 0) {
-        writeAll(posix.STDERR_FILENO, "bash-fuzzy-history-search: history is empty\n") catch {};
-        std.process.exit(1);
-    }
 
     const reply = runInteractive(gpa, entries) catch |err| {
         const msg = switch (err) {
             error.NoTerminal => "bash-fuzzy-history-search: cannot open /dev/tty; run this from a terminal\n",
-            else => "bash-fuzzy-history-search: terminal error\n",
+            error.ReadFailed => "bash-fuzzy-history-search: cannot read the terminal\n",
+            error.WriteFailed => "bash-fuzzy-history-search: cannot write to the terminal\n",
+            error.OutOfMemory => "bash-fuzzy-history-search: out of memory\n",
         };
         writeAll(posix.STDERR_FILENO, msg) catch {};
         std.process.exit(1);
     };
 
-    var buf: [32]u8 = undefined;
-    writeAll(posix.STDOUT_FILENO, replyBytes(&buf, reply)) catch std.process.exit(1);
+    var buf: [wire.max_reply_bytes]u8 = undefined;
+    writeAll(posix.STDOUT_FILENO, wire.replyBytes(&buf, reply)) catch std.process.exit(1);
     std.process.exit(0);
 }
 
-test "entries are NUL-framed in the order the plugin sent them" {
-    const gpa = std.testing.allocator;
-    const input = "ls -la\x00echo one\necho two\x00cat <<EOF\nhi\nEOF\n\x00";
-    const entries = try parseEntries(gpa, input);
-    defer gpa.free(entries);
-
-    // Frames keep their exact bytes, newlines and a trailing newline included, in wire order, so entries[i] is bash's history index i.
-    try std.testing.expectEqual(@as(usize, 3), entries.len);
-    try std.testing.expectEqualStrings("ls -la", entries[0].text);
-    try std.testing.expectEqualStrings("echo one\necho two", entries[1].text);
-    try std.testing.expectEqualStrings("cat <<EOF\nhi\nEOF\n", entries[2].text);
-}
-
-test "a stream without a final NUL or with an empty frame is rejected" {
-    const gpa = std.testing.allocator;
-
-    // A frame that runs to the end of the stream with no NUL has no end the picker can trust, and an empty stream has no frames at all.
-    try std.testing.expectError(error.BadFraming, parseEntries(gpa, "ls"));
-    try std.testing.expectError(error.BadFraming, parseEntries(gpa, ""));
-
-    // An empty frame names no history entry, and skipping it would shift every later index.
-    try std.testing.expectError(error.BadFraming, parseEntries(gpa, "\x00ls\x00"));
-    try std.testing.expectError(error.BadFraming, parseEntries(gpa, "ls\x00\x00"));
-}
-
 test "query words must each appear in order as one contiguous run" {
-    // A word is a contiguous run: skipped letters no longer match, while the same letters typed as separate words do.
     try std.testing.expect(!matchesQuery("docker", "dckr"));
     try std.testing.expect(matchesQuery("docker", "d c k r"));
     try std.testing.expect(matchesQuery("apple", "appl"));
@@ -1070,6 +1022,38 @@ test "matches come newest first and carry the history index" {
     for (expected, matches) |want, m| try std.testing.expectEqual(want, m.index);
     try std.testing.expectEqualStrings("apple hello", entries[matches[0].index].text);
     for (matches) |m| try std.testing.expect(!std.mem.eql(u8, entries[m.index].text, "app hello"));
+}
+
+test "duplicate entries survive the wire and keep their own indices and rows" {
+    const gpa = std.testing.allocator;
+
+    // The same command run twice, as bash stores it, beside one entry that does not match.
+    const sent = [_]wire.Entry{ .{ .text = "echo one" }, .{ .text = "echo one" }, .{ .text = "ls" } };
+    const frame = try wire.marshalEntries(gpa, &sent);
+    defer gpa.free(frame);
+    const entries = try parseEntries(gpa, frame);
+    defer gpa.free(entries);
+
+    // Both copies arrive as their own entries at indices 0 and 1, so neither is merged or dropped in the framing.
+    try std.testing.expectEqual(@as(usize, 3), entries.len);
+    try std.testing.expectEqualStrings("echo one", entries[0].text);
+    try std.testing.expectEqualStrings("echo one", entries[1].text);
+    try std.testing.expectEqualStrings("ls", entries[2].text);
+
+    // The match list keeps both copies, newest first, each with its own history index: Delete removes every copy of the selected command, which needs a row for each copy.
+    const matches = try computeMatches(gpa, entries, "echo");
+    defer gpa.free(matches);
+    try std.testing.expectEqual(@as(usize, 2), matches.len);
+    try std.testing.expectEqual(@as(usize, 1), matches[0].index);
+    try std.testing.expectEqual(@as(usize, 0), matches[1].index);
+
+    // Both copies are laid out as two rows with two ranks, so the box shows the duplicate instead of hiding the copy the selection cannot reach.
+    const rows = try layoutRows(gpa, entries, matches, 0, 40, 9);
+    defer gpa.free(rows);
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqual(@as(usize, 1), rows[0].rank().?);
+    try std.testing.expectEqual(@as(usize, 2), rows[1].rank().?);
+    try std.testing.expect(rows[0].match != rows[1].match);
 }
 
 test "matching is always case-insensitive" {
@@ -1824,19 +1808,6 @@ test "the Delete key reads as delete and other CSI sequences are ignored" {
     // Other CSI sequences are still ignored, and so is `CSI 3 u`: only the `CSI 3 ~` form of key 3 asks for a deletion.
     try readKeysFromBytes("\x1b[1~\x1b[3u", &keys);
     for (keys) |k| try expectKey(.ignore, k);
-}
-
-test "the reply names the picked index" {
-    const cases = [_]struct { reply: Reply, want: []const u8 }{
-        .{ .reply = .{ .accept = 0 }, .want = "a0\n" },
-        .{ .reply = .{ .accept = 4294967295 }, .want = "a4294967295\n" },
-        .{ .reply = .{ .delete = 12 }, .want = "d12\n" },
-        .{ .reply = .cancel, .want = "c\n" },
-    };
-    for (cases) |case| {
-        var buf: [32]u8 = undefined;
-        try std.testing.expectEqualStrings(case.want, replyBytes(&buf, case.reply));
-    }
 }
 
 test "a selection past the last match clamps to the last match's index" {

@@ -33,14 +33,18 @@ Note: Delete feature deletes every copy of the selected command from your histor
 Add this block to the end of `~/.bashrc`.
 
 ```bash
-# The history reload, the Ctrl-R search and the hint all come from this plugin.
-enable -f /usr/local/lib/libbash_history_autocomplete.so bash_history_autocomplete
+# The history reload, the Ctrl-R search and the hint all come from this plugin.  Idempotent.
+if [[ -r /usr/local/lib/libbash_history_autocomplete.so ]] && [[ $(type -t bash_history_autocomplete) != builtin ]]; then
+	enable -f "/usr/local/lib/libbash_history_autocomplete.so" bash_history_autocomplete
+fi
 # A command spanning several lines reloads whole only when each entry has a boundary in the history file.
 HISTTIMEFORMAT='%F %T '
 # Your shells share one history file only if a shell appends to it on exit instead of replacing it.
 shopt -s histappend
-# Ctrl-R reloads your history from your history file, so a command you have not appended yet would be lost.
-PROMPT_COMMAND+=(history -a)
+# Ctrl-R reloads your history from your history file, so a command you have not appended yet would be lost.  Idempotent.
+if [[ ! " ${PROMPT_COMMAND[*]} " == *" history -a "* ]]; then
+    PROMPT_COMMAND+=('history -a')
+fi
 # Without this binding Ctrl-R runs bash's own history search instead of bash-fuzzy-history-search.
 bind -x '"\C-r": bash_history_autocomplete pick'
 ```

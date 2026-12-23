@@ -56,8 +56,11 @@ extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
 /// `pid_t fork (void)`: starts the picker child; returns the child's pid to the parent, 0 in the child and -1 on failure.
 extern "c" fn fork() c_int;
 
-/// `int execvp (const char *file, char *const argv[])`: replaces the child with the picker found on `PATH`; returns only on failure.
-extern "c" fn execvp(file: [*:0]const u8, argv: [*]const ?[*:0]const u8) c_int;
+/// `int execv (const char *path, char *const argv[])`: replaces the child with the picker whose path `resolvePicker` found in the shell's `PATH`, returning only on failure.
+extern "c" fn execv(path: [*:0]const u8, argv: [*]const ?[*:0]const u8) c_int;
+
+/// `int access (const char *, int)`: checks whether a candidate on `PATH` is executable, returning 0 when it is, so `resolvePicker` reads the `PATH` the shell exports now instead of the one libc's `execvp` would read from bash's startup environment.
+extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
 
 /// `pid_t waitpid (pid_t pid, int *wstatus, int options)`: reaps the picker child, returning its pid on success or -1 with `errno` set.
 extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
@@ -709,11 +712,28 @@ fn persistHistory(s: *const Syms, histfile: [*:0]const u8) !void {
     s.using_history();
 }
 
-/// The program `runPicker` execs, found on `PATH` as `execvp` does.
+/// The program `pick` resolves on the shell's `PATH` and `runPicker` execs.
 const picker_name: [*:0]const u8 = "bash-fuzzy-history-search";
 
 /// The byte cap on the picker's reply: a reply holds a letter, at most 20 decimal digits and a newline, so a child that writes more is cut off and the extra bytes make `parseReply` cancel.
 const max_reply_bytes: usize = 32;
+
+/// The path of the picker executable: the shell's `PATH` split on `:` with an empty part meaning the current directory, returning the first candidate `access` reports executable, or null when `path_value` is null or names none. `pick` resolves it before `fork` because libc's `execvp` reads the environment bash started with, not the `PATH` the shell exports now.
+fn resolvePicker(gpa: std.mem.Allocator, path_value: ?[]const u8) !?[:0]u8 {
+    const path = path_value orelse return null;
+    const name = std.mem.span(picker_name);
+    if (std.mem.indexOfScalar(u8, name, '/') != null) return try std.fmt.allocPrintSentinel(gpa, "{s}", .{name}, 0);
+    var parts = std.mem.splitScalar(u8, path, ':');
+    while (parts.next()) |dir| {
+        const candidate = if (dir.len == 0)
+            try std.fmt.allocPrintSentinel(gpa, "./{s}", .{name}, 0)
+        else
+            try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir, name }, 0);
+        if (access(candidate.ptr, std.posix.X_OK) == 0) return candidate;
+        gpa.free(candidate);
+    }
+    return null;
+}
 
 /// Replaces the `SIGPIPE` disposition with `act` and returns the disposition it replaced; `runPicker` installs `SIG.IGN` before the frame write and puts the returned entry back afterwards, so a picker that dies early cannot kill the shell on `EPIPE`.
 fn replaceSigpipe(act: std.posix.Sigaction) std.posix.Sigaction {
@@ -749,8 +769,8 @@ fn waitChild(pid: c_int) ?c_int {
     }
 }
 
-/// Runs the picker over `frames`: it owns the two pipes and the child, writes the frames on the child's stdin, reads one bounded reply from its stdout, reaps the child and returns the parsed reply. Every failure, whether a pipe, a fork, a failed frame write, a failed reply read or a failed wait, is one error, so `pick` reports it with one line.
-fn runPicker(frames: []const u8) !Reply {
+/// Runs the picker at `picker_path` over `frames`: it owns the two pipes and the child, writes the frames on the child's stdin, reads one bounded reply from its stdout, reaps the child and returns the parsed reply. Every failure, whether a pipe, a fork, a failed frame write, a failed reply read or a failed wait, is one error, so `pick` reports it with one line.
+fn runPicker(picker_path: [:0]const u8, frames: []const u8) !Reply {
     // Pipes: one pipe for the frames the picker reads on stdin and one for the reply it writes on stdout.
     var input_fds: [2]c_int = undefined;
     if (pipe(&input_fds) != 0) return error.PickerFailed;
@@ -779,7 +799,7 @@ fn runPicker(frames: []const u8) !Reply {
         _ = close(input_fds[0]);
         _ = close(output_fds[1]);
         var argv = [_]?[*:0]const u8{ picker_name, null };
-        _ = execvp(picker_name, &argv);
+        _ = execv(picker_path.ptr, &argv);
         _exit(127);
     }
 
@@ -845,7 +865,16 @@ fn pick(s: *const Syms) c_int {
         return 0;
     };
     defer gpa.free(frames);
-    const reply = runPicker(frames) catch {
+    const picker = resolvePicker(gpa, if (s.get_string_value("PATH")) |value| std.mem.span(value) else null) catch {
+        writeStderr("bash_history_autocomplete: out of memory\n");
+        return 0;
+    };
+    const picker_path = picker orelse {
+        writeStderr("bash_history_autocomplete: bash-fuzzy-history-search is not on PATH\n");
+        return 0;
+    };
+    defer gpa.free(picker_path);
+    const reply = runPicker(picker_path, frames) catch {
         writeStderr("bash_history_autocomplete: could not run the picker\n");
         return 0;
     };

@@ -947,7 +947,6 @@ fn readInput(gpa: std.mem.Allocator) InputError![]u8 {
     return readAllBounded(gpa, posix.STDIN_FILENO, wire.max_input_bytes);
 }
 
-/// Exit status 0 means a reply from `wire.replyBytes` was written on stdout and 1 means none was, and the status is otherwise not part of the protocol, so the plugin reads the reply line alone; the 127 precondition the picker must respect is `wire.Reply`'s.
 pub fn main() !void {
     const gpa = std.heap.smp_allocator;
 

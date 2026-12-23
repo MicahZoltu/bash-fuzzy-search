@@ -52,7 +52,8 @@ pub fn parseEntries(gpa: std.mem.Allocator, input: []const u8) ParseError![]Entr
 }
 
 /// The picker's one-line reply on stdout, written by `replyBytes` and read by `parseReply`: `a<dec>\n` accepts the history index, `d<dec>\n` deletes it, and `c\n` cancels, with the index in decimal and no padding.
-/// The reply is the one failure channel: the picker's exit status carries no meaning, with one exception the picker must respect — it must never exit 127, because the plugin reads a normal exit of 127 with no reply as its own failed `execv` of the picker and reports "could not start the picker" instead of a reply that never came.
+/// The reply is the one failure channel: the plugin reads the reply line and never the picker's exit status, which is 0 once the picker has written a reply and 1 when it writes none.
+/// The picker must still never exit 127, because the plugin reads a normal exit of 127 with no reply as its own failed `execv` of the picker and reports "could not start the picker" instead of a reply that never came.
 pub const Reply = union(enum) {
     accept: usize,
     delete: usize,

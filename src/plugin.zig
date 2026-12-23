@@ -1373,7 +1373,7 @@ fn builtinDispatch(list: ?*WordList) callconv(.c) c_int {
 }
 
 const bash_history_autocomplete_long_doc = [_]?[*:0]const u8{
-    "bash_history_autocomplete draws the rest of the newest matching history line in dim text at the prompt and returns 0 when run with no arguments.",
+    "bash_history_autocomplete with no arguments returns 0 and does nothing; the dim hint at the prompt is drawn by the redisplay hook, not by the builtin.",
     "bash_history_autocomplete pick reloads the history file, runs bash-fuzzy-history-search over the history and applies its reply: Enter puts the selected command on the prompt, Delete deletes every copy of it from the history and rewrites the history file, and cancel leaves the prompt unchanged; the reload pick does first replaces the in-memory history list with the history file's contents, so a command this shell has not appended with history -a is dropped from the list by any pick. It writes one diagnostic line to stderr and returns 0 when it cannot run the picker, cannot write the history file, or is asked to delete an entry stored with empty text.",
     null,
 };

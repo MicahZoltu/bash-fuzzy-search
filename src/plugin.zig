@@ -1,9 +1,9 @@
 //! The bash-history-autocomplete hint plugin, a bash loadable builtin that draws the rest of the newest matching history line in dim text at the prompt and provides the `pick` subcommand, which reloads the history file, runs `bash-fuzzy-history-search` over a NUL-framed entry stream, and applies its reply inside the shell.
 //!
 //! The contract this file rests on: a load verifies readline's version and the symbols `Raw` resolves, and every other property of bash and readline named below is taken on trust.
-//! It assumes Linux on LP64 with glibc 2.34 or newer, where `dlsym` lives in libc and needs no `libdl`, and bash 5.2 or 5.3 with readline 8.2 or 8.3, whose LP64 C struct layouts it mirrors by hand in `WordDesc`, `WordList`, `Builtin` and `HistEntry`; only readline's version is checked at load, so the bash-side layouts are assumed.
+//! It assumes Linux on LP64 with glibc 2.34 or newer, where `dlsym` lives in libc and needs no `libdl`, and bash 5.2 or newer with readline 8.2 or newer, whose LP64 C struct layouts it mirrors by hand in `WordDesc`, `WordList`, `Builtin` and `HistEntry`; only readline's version is checked at load, and only against 8.2, so the bash-side layouts and readline's internals are assumed and a newer readline loads unverified.
 //! It also assumes `HISTTIMEFORMAT` is set, so bash marks each entry's boundary in the history file and a command spanning several lines reloads as one entry.
-//! A load under a readline whose `rl_readline_version` reports anything other than 8.2 or 8.3 fails, naming the version it found, and a load also fails, naming the symbol, when the shell exports no address for any symbol in `Raw`: those include the readline history functions `clear_history`, `read_history`, `read_history_range`, `using_history`, `write_history`, `history_truncate_file`, `remove_history`, `free_history_entry`, `history_list`, `where_history` and `history_set_pos`, bash's `get_string_value` and `bind_variable`, and the counters `history_lines_in_file`, `history_lines_read_from_file` and `history_lines_this_session`, so a shell that exports no address for any one of them loses the hint as well. `history_lines_in_file` and `history_lines_this_session` are bash's alone, where libreadline 8.2 exports neither, while `history_lines_read_from_file` lives in readline and libreadline 8.2 exports it: the bash measured here links readline statically (`ldd /bin/bash` lists only libtinfo and libc), so `nm -D /bin/bash` lists all three counters and `RTLD_DEFAULT` resolves its own copies.
+//! A load under a readline older than 8.2, as `rl_readline_version` reports it, fails, naming the version it found, and a load also fails, naming the symbol, when the shell exports no address for any symbol in `Raw`: those include the readline history functions `clear_history`, `read_history`, `read_history_range`, `using_history`, `write_history`, `history_truncate_file`, `remove_history`, `free_history_entry`, `history_list`, `where_history` and `history_set_pos`, bash's `get_string_value` and `bind_variable`, and the counters `history_lines_in_file`, `history_lines_read_from_file` and `history_lines_this_session`, so a shell that exports no address for any one of them loses the hint as well. `history_lines_in_file` and `history_lines_this_session` are bash's alone, where libreadline 8.2 exports neither, while `history_lines_read_from_file` lives in readline and libreadline 8.2 exports it: the bash measured here links readline statically (`ldd /bin/bash` lists only libtinfo and libc), so `nm -D /bin/bash` lists all three counters and `RTLD_DEFAULT` resolves its own copies.
 //! `pick` allocates its frame buffer and the copies it hands to `bind_variable` and `deleteHistoryText` with the C allocator and frees every buffer it owns before it returns.
 //! `rl_point`, `rl_end`, `rl_key_sequence_length` and `history_length` are read from readline's live state and checked as far as those values allow: `currentLine` returns null when `point <= 0` or `end < point`, `guards` clamps both non-negative, `keyFallback` reads the key sequence readline reports only when its length matches the binding's, and the history walk stops at the array's null entry as well as at `history_length`, so a desynced length cannot walk past the terminator.
 //! What stays taken on trust, none of which a check inside the process can verify:
@@ -274,12 +274,11 @@ const Syms = struct {
     readline_version: *c_int,
 };
 
-/// The readline range this file mirrors, as `rl_readline_version` reports it: readline encodes 8.2 as `0x0802` and 8.3 as `0x0803`, the two releases the mirrors were copied from together. A load accepts the shell's value only inside this range and refuses any other readline (8.1 or older, 8.4, a newer major, or an unknown value), naming the version it found, so the readline layouts above and the `RL_STATE_*` bits that follow meet only a readline the mirrors were checked against.
+/// The oldest readline this file mirrors, as `rl_readline_version` reports it: readline encodes 8.2 as `0x0802`. A load refuses any readline below it, naming the version it found, and accepts 8.2 or newer: the layouts above and the `RL_STATE_*` bits that follow were copied from 8.2 and 8.3 on the assumption that readline keeps them stable, so a newer readline loads unverified.
 const readline_version_min: c_int = 0x0802;
-const readline_version_max: c_int = 0x0803;
 
 /// `RL_STATE_*` bits from the `RL_STATE_*` block of readline 8.2's `readline.h`, which is where readline defines them (there is no `rlstate.h`), for the states in which the cursor is not at the end of the visible line, so the hint cannot tell where a suffix would land. `RL_STATE_TERMPREPPED` needs no bit of its own: the redisplay hook is only installed between prep and deprep.
-/// Readline only appends to that block, so the bit values readline 8.2 defines are the ones 8.3 defines too, and the LP64 struct mirrors above hold across 8.2 and 8.3 the same way.
+/// Readline only appends to that block, so the bit values readline 8.2 defines, and the LP64 struct mirrors above, are assumed to hold in newer releases the same way.
 /// The bit positions are macros rather than symbols, so a load cannot compare them directly and gates on `rl_readline_version` instead.
 const rl_state_isearch: c_ulong = 0x0000080;
 const rl_state_nsearch: c_ulong = 0x0000100;
@@ -475,8 +474,7 @@ fn reportMissing(name: []const u8) void {
 fn reportUnsupportedVersion(found: c_int) void {
     var buf: [128]u8 = undefined;
     const low: u32 = @intCast(readline_version_min);
-    const high: u32 = @intCast(readline_version_max);
-    const line = std.fmt.bufPrint(&buf, "bash_history_autocomplete: shell readline is 0x{x:0>4}, but this plugin mirrors readline {d}.{d} through {d}.{d} (0x{x:0>4} through 0x{x:0>4})\n", .{ @as(u32, @bitCast(found)), low >> 8, low & 0xff, high >> 8, high & 0xff, low, high }) catch return;
+    const line = std.fmt.bufPrint(&buf, "bash_history_autocomplete: shell readline is 0x{x:0>4}, but this plugin needs readline {d}.{d} or newer (0x{x:0>4} or newer)\n", .{ @as(u32, @bitCast(found)), low >> 8, low & 0xff, low }) catch return;
     writeStderr(line);
 }
 
@@ -1387,13 +1385,13 @@ export var bash_history_autocomplete_struct: Builtin = .{
     .handle = null,
 };
 
-/// Bash calls this after `dlopen`; a non-zero return means the builtin is ready to use, and zero makes `enable` report a load failure. A shell whose readline falls outside the 8.2 to 8.3 range this file mirrors fails the load, naming the version it found, before the plugin has touched any readline state; otherwise the wrappers go in once, and the redisplay hook and the widget bindings are installed at the next prompt readline preps, so a second load finds them already in place.
+/// Bash calls this after `dlopen`; a non-zero return means the builtin is ready to use, and zero makes `enable` report a load failure. A shell whose readline is older than the 8.2 this file mirrors fails the load, naming the version it found, before the plugin has touched any readline state; otherwise the wrappers go in once, and the redisplay hook and the widget bindings are installed at the next prompt readline preps, so a second load finds them already in place.
 export fn bash_history_autocomplete_builtin_load(name: [*:0]u8) c_int {
     _ = name;
     if (syms == null) syms = resolveSyms() orelse return 0;
     const s = if (syms) |*v| v else return 0;
     const version = s.readline_version.*;
-    if (version < readline_version_min or version > readline_version_max) {
+    if (version < readline_version_min) {
         reportUnsupportedVersion(version);
         syms = null;
         return 0;
@@ -3635,7 +3633,7 @@ test "a process that exports no readline symbol fails the load instead of half-l
     try std.testing.expect(syms == null);
 }
 
-test "a shell whose readline is outside 8.2 to 8.3 fails the load and one inside the range loads and installs the wrappers" {
+test "a shell whose readline is older than 8.2 fails the load and 8.2 or newer loads and installs the wrappers" {
     resetHookState();
     defer resetHookState();
 
@@ -3644,8 +3642,8 @@ test "a shell whose readline is outside 8.2 to 8.3 fails the load and one inside
     fake.readline_version = &version;
     var name = "bash_history_autocomplete".*;
 
-    // An 8.1 or older readline, an 8.4 readline and an unknown major all fail the load and leave the shell's hooks as it found them.
-    for ([_]c_int{ 0x0801, 0x0804, 0x0900 }) |rejected| {
+    // Readline 8.1 and older fail the load and leave the shell's hooks as it found them.
+    for ([_]c_int{ 0x0801, 0x0800 }) |rejected| {
         version = rejected;
         syms = fake;
         try std.testing.expectEqual(@as(c_int, 0), bash_history_autocomplete_builtin_load(&name));
@@ -3655,8 +3653,8 @@ test "a shell whose readline is outside 8.2 to 8.3 fails the load and one inside
         try std.testing.expect(fake_deprep_slot == &fakeDeprepOriginal);
     }
 
-    // Readline 8.2 and 8.3 both load and install the wrappers.
-    for ([_]c_int{ readline_version_min, readline_version_max }) |accepted| {
+    // Readline 8.2, later 8.x releases and a higher major all load and install the wrappers, since only the lower bound is checked.
+    for ([_]c_int{ readline_version_min, 0x0803, 0x0804, 0x0900, 0x0a00 }) |accepted| {
         resetHookState();
         version = accepted;
         syms = fake;

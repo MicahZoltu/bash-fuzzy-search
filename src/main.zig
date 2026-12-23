@@ -46,87 +46,14 @@ fn escapeStyle(s: Style, buf: *[16]u8) []const u8 {
 }
 
 const Entry = struct {
-    /// The row text the picker shows, matches the query against and puts on the prompt on Enter: the stored entry with its leading whitespace and a trailing `\r` trimmed. A command spanning several lines is still one row, because `sanitize` turns each newline byte into a space.
+    /// The entry's exact bytes as the plugin sent them; the picker shows, matches and accepts the same bytes and never re-derives them.
     text: []const u8,
-    /// The entry as bash holds it, which Delete sends to the `delete` subcommand to match byte for byte; a command spanning several lines is handed over whole, newlines included.
-    stored: []const u8,
 };
 
-/// One match: the index of its entry in the newest-first entry list, which is also its display order.
+/// One match: `index` is the entry's bash history index, the value the reply carries, in newest-first display order.
 const Match = struct {
     index: usize,
 };
-
-/// Whether `s` is empty or holds only spaces, tabs, carriage returns and newlines, which is how a history entry whose whole text is blank is recognised in both plain and multi-line input.
-fn isBlank(s: []const u8) bool {
-    for (s) |c| {
-        if (c != ' ' and c != '\t' and c != '\r' and c != '\n') return false;
-    }
-    return true;
-}
-
-/// The digits and stored start of a history-number prefix `blank* digit+ (space|tab)`, or null when the line carries no history number.
-const HistoryPrefix = struct {
-    digits: []const u8,
-    stored_start: usize,
-};
-
-fn historyPrefix(line: []const u8) ?HistoryPrefix {
-    var i: usize = 0;
-    while (i < line.len and (line[i] == ' ' or line[i] == '\t')) i += 1;
-    var j = i;
-    while (j < line.len and std.ascii.isDigit(line[j])) j += 1;
-    if (j == i) return null;
-    if (j >= line.len or (line[j] != ' ' and line[j] != '\t')) return null;
-    const sep = @min(j + 2, line.len);
-    var k = j;
-    while (k < sep and (line[k] == ' ' or line[k] == '\t')) k += 1;
-    return .{ .digits = line[i..j], .stored_start = k };
-}
-
-/// The line bash stores for one line of `history` output: `line` after its history number and the whitespace that separates them, with every other byte kept, leading whitespace and a trailing `\r` included. `src/plugin.zig`'s `deleteHistoryText` matches this text byte for byte, so nothing past the number and its separator may go.
-/// Bash prints the number in a five-column field followed by two spaces, so at most two whitespace bytes are dropped after the number and a command that begins with whitespace keeps it; a line with no history number, such as a further line of a command spanning several lines, comes back whole.
-fn storedHistoryLine(line: []const u8) []const u8 {
-    const prefix = historyPrefix(line) orelse return line;
-    return line[prefix.stored_start..];
-}
-
-/// The text the picker shows for a stored entry: the entry with leading spaces and tabs and a trailing `\r` trimmed, which the screen cannot show and a prompt should not receive.
-fn shownOf(stored: []const u8) []const u8 {
-    var shown = stored;
-    if (shown.len > 0 and shown[shown.len - 1] == '\r') shown = shown[0 .. shown.len - 1];
-    var i: usize = 0;
-    while (i < shown.len and (shown[i] == ' ' or shown[i] == '\t')) i += 1;
-    return shown[i..];
-}
-
-/// One line of `history` output split into its history number, the line bash stores and the text the picker shows for it: `stored` comes from `storedHistoryLine` and `shown` from `shownOf`. `number` is set only when the line carries a `blank* digit+ (space|tab) text` prefix and its digits fit a `usize`; a line with no number, such as a further line of a command spanning several lines, has `number == null`.
-const HistoryLine = struct {
-    number: ?usize,
-    stored: []const u8,
-    shown: []const u8,
-};
-
-fn splitHistoryLine(line: []const u8) HistoryLine {
-    const stored = storedHistoryLine(line);
-    const number = if (historyPrefix(line)) |prefix| std.fmt.parseInt(usize, prefix.digits, 10) catch null else null;
-    return .{ .number = number, .stored = stored, .shown = shownOf(stored) };
-}
-
-/// One line of `input` from `pos`: the maximal run between newlines, with a trailing newline ending the last line instead of starting an empty one, and `pos` moved past the newline that ended it.
-const LineSpan = struct {
-    start: usize,
-    end: usize,
-};
-
-fn nextLine(input: []const u8, pos: *usize) ?LineSpan {
-    if (pos.* >= input.len) return null;
-    const start = pos.*;
-    var end = start;
-    while (end < input.len and input[end] != '\n') end += 1;
-    pos.* = if (end < input.len) end + 1 else end;
-    return .{ .start = start, .end = end };
-}
 
 /// The words of `query` are separated by spaces and empty tokens are dropped; this returns the next word from byte offset `at` and moves `at` past it, or null when no word remains. It is the one place the split lives, so `matchesQuery` and `markMatches` walk the query identically.
 fn nextWord(query: []const u8, at: *usize) ?[]const u8 {
@@ -161,99 +88,29 @@ fn matchesQuery(line: []const u8, query: []const u8) bool {
     return true;
 }
 
-/// Appends one finished entry to `candidates` unless its whole shown text is blank. `stored` is the entry's bytes from `stored_start` to `end`, newlines included, so a here-doc entry keeps its trailing newline and Delete hands bash the entry whole; `shown` is `shownOf(stored)` and keeps the entry's own newlines for matching and rendering.
-fn appendCandidate(gpa: std.mem.Allocator, candidates: *std.ArrayList(Entry), input: []const u8, stored_start: usize, end: usize) !void {
-    const stored = input[stored_start..end];
-    const shown = shownOf(stored);
-    if (isBlank(shown)) return;
-    try candidates.append(gpa, .{ .text = shown, .stored = stored });
-}
-
-/// Splits `input` into history entries newest first, borrowing slices of `input`. Plain input, with no line carrying a history number, keeps one entry per non-blank line, newest first. Numbered input follows `history`'s print format, where a stored command spanning several lines prints as one numbered line followed by lines with no number: a numbered line starts an entry when no entry is open, the open entry has no number, or its number is the open entry's number plus one, and every other line, numbered or not, is a continuation whose bytes join the open entry with newlines, a fake number prefix kept raw. The consecutive-number check has two holes that the widget's full `HISTTIMEFORMAT= history` avoids: a continuation line whose fake number is exactly the previous number plus one splits the entry, and input whose numbers are not consecutive collapses into one entry. A blank line inside an entry stays in `stored`, which is what makes a here-doc entry's trailing newline survive, while an entry whose whole text is blank is dropped and blank lines before the first entry start none. The dedupe key is `stored`, the whole entry including its newlines, which is the delete payload `src/plugin.zig`'s `deleteHistoryText` matches byte for byte, so a multi-line entry and a line with leading whitespace or a trailing `\r` each keep their own row, and the newest occurrence wins. Both `text` and `stored` keep the entry's own newlines.
-fn parseHistory(gpa: std.mem.Allocator, input: []const u8) ![]Entry {
+/// Splits `input` into entries in the wire order the plugin sends them: each entry's exact bytes followed by one `0x00`, oldest first, so slice `i` is bash's history index `i`. A NUL cannot occur inside an entry because bash stores a C string, so frames need no escaping; the bytes are kept byte-exact (newlines, leading whitespace and a trailing newline included), and `sanitize` renders each C0 byte as a space, so a multi-line entry is still one row. A stream that does not end in NUL, or that holds an empty frame, is `error.BadFraming`.
+fn parseEntries(gpa: std.mem.Allocator, input: []const u8) ![]Entry {
+    if (input.len == 0 or input[input.len - 1] != 0) return error.BadFraming;
     var list = std.ArrayList(Entry).empty;
     errdefer list.deinit(gpa);
-    var seen = std.StringHashMap(void).init(gpa);
-    defer seen.deinit();
-
-    // Numbered input is any input with at least one line carrying a history number; plain input keeps the line-by-line walk below.
-    var numbered = false;
-    var scan: usize = 0;
-    while (nextLine(input, &scan)) |span| {
-        if (splitHistoryLine(input[span.start..span.end]).number != null) {
-            numbered = true;
-            break;
-        }
-    }
-
-    if (!numbered) {
-        // Walk newest line to oldest so the last occurrence of a duplicate wins. The key is the stored line rather than the rendered row text, so a line stored with leading whitespace or a trailing `\r` keeps its own row instead of hiding behind the row that renders the same: each row then corresponds to one stored value, and no row's deletion leaves another variant of its row text behind.
-        var end = input.len;
-        while (end > 0) {
-            if (input[end - 1] == '\n') {
-                end -= 1;
-                continue;
-            }
-            var start = end;
-            while (start > 0 and input[start - 1] != '\n') start -= 1;
-            const line = splitHistoryLine(input[start..end]);
-            end = start;
-            if (isBlank(line.shown)) continue;
-            if (seen.contains(line.stored)) continue;
-            try seen.put(line.stored, {});
-            try list.append(gpa, .{ .text = line.shown, .stored = line.stored });
-        }
-        return list.toOwnedSlice(gpa);
-    }
-
-    // Walk the numbered input forward, keeping the entry currently being built open: a numbered line starts a new entry only when no entry is open, the open one has no number, or its number is exactly one less, so a fake number inside an entry stays part of it.
-    var candidates = std.ArrayList(Entry).empty;
-    defer candidates.deinit(gpa);
-    const OpenEntry = struct {
-        stored_start: usize,
-        end: usize,
-        number: ?usize,
-    };
-    var open: ?OpenEntry = null;
-    var pos: usize = 0;
-    while (nextLine(input, &pos)) |span| {
-        const hl = splitHistoryLine(input[span.start..span.end]);
-        if (hl.number) |number| {
-            const starts = if (open) |o| o.number == null or o.number.? + 1 == number else true;
-            if (starts) {
-                if (open) |o| try appendCandidate(gpa, &candidates, input, o.stored_start, o.end);
-                open = .{ .stored_start = span.end - hl.stored.len, .end = span.end, .number = number };
-            } else if (open) |*o| {
-                o.end = span.end;
-            }
-        } else {
-            if (open) |*o| {
-                o.end = span.end;
-            } else {
-                open = .{ .stored_start = span.end - hl.stored.len, .end = span.end, .number = null };
-            }
-        }
-    }
-    if (open) |o| try appendCandidate(gpa, &candidates, input, o.stored_start, o.end);
-
-    // The candidates are oldest first, so walk them in reverse: the newest copy of a duplicate wins and the result comes out newest first.
-    var i = candidates.items.len;
-    while (i > 0) {
-        i -= 1;
-        const entry = candidates.items[i];
-        if (seen.contains(entry.stored)) continue;
-        try seen.put(entry.stored, {});
-        try list.append(gpa, entry);
+    var start: usize = 0;
+    for (input, 0..) |c, i| {
+        if (c != 0) continue;
+        if (i == start) return error.BadFraming;
+        try list.append(gpa, .{ .text = input[start..i] });
+        start = i + 1;
     }
     return list.toOwnedSlice(gpa);
 }
 
-/// Matches come newest first: `parseHistory` already yields entries newest first, so entry order is recency order and no comparison or sort is needed.
+/// Walks `entries` backwards so matches come newest first while `Match.index` stays the history index, which needs no mapping table because the shell is blocked inside the plugin's `pick` for the whole pick.
 fn computeMatches(gpa: std.mem.Allocator, entries: []const Entry, query: []const u8) ![]Match {
     var list = std.ArrayList(Match).empty;
     errdefer list.deinit(gpa);
-    for (entries, 0..) |entry, i| {
-        if (matchesQuery(entry.text, query)) try list.append(gpa, .{ .index = i });
+    var i = entries.len;
+    while (i > 0) {
+        i -= 1;
+        if (matchesQuery(entries[i].text, query)) try list.append(gpa, .{ .index = i });
     }
     return list.toOwnedSlice(gpa);
 }
@@ -565,7 +422,7 @@ fn renderRow(gpa: std.mem.Allocator, out: *std.ArrayList(u8), raw_line: []const 
     try out.appendSlice(gpa, escapeStyle(.{}, &buf));
 }
 
-/// Writes all of `bytes` to `fd`, treating a `write` that reports no progress as a failure, so a descriptor that accepts nothing cannot spin this loop forever. `emitChoice` rests on that: a payload is either written whole or reported as a cancel.
+/// Writes all of `bytes` to `fd`, treating a `write` that reports no progress as a failure, so a descriptor that accepts nothing cannot spin this loop forever.
 fn writeAll(fd: posix.fd_t, bytes: []const u8) !void {
     var off: usize = 0;
     while (off < bytes.len) {
@@ -774,7 +631,7 @@ fn appendBoxClose(gpa: std.mem.Allocator, out: *std.ArrayList(u8), box_rows: usi
     try out.appendSlice(gpa, "\r\x1b[?7h\x1b[?25h");
 }
 
-/// How `renderFrame` renders one laid-out row: the segment, the numbered `prefix` that `rowPrefix` built, and the width cap that clips a single-line match.
+/// How `renderFrame` renders one laid-out row: the segment, the rank `prefix` that `rowPrefix` built, and the width cap that clips a single-line match.
 fn rowOptions(r: UiRow, query: []const u8, cols: usize, prefix: []const u8) RenderOptions {
     return .{
         .query = query,
@@ -965,64 +822,29 @@ fn readKey(fd: posix.fd_t) !Key {
     }
 }
 
-/// Exit status 0: the shell puts the text written on stdout on the prompt as the selected command.
-const exit_accept: u8 = 0;
-
-/// Exit status 2: the shell leaves the prompt unchanged and deletes the text written on stdout from its history; whatever performs that deletion is outside this program.
-const exit_delete: u8 = 2;
-
-/// Exit status 1: the shell leaves the prompt unchanged; a cancel, a failure exit in `main` (an unreadable history, out of memory, an empty history, no `/dev/tty`, a terminal error) and a payload write that fails all exit with this code, so a partial payload is never taken for a command or a delete.
-const exit_cancel: u8 = 1;
-
-/// The outcome of a picker session: the text to accept onto the prompt, the stored history entry whose text the shell should delete, or a cancel with no text to act on.
-const Choice = union(enum) {
-    accept: []const u8,
-    delete: []const u8,
+/// The picker's one-line reply on stdout, written by `replyBytes` and parsed by `src/plugin.zig`'s `parseReply`: `a<dec>\n` accepts the history index, `d<dec>\n` deletes it, and `c\n` cancels, with the index in decimal and no padding; the picker's exit status carries no meaning, because the reply is the one failure channel.
+const Reply = union(enum) {
+    accept: usize,
+    delete: usize,
     cancel,
 };
 
-/// The keys that close the picker with a payload: Enter accepts the selected match onto the prompt and Delete asks for it to be deleted. The set is closed, so no key that leaves the picker open is representable here.
-const ClosingKey = enum { accept, delete };
-
-/// The entry the selection `sel` points at, or null when no match is shown. A `sel` at or past `matches.len` is a stale selection that is clamped to the last match, the way `windowTop`, `moveSelection` and `layoutRows` clamp it, so no out-of-range index reaches the entry list.
-fn selectedEntry(entries: []const Entry, matches: []const Match, sel: usize) ?Entry {
+/// The history index the selection `sel` points at, or null when no match is shown. A `sel` at or past `matches.len` is a stale selection that is clamped to the last match, the way `windowTop`, `moveSelection` and `layoutRows` clamp it.
+fn selectedIndex(matches: []const Match, sel: usize) ?usize {
     if (matches.len == 0) return null;
-    return entries[matches[@min(sel, matches.len - 1)].index];
+    return matches[@min(sel, matches.len - 1)].index;
 }
 
-/// The outcome `key` produces for the selected `entry`, and a cancel when no entry is selected, so neither key can act on a match that is not on screen.
-/// Enter carries the entry's rendered text, the row text the prompt should receive; Delete carries the stored text bash holds for that entry, a multi-line entry whole with its newlines, because `src/plugin.zig`'s `deleteHistoryText` matches the text it is given byte for byte, so a rendering that drops leading whitespace, a trailing `\r` or a newline would leave that entry in place and could delete a different entry that stores the rendered text. `src/plugin.zig`'s `deleteHistoryText` states how the `delete` subcommand reports the outcome.
-fn finishChoice(entry: ?Entry, key: ClosingKey) Choice {
-    const e = entry orelse return .cancel;
-    return switch (key) {
-        .accept => .{ .accept = e.text },
-        .delete => .{ .delete = e.stored },
+/// The bytes one reply writes on stdout: `a<dec>\n` for accept, `d<dec>\n` for delete and `c\n` for cancel. `buf` holds 32 bytes because a `usize` has at most 20 decimal digits, so the longest reply is 22 bytes including its letter and newline.
+fn replyBytes(buf: *[32]u8, reply: Reply) []const u8 {
+    return switch (reply) {
+        .accept => |index| std.fmt.bufPrint(buf, "a{d}\n", .{index}) catch unreachable,
+        .delete => |index| std.fmt.bufPrint(buf, "d{d}\n", .{index}) catch unreachable,
+        .cancel => "c\n",
     };
 }
 
-fn choiceExitCode(choice: Choice) u8 {
-    return switch (choice) {
-        .accept => exit_accept,
-        .delete => exit_delete,
-        .cancel => exit_cancel,
-    };
-}
-
-/// Writes the payload `choice` calls for on `fd` — the selected text and a newline for accept and delete, nothing at all for cancel — and returns the exit status `choiceExitCode` names for that choice. A failed write returns `exit_cancel`, for the reason that constant's doc states.
-fn emitChoice(fd: posix.fd_t, choice: Choice) u8 {
-    const payload: ?[]const u8 = switch (choice) {
-        .accept => |text| text,
-        .delete => |text| text,
-        .cancel => null,
-    };
-    if (payload) |text| {
-        writeAll(fd, text) catch return exit_cancel;
-        writeAll(fd, "\n") catch return exit_cancel;
-    }
-    return choiceExitCode(choice);
-}
-
-fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) !Choice {
+fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) !Reply {
     const tty = posix.openat(posix.AT.FDCWD, "/dev/tty", .{ .ACCMODE = .RDWR }, 0) catch return error.NoTerminal;
     const orig = posix.tcgetattr(tty) catch {
         _ = posix.system.close(tty);
@@ -1081,9 +903,9 @@ fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) !Choice {
         const key = try readKey(tty);
         switch (key) {
             .eof, .cancel => return .cancel,
-            .accept => return finishChoice(selectedEntry(entries, matches.items, sel), .accept),
-            // Delete closes the picker at once with the selected entry's stored line; an empty match list cancels instead.
-            .delete => return finishChoice(selectedEntry(entries, matches.items, sel), .delete),
+            .accept => return if (selectedIndex(matches.items, sel)) |index| .{ .accept = index } else .cancel,
+            // Delete closes the picker at once with the selected entry's history index; an empty match list cancels instead.
+            .delete => return if (selectedIndex(matches.items, sel)) |index| .{ .delete = index } else .cancel,
             .char => |c| {
                 try query.append(gpa, c);
                 dirty_rank = true;
@@ -1137,7 +959,7 @@ fn readAllBounded(gpa: std.mem.Allocator, fd: posix.fd_t, max_bytes: usize) ![]u
     return list.toOwnedSlice(gpa);
 }
 
-/// A terminal on standard input carries no piped history, so it is refused instead of blocking.
+/// A terminal on standard input carries no piped entries, so it is refused instead of blocking.
 fn readInput(gpa: std.mem.Allocator) ![]u8 {
     if (posix.tcgetattr(posix.STDIN_FILENO)) |_| {
         return error.IsTerminal;
@@ -1146,80 +968,72 @@ fn readInput(gpa: std.mem.Allocator) ![]u8 {
     return readAllBounded(gpa, posix.STDIN_FILENO, max_input_bytes);
 }
 
+/// Exit status 0 means a reply from `replyBytes` was written on stdout and 1 means none was; the status is not part of the protocol.
 pub fn main() !void {
     const gpa = std.heap.smp_allocator;
 
     const input = readInput(gpa) catch |err| {
         const msg = switch (err) {
-            error.IsTerminal => "bash-fuzzy-history-search: no history on stdin; pipe history (e.g. history | bash-fuzzy-history-search)\n",
+            error.IsTerminal => "bash-fuzzy-history-search: no entries on stdin; this picker is run by bash_history_autocomplete pick\n",
             else => "bash-fuzzy-history-search: cannot read history\n",
         };
         writeAll(posix.STDERR_FILENO, msg) catch {};
-        std.process.exit(exit_cancel);
+        std.process.exit(1);
     };
     defer gpa.free(input);
 
-    const entries = parseHistory(gpa, input) catch {
-        writeAll(posix.STDERR_FILENO, "bash-fuzzy-history-search: out of memory\n") catch {};
-        std.process.exit(exit_cancel);
+    const entries = parseEntries(gpa, input) catch |err| {
+        const msg = switch (err) {
+            error.BadFraming => "bash-fuzzy-history-search: malformed entry stream on stdin\n",
+            else => "bash-fuzzy-history-search: out of memory\n",
+        };
+        writeAll(posix.STDERR_FILENO, msg) catch {};
+        std.process.exit(1);
     };
     defer gpa.free(entries);
 
     if (entries.len == 0) {
         writeAll(posix.STDERR_FILENO, "bash-fuzzy-history-search: history is empty\n") catch {};
-        std.process.exit(exit_cancel);
+        std.process.exit(1);
     }
 
-    const choice = runInteractive(gpa, entries) catch |err| {
+    const reply = runInteractive(gpa, entries) catch |err| {
         const msg = switch (err) {
             error.NoTerminal => "bash-fuzzy-history-search: cannot open /dev/tty; run this from a terminal\n",
             else => "bash-fuzzy-history-search: terminal error\n",
         };
         writeAll(posix.STDERR_FILENO, msg) catch {};
-        std.process.exit(exit_cancel);
+        std.process.exit(1);
     };
 
-    std.process.exit(emitChoice(posix.STDOUT_FILENO, choice));
+    var buf: [32]u8 = undefined;
+    writeAll(posix.STDOUT_FILENO, replyBytes(&buf, reply)) catch std.process.exit(1);
+    std.process.exit(0);
 }
 
-test "a history line keeps its stored bytes while its row text is trimmed" {
-    // The row text drops the number, the whitespace after it and a trailing carriage return, and the number is set only for a line whose prefix is stripped.
-    try std.testing.expectEqualStrings("ls -la", splitHistoryLine("  123  ls -la").shown);
-    try std.testing.expectEqual(@as(?usize, 123), splitHistoryLine("  123  ls -la").number);
-    try std.testing.expectEqualStrings("ls", splitHistoryLine("42 ls").shown);
-    try std.testing.expectEqual(@as(?usize, 42), splitHistoryLine("42 ls").number);
-    try std.testing.expectEqualStrings("42", splitHistoryLine("42").shown);
-    try std.testing.expectEqual(@as(?usize, null), splitHistoryLine("42").number);
-    try std.testing.expectEqualStrings("echo 42", splitHistoryLine("echo 42").shown);
-    try std.testing.expectEqual(@as(?usize, null), splitHistoryLine("echo 42").number);
+test "entries are NUL-framed in the order the plugin sent them" {
+    const gpa = std.testing.allocator;
+    const input = "ls -la\x00echo one\necho two\x00cat <<EOF\nhi\nEOF\n\x00";
+    const entries = try parseEntries(gpa, input);
+    defer gpa.free(entries);
 
-    // The stored line drops only the number and bash's two-space separator, so a command that begins with whitespace or ends with a carriage return keeps it, while a tab in the separator's place goes too.
-    try std.testing.expectEqualStrings("ls -la", splitHistoryLine("  123  ls -la").stored);
-    try std.testing.expectEqualStrings("ls", splitHistoryLine("42 ls").stored);
-    try std.testing.expectEqualStrings("42", splitHistoryLine("42").stored);
-    try std.testing.expectEqualStrings("echo 42", splitHistoryLine("echo 42").stored);
-    try std.testing.expectEqualStrings("  echo lead", splitHistoryLine("    1    echo lead").stored);
-    try std.testing.expectEqual(@as(?usize, 1), splitHistoryLine("    1    echo lead").number);
-    try std.testing.expectEqualStrings("echo lead", splitHistoryLine("    1    echo lead").shown);
-    try std.testing.expectEqualStrings("echo cr\r", splitHistoryLine("    2  echo cr\r").stored);
-    try std.testing.expectEqualStrings("echo cr", splitHistoryLine("    2  echo cr\r").shown);
-    try std.testing.expectEqualStrings("tabbed", splitHistoryLine("  7\ttabbed").stored);
-    try std.testing.expectEqual(@as(?usize, 7), splitHistoryLine("  7\ttabbed").number);
-
-    // A digit run too large for a usize carries no number, so the line is treated as a continuation, while its prefix is still stripped from the stored line.
-    const huge = splitHistoryLine("  999999999999999999999999999999  echo big");
-    try std.testing.expectEqual(@as(?usize, null), huge.number);
-    try std.testing.expectEqualStrings("echo big", huge.stored);
-}
-
-test "parse history dedupes keeping the most recent entry" {
-    const input = "  1  ls\n  2  echo hi\n  3  ls\n  4  pwd\n";
-    const entries = try parseHistory(std.testing.allocator, input);
-    defer std.testing.allocator.free(entries);
+    // Frames keep their exact bytes, newlines and a trailing newline included, in wire order, so entries[i] is bash's history index i.
     try std.testing.expectEqual(@as(usize, 3), entries.len);
-    try std.testing.expectEqualStrings("pwd", entries[0].text);
-    try std.testing.expectEqualStrings("ls", entries[1].text);
-    try std.testing.expectEqualStrings("echo hi", entries[2].text);
+    try std.testing.expectEqualStrings("ls -la", entries[0].text);
+    try std.testing.expectEqualStrings("echo one\necho two", entries[1].text);
+    try std.testing.expectEqualStrings("cat <<EOF\nhi\nEOF\n", entries[2].text);
+}
+
+test "a stream without a final NUL or with an empty frame is rejected" {
+    const gpa = std.testing.allocator;
+
+    // A frame that runs to the end of the stream with no NUL has no end the picker can trust, and an empty stream has no frames at all.
+    try std.testing.expectError(error.BadFraming, parseEntries(gpa, "ls"));
+    try std.testing.expectError(error.BadFraming, parseEntries(gpa, ""));
+
+    // An empty frame names no history entry, and skipping it would shift every later index.
+    try std.testing.expectError(error.BadFraming, parseEntries(gpa, "\x00ls\x00"));
+    try std.testing.expectError(error.BadFraming, parseEntries(gpa, "ls\x00\x00"));
 }
 
 test "query words must each appear in order as one contiguous run" {
@@ -1242,27 +1056,25 @@ test "query words must each appear in order as one contiguous run" {
     try std.testing.expect(!matchesQuery("ab", "ab b"));
 }
 
-test "matches come newest first with no ranking" {
-    const input = "apple\napple hello\nhello apple world\napp hello\nmany words before apple and after it\n";
-    const entries = try parseHistory(std.testing.allocator, input);
-    defer std.testing.allocator.free(entries);
-    const matches = try computeMatches(std.testing.allocator, entries, "apple");
-    defer std.testing.allocator.free(matches);
+test "matches come newest first and carry the history index" {
+    const gpa = std.testing.allocator;
+    const input = "apple\x00hello apple world\x00apple hello\x00app hello\x00";
+    const entries = try parseEntries(gpa, input);
+    defer gpa.free(entries);
+    const matches = try computeMatches(gpa, entries, "apple");
+    defer gpa.free(matches);
 
-    // Newest first: the order equals entry order even though the newest match is the longest and has the word later in its line, and "app hello" is absent because "apple" is one run.
-    const expected = [_][]const u8{ "many words before apple and after it", "hello apple world", "apple hello", "apple" };
+    // Newest first: the newest match is reported first with its wire index, and "app hello" is absent because "apple" is one contiguous run.
+    const expected = [_]usize{ 2, 1, 0 };
     try std.testing.expectEqual(expected.len, matches.len);
-    for (expected, matches) |want, m| {
-        try std.testing.expectEqualStrings(want, entries[m.index].text);
-    }
-    for (matches) |m| {
-        try std.testing.expect(!std.mem.eql(u8, entries[m.index].text, "app hello"));
-    }
+    for (expected, matches) |want, m| try std.testing.expectEqual(want, m.index);
+    try std.testing.expectEqualStrings("apple hello", entries[matches[0].index].text);
+    for (matches) |m| try std.testing.expect(!std.mem.eql(u8, entries[m.index].text, "app hello"));
 }
 
 test "matching is always case-insensitive" {
-    const input = "APPLE PIE\napple pie\n";
-    const entries = try parseHistory(std.testing.allocator, input);
+    const input = "APPLE PIE\x00apple pie\x00";
+    const entries = try parseEntries(std.testing.allocator, input);
     defer std.testing.allocator.free(entries);
 
     // Both entries come back for the lowercase query, newest first, with no case-sensitive-first pass.
@@ -1278,71 +1090,6 @@ test "matching is always case-insensitive" {
     try std.testing.expectEqual(@as(usize, 2), upper.len);
     try std.testing.expectEqualStrings("apple pie", entries[upper[0].index].text);
     try std.testing.expectEqualStrings("APPLE PIE", entries[upper[1].index].text);
-}
-
-test "a multi-line entry is one entry built from its continuation lines" {
-    const input = "    1  echo one\n    2  echo start\ncontinued here\n    3  pwd\n";
-    const entries = try parseHistory(std.testing.allocator, input);
-    defer std.testing.allocator.free(entries);
-    try std.testing.expectEqual(@as(usize, 3), entries.len);
-    try std.testing.expectEqualStrings("pwd", entries[0].text);
-    try std.testing.expectEqualStrings("echo start\ncontinued here", entries[1].text);
-    try std.testing.expectEqualStrings("echo start\ncontinued here", entries[1].stored);
-    try std.testing.expectEqualStrings("echo one", entries[2].text);
-}
-
-test "a fake numbered continuation does not start an entry and the next real number does" {
-    const input = "    6  ls\n    7  echo one\n    9  echo fake\necho three\n    8  pwd\n";
-    const entries = try parseHistory(std.testing.allocator, input);
-    defer std.testing.allocator.free(entries);
-
-    // The fake 9 joins entry 7 raw, prefix included, and leaves entry 7's number alone, so the real 8 still starts its own entry.
-    try std.testing.expectEqual(@as(usize, 3), entries.len);
-    try std.testing.expectEqualStrings("pwd", entries[0].text);
-    try std.testing.expectEqualStrings("echo one\n    9  echo fake\necho three", entries[1].text);
-    try std.testing.expectEqualStrings("echo one\n    9  echo fake\necho three", entries[1].stored);
-    try std.testing.expectEqualStrings("ls", entries[2].text);
-}
-
-test "a blank line inside an entry is kept and plain input still drops blanks" {
-    const numbered = try parseHistory(std.testing.allocator, "    1  echo a\n\n    2  pwd\n");
-    defer std.testing.allocator.free(numbered);
-    try std.testing.expectEqual(@as(usize, 2), numbered.len);
-    try std.testing.expectEqualStrings("pwd", numbered[0].text);
-    // The blank line after entry 1 is its trailing newline, so the entry keeps it and Delete removes it whole.
-    try std.testing.expectEqualStrings("echo a\n", numbered[1].text);
-    try std.testing.expectEqualStrings("echo a\n", numbered[1].stored);
-
-    const plain = try parseHistory(std.testing.allocator, "a\n\nb\n");
-    defer std.testing.allocator.free(plain);
-    try std.testing.expectEqual(@as(usize, 2), plain.len);
-    try std.testing.expectEqualStrings("b", plain[0].text);
-    try std.testing.expectEqualStrings("a", plain[1].text);
-}
-
-test "a here-doc entry keeps its trailing newline" {
-    const input = "    5  cat <<EOF\nhi\nEOF\n\n    6  next\n";
-    const entries = try parseHistory(std.testing.allocator, input);
-    defer std.testing.allocator.free(entries);
-    try std.testing.expectEqual(@as(usize, 2), entries.len);
-    try std.testing.expectEqualStrings("next", entries[0].text);
-    try std.testing.expectEqualStrings("cat <<EOF\nhi\nEOF\n", entries[1].stored);
-    try std.testing.expectEqualStrings("cat <<EOF\nhi\nEOF\n", entries[1].text);
-
-    // The same input ending right after the here-doc's blank line keeps the same stored text.
-    const ending = try parseHistory(std.testing.allocator, "    5  cat <<EOF\nhi\nEOF\n\n");
-    defer std.testing.allocator.free(ending);
-    try std.testing.expectEqual(@as(usize, 1), ending.len);
-    try std.testing.expectEqualStrings("cat <<EOF\nhi\nEOF\n", ending[0].stored);
-}
-
-test "duplicate multi-line entries dedupe keeping the newest" {
-    const input = "    1  echo a\necho b\n    2  ls\n    3  echo a\necho b\n";
-    const entries = try parseHistory(std.testing.allocator, input);
-    defer std.testing.allocator.free(entries);
-    try std.testing.expectEqual(@as(usize, 2), entries.len);
-    try std.testing.expectEqualStrings("echo a\necho b", entries[0].text);
-    try std.testing.expectEqualStrings("ls", entries[1].text);
 }
 
 test "syntax and match highlighting escape runs" {
@@ -1412,8 +1159,8 @@ test "a multi-line entry renders on one row with a space for its newline" {
     try std.testing.expect(std.mem.indexOfScalar(u8, out.items, '\n') == null);
     try std.testing.expectEqual(displayWidth("echo one echo two"), renderedWidth(out.items));
 
-    const input = "    1  echo one\n    2  echo one\necho two\n";
-    const entries = try parseHistory(gpa, input);
+    const input = "echo one\x00echo one\necho two\x00";
+    const entries = try parseEntries(gpa, input);
     defer gpa.free(entries);
     const matches = try computeMatches(gpa, entries, "two");
     defer gpa.free(matches);
@@ -1508,8 +1255,8 @@ test "sanitize neutralises C1 controls and bidi overrides" {
 
 test "wrapping measures the sanitised text so rows stay within the box" {
     const gpa = std.testing.allocator;
-    const input = "\xc2\x9b\xc2\x9b\xc2\x9b\xc2\x9b\n";
-    const entries = try parseHistory(gpa, input);
+    const input = "\xc2\x9b\xc2\x9b\xc2\x9b\xc2\x9b\x00";
+    const entries = try parseEntries(gpa, input);
     defer gpa.free(entries);
     const matches = try computeMatches(gpa, entries, "");
     defer gpa.free(matches);
@@ -1652,8 +1399,8 @@ test "the window anchors the selection at the middle and clamps at both ends" {
 
 test "layout wraps only the selected row and scrolls it into view" {
     const gpa = std.testing.allocator;
-    const input = "short\n0123456789abcdefghij\nother\n";
-    const entries = try parseHistory(gpa, input);
+    const input = "short\x000123456789abcdefghij\x00other\x00";
+    const entries = try parseEntries(gpa, input);
     defer gpa.free(entries);
     const matches = try computeMatches(gpa, entries, "");
     defer gpa.free(matches);
@@ -1705,8 +1452,8 @@ test "the visible window follows the selection, scrolls to the ends, and shows s
     const cols: usize = 40;
 
     // Fifteen single-line entries at the box's tallest list height.
-    const input = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\no\n";
-    const entries = try parseHistory(gpa, input);
+    const input = "a\x00b\x00c\x00d\x00e\x00f\x00g\x00h\x00i\x00j\x00k\x00l\x00m\x00n\x00o\x00";
+    const entries = try parseEntries(gpa, input);
     defer gpa.free(entries);
     const matches = try computeMatches(gpa, entries, "");
     defer gpa.free(matches);
@@ -1730,7 +1477,7 @@ test "the visible window follows the selection, scrolls to the ends, and shows s
     try std.testing.expectEqual(@as(usize, 6), last[0].match);
     try std.testing.expectEqual(@as(usize, 14), last[8].match);
 
-    const four = try parseHistory(gpa, "a\nb\nc\nd\n");
+    const four = try parseEntries(gpa, "a\x00b\x00c\x00d\x00");
     defer gpa.free(four);
     const four_matches = try computeMatches(gpa, four, "");
     defer gpa.free(four_matches);
@@ -1739,7 +1486,7 @@ test "the visible window follows the selection, scrolls to the ends, and shows s
     try std.testing.expectEqual(@as(usize, 4), short.len);
     try std.testing.expectEqual(@as(usize, 0), short[0].match);
 
-    const nine = try parseHistory(gpa, "a\nb\nc\nd\ne\nf\ng\nh\ni\n");
+    const nine = try parseEntries(gpa, "a\x00b\x00c\x00d\x00e\x00f\x00g\x00h\x00i\x00");
     defer gpa.free(nine);
     const nine_matches = try computeMatches(gpa, nine, "");
     defer gpa.free(nine_matches);
@@ -1757,7 +1504,7 @@ test "the visible window follows the selection, scrolls to the ends, and shows s
 
 test "a box with no result rows lays out nothing and draws only its query line" {
     const gpa = std.testing.allocator;
-    const entries = try parseHistory(gpa, "short\nother\n");
+    const entries = try parseEntries(gpa, "short\x00other\x00");
     defer gpa.free(entries);
     const matches = try computeMatches(gpa, entries, "");
     defer gpa.free(matches);
@@ -1784,7 +1531,7 @@ test "a box with no result rows lays out nothing and draws only its query line" 
 
 test "a search with no matches draws no result row and clears every box row" {
     const gpa = std.testing.allocator;
-    const entries = try parseHistory(gpa, "ls\npwd\n");
+    const entries = try parseEntries(gpa, "ls\x00pwd\x00");
     defer gpa.free(entries);
     const none = try computeMatches(gpa, entries, "zzz");
     defer gpa.free(none);
@@ -1810,8 +1557,8 @@ test "a search with no matches draws no result row and clears every box row" {
 
 test "a wrapped selection exactly as tall as the window at the end of the list fills it with its own lines" {
     const gpa = std.testing.allocator;
-    const input = "0123456789abcdefghijklmnopqrstuvwxyz\na\nb\n";
-    const entries = try parseHistory(gpa, input);
+    const input = "0123456789abcdefghijklmnopqrstuvwxyz\x00a\x00b\x00";
+    const entries = try parseEntries(gpa, input);
     defer gpa.free(entries);
     const matches = try computeMatches(gpa, entries, "");
     defer gpa.free(matches);
@@ -1847,8 +1594,8 @@ test "a wrapped selection exactly as tall as the window at the end of the list f
 
 test "a one-row window shows only the selected row of a wrapped selection" {
     const gpa = std.testing.allocator;
-    const input = "0123456789abcdefghij\nshort\n";
-    const entries = try parseHistory(gpa, input);
+    const input = "0123456789abcdefghij\x00short\x00";
+    const entries = try parseEntries(gpa, input);
     defer gpa.free(entries);
     const matches = try computeMatches(gpa, entries, "");
     defer gpa.free(matches);
@@ -1899,8 +1646,8 @@ test "each row carries its rank" {
     try std.testing.expectEqualStrings("    ", rowPrefix(&buf, 2, null, true));
 
     // Twelve results with the last one selected: the window shows ranks 4 to 12, which stay absolute ranks rather than row positions.
-    const input = "ls\npwd\necho a\necho b\necho c\necho d\necho e\necho f\necho g\necho h\necho i\necho j\n";
-    const entries = try parseHistory(gpa, input);
+    const input = "ls\x00pwd\x00echo a\x00echo b\x00echo c\x00echo d\x00echo e\x00echo f\x00echo g\x00echo h\x00echo i\x00echo j\x00";
+    const entries = try parseEntries(gpa, input);
     defer gpa.free(entries);
     const matches = try computeMatches(gpa, entries, "");
     defer gpa.free(matches);
@@ -2079,138 +1826,29 @@ test "the Delete key reads as delete and other CSI sequences are ignored" {
     for (keys) |k| try expectKey(.ignore, k);
 }
 
-test "Enter carries the row text and Delete the stored line of the selected match" {
-    const entries = [_]Entry{
-        .{ .text = "echo one", .stored = "echo one" },
-        .{ .text = "echo two", .stored = "  echo two" },
-        .{ .text = "echo three", .stored = "echo three\r" },
+test "the reply names the picked index" {
+    const cases = [_]struct { reply: Reply, want: []const u8 }{
+        .{ .reply = .{ .accept = 0 }, .want = "a0\n" },
+        .{ .reply = .{ .accept = 4294967295 }, .want = "a4294967295\n" },
+        .{ .reply = .{ .delete = 12 }, .want = "d12\n" },
+        .{ .reply = .cancel, .want = "c\n" },
     };
-    const matches = [_]Match{
-        .{ .index = 0 },
-        .{ .index = 1 },
-        .{ .index = 2 },
-    };
-
-    // The selection points at the second match, so Enter takes that row's text and Delete takes the stored line bash holds for it, leading whitespace included.
-    const accepted = finishChoice(selectedEntry(&entries, &matches, 1), .accept);
-    try std.testing.expectEqualStrings("echo two", accepted.accept);
-
-    const deleted = finishChoice(selectedEntry(&entries, &matches, 1), .delete);
-    try std.testing.expectEqualStrings("  echo two", deleted.delete);
-
-    // A trailing carriage return stays on the delete payload although the row that showed the entry dropped it.
-    const cr_deleted = finishChoice(selectedEntry(&entries, &matches, 2), .delete);
-    try std.testing.expectEqualStrings("echo three\r", cr_deleted.delete);
-    const cr_accepted = finishChoice(selectedEntry(&entries, &matches, 2), .accept);
-    try std.testing.expectEqualStrings("echo three", cr_accepted.accept);
-
-    // An empty match list turns both keys into a cancel, so neither can act on a match that is not on screen.
-    const no_matches = [_]Match{};
-    try std.testing.expectEqual(Choice.cancel, finishChoice(selectedEntry(&entries, &no_matches, 0), .accept));
-    try std.testing.expectEqual(Choice.cancel, finishChoice(selectedEntry(&entries, &no_matches, 0), .delete));
-}
-
-test "the row of a padded or carriage-returned entry deletes that entry and no other" {
-    const gpa = std.testing.allocator;
-    // A padded or carriage-returned line is a row of its own beside the plain line that renders the same, and each row deletes its own stored text, so no row hides a variant that a deletion leaves behind and a payload taken from the row text would delete the wrong entry.
-    const input = "    1  echo lead\n    2    echo lead\n    3  echo cr\n    4  echo cr\r\n";
-    const entries = try parseHistory(gpa, input);
-    defer gpa.free(entries);
-    try std.testing.expectEqual(@as(usize, 4), entries.len);
-
-    // Entries run newest first, and each carries the stored line of its own row as the delete payload.
-    try std.testing.expectEqualStrings("echo cr", entries[0].text);
-    try std.testing.expectEqualStrings("echo cr\r", finishChoice(entries[0], .delete).delete);
-    try std.testing.expectEqualStrings("echo cr", entries[1].text);
-    try std.testing.expectEqualStrings("echo cr", finishChoice(entries[1], .delete).delete);
-    try std.testing.expectEqualStrings("echo lead", entries[2].text);
-    try std.testing.expectEqualStrings("  echo lead", finishChoice(entries[2], .delete).delete);
-    try std.testing.expectEqualStrings("echo lead", entries[3].text);
-    try std.testing.expectEqualStrings("echo lead", finishChoice(entries[3], .delete).delete);
-}
-
-test "the delete payload of a multi-line entry is its whole stored text" {
-    const gpa = std.testing.allocator;
-    const input = "    1  echo one\necho two\n";
-    const entries = try parseHistory(gpa, input);
-    defer gpa.free(entries);
-    const matches = try computeMatches(gpa, entries, "two");
-    defer gpa.free(matches);
-    try std.testing.expectEqual(@as(usize, 1), matches.len);
-
-    // Delete hands bash the whole stored entry, newlines included, so the plugin's byte-for-byte comparison removes the one entry.
-    const choice = finishChoice(selectedEntry(entries, matches, 0), .delete);
-    try std.testing.expectEqualStrings("echo one\necho two", choice.delete);
-}
-
-test "a selection past the last match clamps to that match" {
-    const entries = [_]Entry{
-        .{ .text = "echo one", .stored = "echo one" },
-        .{ .text = "echo two", .stored = "echo two" },
-    };
-    const matches = [_]Match{.{ .index = 1 }};
-
-    // A stale selection past the one match clamps to it, so both keys carry that match's text rather than indexing the match list out of range.
-    const accepted = finishChoice(selectedEntry(&entries, &matches, 5), .accept);
-    try std.testing.expectEqualStrings("echo two", accepted.accept);
-
-    const deleted = finishChoice(selectedEntry(&entries, &matches, 5), .delete);
-    try std.testing.expectEqualStrings("echo two", deleted.delete);
-}
-
-/// Which end of a test pipe `emitChoice` writes to: the write end captures the payload on the pipe's read end, while the read end forces the payload write to fail with `EBADF`.
-const EmitTarget = enum { write_end, read_end };
-
-/// What one `emitThroughPipe` run produced: the status `emitChoice` returned and everything that reached the pipe's read end.
-const Emitted = struct {
-    status: u8,
-    out: []u8,
-};
-
-/// Runs `emitChoice` for `choice` on a fresh pipe's `target` end, closes the write end, and returns the status together with everything that reached the read end; the caller frees `out`.
-fn emitThroughPipe(choice: Choice, target: EmitTarget) !Emitted {
-    var pipe = try openTestPipe();
-    defer closeTestPipe(&pipe);
-
-    const status = emitChoice(if (target == .write_end) pipe.write_fd else pipe.read_fd, choice);
-    closePipeWriteEnd(&pipe);
-    const out = try readAllBounded(std.testing.allocator, pipe.read_fd, max_input_bytes);
-    return .{ .status = status, .out = out };
-}
-
-/// The choices `emitChoice` is asked to write to a pipe's write end and the payload and exit status each one carries, so the write path is exercised with every outcome.
-const emit_cases = [_]struct { choice: Choice, want_out: []const u8, want_status: u8 }{
-    .{ .choice = .{ .accept = "echo one" }, .want_out = "echo one\n", .want_status = exit_accept },
-    .{ .choice = .{ .delete = "echo two" }, .want_out = "echo two\n", .want_status = exit_delete },
-    .{ .choice = .{ .delete = "echo one\necho two" }, .want_out = "echo one\necho two\n", .want_status = exit_delete },
-    .{ .choice = .{ .delete = "cat <<EOF\nhi\nEOF\n" }, .want_out = "cat <<EOF\nhi\nEOF\n\n", .want_status = exit_delete },
-    .{ .choice = .cancel, .want_out = "", .want_status = exit_cancel },
-};
-
-/// The choices whose payload write goes to a pipe's read end, where the write cannot reach its target.
-const emit_unwritable_cases = [_]Choice{
-    .{ .accept = "echo one" },
-    .{ .delete = "echo two" },
-};
-
-test "the payload is written only for accept and delete" {
-    // The write end delivers the payload to the read end.
-    for (emit_cases) |case| {
-        const emitted = try emitThroughPipe(case.choice, .write_end);
-        defer std.testing.allocator.free(emitted.out);
-
-        try std.testing.expectEqualStrings(case.want_out, emitted.out);
-        try std.testing.expectEqual(case.want_status, emitted.status);
+    for (cases) |case| {
+        var buf: [32]u8 = undefined;
+        try std.testing.expectEqualStrings(case.want, replyBytes(&buf, case.reply));
     }
+}
 
-    // The read end cannot be written and fails with `EBADF`, so the status is `exit_cancel` rather than `0` or `2`.
-    for (emit_unwritable_cases) |choice| {
-        const emitted = try emitThroughPipe(choice, .read_end);
-        defer std.testing.allocator.free(emitted.out);
+test "a selection past the last match clamps to the last match's index" {
+    const matches = [_]Match{ .{ .index = 7 }, .{ .index = 3 } };
 
-        try std.testing.expectEqualStrings("", emitted.out);
-        try std.testing.expectEqual(exit_cancel, emitted.status);
-    }
+    // The selection points at the second match, and a stale selection past the end clamps to it, so no out-of-range index reaches the reply.
+    try std.testing.expectEqual(@as(?usize, 7), selectedIndex(&matches, 0));
+    try std.testing.expectEqual(@as(?usize, 3), selectedIndex(&matches, 1));
+    try std.testing.expectEqual(@as(?usize, 3), selectedIndex(&matches, 5));
+
+    // An empty match list selects nothing.
+    try std.testing.expect(selectedIndex(&[_]Match{}, 0) == null);
 }
 
 test "box geometry clamps to the terminal and leaves the prompt line above the box" {
@@ -2277,8 +1915,8 @@ fn hasAbsoluteRow(rendered: []const u8) bool {
 
 test "a frame addresses no absolute row and leaves the cursor on the box's last row" {
     const gpa = std.testing.allocator;
-    const input = "short\n0123456789abcdefghij\nother\n";
-    const entries = try parseHistory(gpa, input);
+    const input = "short\x000123456789abcdefghij\x00other\x00";
+    const entries = try parseEntries(gpa, input);
     defer gpa.free(entries);
     const matches = try computeMatches(gpa, entries, "");
     defer gpa.free(matches);
@@ -2321,7 +1959,7 @@ test "wide characters are measured at two columns so rows stay inside the box" {
     defer gpa.free(narrow);
     try std.testing.expectEqualSlices(usize, &[_]usize{ 3, 6, 9 }, narrow);
 
-    const entries = try parseHistory(gpa, "echo 命令名 😀\n");
+    const entries = try parseEntries(gpa, "echo 命令名 😀\x00");
     defer gpa.free(entries);
     const matches = try computeMatches(gpa, entries, "e");
     defer gpa.free(matches);

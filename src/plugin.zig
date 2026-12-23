@@ -1,11 +1,14 @@
-//! The bash-history-autocomplete hint plugin, a bash loadable builtin that draws the rest of the newest matching history line in dim text at the prompt and provides the `delete` subcommand that deletes every history entry whose text matches the text it is given byte for byte.
+//! The bash-history-autocomplete hint plugin, a bash loadable builtin that draws the rest of the newest matching history line in dim text at the prompt and provides the `pick` subcommand, which reloads the history file, runs `bash-fuzzy-history-search` over a NUL-framed entry stream, and applies its reply inside the shell.
 //!
 //! It assumes Linux on LP64 with glibc 2.34 or newer, where `dlsym` lives in libc and needs no `libdl`, and bash 5.2 or 5.3 with readline 8.2 or 8.3, whose LP64 C struct layouts it mirrors by hand in `WordDesc`, `WordList`, `Builtin` and `HistEntry`; only readline's version is checked at load, so the bash-side layouts are assumed.
-//! A load under a readline whose `rl_readline_version` reports anything other than 8.2 or 8.3 fails, naming the version it found, and a load also fails, naming the symbol, when the shell exports no address for any symbol in `Raw`: those include `remove_history`, `free_history_entry`, `where_history` and `history_set_pos`, which only the `delete` subcommand uses, so a shell whose readline does not export them loses the hint as well.
+//! A load under a readline whose `rl_readline_version` reports anything other than 8.2 or 8.3 fails, naming the version it found, and a load also fails, naming the symbol, when the shell exports no address for any symbol in `Raw`: those include the readline history functions `clear_history`, `read_history`, `read_history_range`, `using_history`, `write_history`, `history_truncate_file`, `remove_history`, `free_history_entry`, `history_list`, `where_history` and `history_set_pos`, bash's `get_string_value` and `bind_variable`, and the counters `history_lines_in_file`, `history_lines_read_from_file` and `history_lines_this_session`, so a shell that exports no address for any one of them loses the hint as well.
+//! `pick` allocates its frame buffer and the copies it hands to `bind_variable` and `deleteHistoryText` with the C allocator and frees every buffer it owns before it returns.
 //! `rl_point`, `rl_end`, `rl_key_sequence_length` and `history_length` are read from readline's live state and checked as far as those values allow: `currentLine` returns null when `point <= 0` or `end < point`, `guards` clamps both non-negative, `keyFallback` reads the key sequence readline reports only when its length matches the binding's, and the history walk stops at the array's null entry as well as at `history_length`, so a desynced length cannot walk past the terminator.
 //! What stays taken on trust, none of which a check inside the process can verify:
-//! - That readline's `remove_history`, `free_history_entry`, `where_history` and `history_set_pos` act on the list `history_list` reports and on the position readline keeps for it, and that calling them from a builtin, including from inside a `bind -x` widget while readline is mid-dispatch, is safe because bash's own `history -d` makes the same calls.
-//! - That `history_length` agrees with that list at the instant of the call and that every entry's `line` is a NUL-terminated string, so a comparison that reads no further than the byte after the text it looks for stays inside the entry.
+//! - That readline's history functions act on the list `history_list` reports and on the position readline keeps for it, and that calling them from a builtin, including from inside a `bind -x` widget while readline is mid-dispatch, is safe because bash's own `history -r`, `history -d`, `history -a` and `history -w` make the same calls.
+//! - That `history_length` agrees with that list at the instant of the call and that every entry's `line` is a NUL-terminated string, so a comparison that reads no further than the byte after the text it looks for stays inside the entry and no entry text holds a NUL byte that would blur a frame boundary.
+//! - That `history_lines_read_from_file` counts the non-timestamp physical lines of the history file from its start, the offset `history -n` passes as `from`, and that the counters `refreshHistory` and `persistHistory` set are the ones `history -a` and `history -n` read.
+//! - That `bind_variable ("READLINE_LINE", ...)` and `bind_variable ("READLINE_POINT", ...)` inside `bind -x` replace the prompt line and place the cursor at the point.
 //! - That `rl_line_buffer` holds the `rl_point` bytes readline reports there and `rl_executing_keyseq` holds the `rl_key_sequence_length` bytes it reports.
 
 const std = @import("std");
@@ -16,7 +19,7 @@ comptime {
 }
 
 // The plugin's whole libc surface, so an auditor reads every libc entry point in one place.
-// `writeStderr` reads `std.posix.errno` as well, which consults libc's `errno` only because `build.zig` links libc, so the plugin's dependence on libc outlives these declarations.
+// `writeStderr` and `writeFrames` read `std.posix.errno`, and the SIGPIPE guard calls `std.posix.sigaction`, the one libc call std mediates so the kernel's `Sigaction` layout stays std's; both consult libc only because `build.zig` links libc, so the plugin's dependence on libc outlives these declarations.
 
 /// `void *dlsym (void *handle, const char *name)`: resolves a readline symbol out of the shell that loaded the plugin, so the library links no readline symbol and every readline address arrives by name at load time.
 extern "c" fn dlsym(handle: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
@@ -31,6 +34,36 @@ extern "c" fn fflush(stream: *anyopaque) c_int;
 
 /// `char *getenv (const char *)`, read on every redisplay so the hint follows a `TERM` the shell changed.
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+
+/// `char *strdup (const char *)`: copies an entry's text and the decimal point for `bind_variable`, which copies the value again, so each copy is freed once the call returns.
+extern "c" fn strdup(text: [*:0]const u8) ?[*:0]u8;
+
+/// `void free (void *)`: releases a `strdup`ed copy.
+extern "c" fn free(ptr: ?*anyopaque) void;
+
+/// `int pipe (int pipefd[2])`: creates the two pipes `runPicker` uses to feed the picker and read its reply; returns 0 on success.
+extern "c" fn pipe(fds: [*]c_int) c_int;
+
+/// `int dup2 (int oldfd, int newfd)`: moves the picker child's pipe ends onto stdin and stdout.
+extern "c" fn dup2(oldfd: c_int, newfd: c_int) c_int;
+
+/// `int close (int fd)`: closes a pipe end, returning 0 on success.
+extern "c" fn close(fd: c_int) c_int;
+
+/// `ssize_t read (int fd, void *buf, size_t count)`: reads the picker's reply up to a fixed cap; returns the byte count, 0 at end of file, or -1 with `errno` set.
+extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
+
+/// `pid_t fork (void)`: starts the picker child; returns the child's pid to the parent, 0 in the child and -1 on failure.
+extern "c" fn fork() c_int;
+
+/// `int execvp (const char *file, char *const argv[])`: replaces the child with the picker found on `PATH`; returns only on failure.
+extern "c" fn execvp(file: [*:0]const u8, argv: [*]const ?[*:0]const u8) c_int;
+
+/// `pid_t waitpid (pid_t pid, int *wstatus, int options)`: reaps the picker child, returning its pid on success or -1 with `errno` set.
+extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
+
+/// `void _exit (int status)`: ends the forked child without running an allocator's or atexit's cleanup when the exec fails.
+extern "c" fn _exit(status: c_int) noreturn;
 
 /// A word the bash parser hands to a builtin: the text plus the parser's `W_*` flags.
 /// The text is mirrored as an optional pointer, the same size and layout as bash's `char *word`: bash's parser never hands over a null one, and the guard in `builtinDispatch` keeps a node that did from crashing the user's shell.
@@ -93,6 +126,30 @@ const WhereHistoryFn = *const fn () callconv(.c) c_int;
 /// `int history_set_pos (int pos)`: moves readline's position in the history list, and returns 0 without moving it when the position lies outside the list.
 const HistorySetPosFn = *const fn (c_int) callconv(.c) c_int;
 
+/// `void clear_history (void)`: empties the in-memory history list so `refreshHistory` can reload the history file.
+const ClearHistoryFn = *const fn () callconv(.c) void;
+
+/// `int read_history (const char *filename)`: reads `filename` into the in-memory history list, returning non-zero on a missing file or a read error.
+const ReadHistoryFn = *const fn ([*:0]const u8) callconv(.c) c_int;
+
+/// `int read_history_range (const char *filename, int from, int to)`: reads the history file from line `from` through line `to`, where `-1` means the end of the file, returning non-zero on a read error.
+const ReadHistoryRangeFn = *const fn ([*:0]const u8, c_int, c_int) callconv(.c) c_int;
+
+/// `void using_history (void)`: resets the history list's position after a reload or a range read, so the next submitted line appends instead of blanking an entry.
+const UsingHistoryFn = *const fn () callconv(.c) void;
+
+/// `int write_history (const char *filename)`: writes the whole in-memory history list to `filename`, returning non-zero on a write error.
+const WriteHistoryFn = *const fn ([*:0]const u8) callconv(.c) c_int;
+
+/// `int history_truncate_file (const char *filename, int nlines)`: keeps the last `nlines` lines of `filename`, returning non-zero on an error.
+const HistoryTruncateFileFn = *const fn ([*:0]const u8, c_int) callconv(.c) c_int;
+
+/// `char *get_string_value (const char *name)`: the value of the shell variable `name`, or null when it is unset.
+const GetStringValueFn = *const fn ([*:0]const u8) callconv(.c) ?[*:0]const u8;
+
+/// `SHELL_VAR *bind_variable (const char *name, char *value, int flags)`: binds shell variable `name` to a copy of `value`, returning the variable, or null when the binding fails.
+const BindVariableFn = *const fn ([*:0]const u8, [*:0]u8, c_int) callconv(.c) ?*anyopaque;
+
 const BindKeyseqFn = *const fn ([*:0]const u8, CommandFn, Keymap) callconv(.c) c_int;
 
 /// `rl_function_of_keyseq (const char *keyseq, Keymap map, int *type)`: the command a key sequence runs, and through `type` whether the entry holds a command at all.
@@ -103,7 +160,7 @@ const InsertTextFn = *const fn ([*:0]const u8) callconv(.c) c_int;
 /// `char **(*)(const char *, int, int)`, the shape `rl_attempted_completion_function` declares; the match array it returns is forwarded to readline untouched, so only the pointer itself matters here.
 const AttemptedCompletionFn = *const fn ([*:0]const u8, c_int, c_int) callconv(.c) ?*anyopaque;
 
-/// Every readline and history symbol the plugin uses, named exactly as `dlsym` is asked for it and holding only an address that resolved: `resolveSyms` resolves each field in one inline pass and fails the load naming the first symbol that came back null, so the names, the resolution and the missing-symbol report share one list that cannot fall out of step.
+/// Every readline, history and bash symbol the plugin uses, named exactly as `dlsym` is asked for it and holding only an address that resolved: `resolveSyms` resolves each field in one inline pass and fails the load naming the first symbol that came back null, so the names, the resolution and the missing-symbol report share one list that cannot fall out of step.
 const Raw = struct {
     rl_redisplay_function: *anyopaque,
     rl_prep_term_function: *anyopaque,
@@ -117,6 +174,17 @@ const Raw = struct {
     free_history_entry: *anyopaque,
     where_history: *anyopaque,
     history_set_pos: *anyopaque,
+    clear_history: *anyopaque,
+    read_history: *anyopaque,
+    read_history_range: *anyopaque,
+    using_history: *anyopaque,
+    write_history: *anyopaque,
+    history_truncate_file: *anyopaque,
+    get_string_value: *anyopaque,
+    bind_variable: *anyopaque,
+    history_lines_in_file: *anyopaque,
+    history_lines_read_from_file: *anyopaque,
+    history_lines_this_session: *anyopaque,
     rl_outstream: *anyopaque,
     rl_line_buffer: *anyopaque,
     rl_point: *anyopaque,
@@ -141,7 +209,7 @@ const Raw = struct {
     rl_readline_version: *anyopaque,
 };
 
-/// The same symbols once they carry the types readline declares them with: a field named after a readline variable points at that variable, so the plugin reads and writes the live value, and a field named after a readline function holds a callable address. The three keymap fields hold the keymap itself rather than a pointer to it, as `Keymap` describes.
+/// The same symbols once they carry their declared types: a field named after a readline or bash variable points at that variable, so the plugin reads and writes the live value, and a field named after a function holds a callable address. The three keymap fields hold the keymap itself rather than a pointer to it, as `Keymap` describes.
 const Syms = struct {
     redisplay_function: *VoidFn,
     prep_term_function: *IntFn,
@@ -155,6 +223,17 @@ const Syms = struct {
     free_history_entry: FreeHistoryEntryFn,
     where_history: WhereHistoryFn,
     history_set_pos: HistorySetPosFn,
+    clear_history: ClearHistoryFn,
+    read_history: ReadHistoryFn,
+    read_history_range: ReadHistoryRangeFn,
+    using_history: UsingHistoryFn,
+    write_history: WriteHistoryFn,
+    history_truncate_file: HistoryTruncateFileFn,
+    get_string_value: GetStringValueFn,
+    bind_variable: BindVariableFn,
+    history_lines_in_file: *c_int,
+    history_lines_read_from_file: *c_int,
+    history_lines_this_session: *c_int,
     outstream: *?*anyopaque,
     line_buffer: *?[*:0]u8,
     point: *c_int,
@@ -371,7 +450,7 @@ fn writeStderr(bytes: []const u8) void {
 
 /// Writes the one line naming the symbol the shell does not export, so a failed `enable -f` says which readline symbol the plugin could not resolve.
 fn reportMissing(name: []const u8) void {
-    writeStderr("bash_history_autocomplete: missing readline symbol ");
+    writeStderr("bash_history_autocomplete: missing symbol ");
     writeStderr(name);
     writeStderr("\n");
 }
@@ -390,7 +469,7 @@ fn resolved(comptime T: type, address: *anyopaque) T {
     return @ptrCast(@alignCast(address));
 }
 
-/// Resolves every readline and history symbol the plugin uses. A missing symbol is named on stderr and returns null, so the load fails before the plugin has changed any readline state.
+/// Resolves every readline, history and bash symbol the plugin uses. A missing symbol is named on stderr and returns null, so the load fails before the plugin has changed any readline state.
 fn resolveSyms() ?Syms {
     var raw: Raw = undefined;
     inline for (@typeInfo(Raw).@"struct".field_names) |name| {
@@ -413,6 +492,17 @@ fn resolveSyms() ?Syms {
         .free_history_entry = resolved(FreeHistoryEntryFn, raw.free_history_entry),
         .where_history = resolved(WhereHistoryFn, raw.where_history),
         .history_set_pos = resolved(HistorySetPosFn, raw.history_set_pos),
+        .clear_history = resolved(ClearHistoryFn, raw.clear_history),
+        .read_history = resolved(ReadHistoryFn, raw.read_history),
+        .read_history_range = resolved(ReadHistoryRangeFn, raw.read_history_range),
+        .using_history = resolved(UsingHistoryFn, raw.using_history),
+        .write_history = resolved(WriteHistoryFn, raw.write_history),
+        .history_truncate_file = resolved(HistoryTruncateFileFn, raw.history_truncate_file),
+        .get_string_value = resolved(GetStringValueFn, raw.get_string_value),
+        .bind_variable = resolved(BindVariableFn, raw.bind_variable),
+        .history_lines_in_file = resolved(*c_int, raw.history_lines_in_file),
+        .history_lines_read_from_file = resolved(*c_int, raw.history_lines_read_from_file),
+        .history_lines_this_session = resolved(*c_int, raw.history_lines_this_session),
         .outstream = resolved(*?*anyopaque, raw.rl_outstream),
         .line_buffer = resolved(*?[*:0]u8, raw.rl_line_buffer),
         .point = resolved(*c_int, raw.rl_point),
@@ -507,9 +597,8 @@ fn lastMatchingIndex(entries: []const ?*HistEntry, text: []const u8) ?usize {
     return null;
 }
 
-/// Deletes every history entry whose text matches `text` byte for byte and returns how many were removed, touching no file; the shell's `history -w` writes the shortened list to `$HISTFILE`. `text` must be non-empty, which the builtin's dispatcher enforces and this function returns early on without reading the list, so no entry whose stored text is empty can be deleted.
-/// The text arrives as the history line as bash stores it, which `src/main.zig`'s `finishChoice` carries out of the picker, and it matches byte for byte with no adjustment either side, so the entry the user selected is the entry that goes; a command spanning several lines of `history` output is one stored entry, so the text of one of its rows matches no entry on its own.
-/// The builtin returns 1 when this function deletes nothing, whether no entry stores the text or the removal did not shorten the list, the safe direction, and returns 2 for a usage error before this function runs.
+/// Deletes every history entry whose text matches `text` byte for byte and returns how many were removed, touching no file; `pick` calls `persistHistory` afterwards to write the shortened list out. `text` must be non-empty, which `pick` meets by deriving it from a stored entry, and this function returns early on without reading the list, so no entry whose stored text is empty can be deleted.
+/// The text arrives as the picked entry's stored text, which `pick` copies out of the history list, and it matches byte for byte with no adjustment either side, so the entry the user selected is the entry that goes; a command spanning several lines is one stored entry, so the copy matches it whole.
 /// Every index is computed against the list as it stands, re-read from `history_list` and `history_length` on each pass, so no index outlives the list it was computed from. The returned count is the number of passes that shortened the list, and the entry `remove_history` hands back is freed only once its removal has been seen to shorten the list, so an entry handed back without a shortening stays unfreed because the list may still hold it.
 /// Each removal that shortened the list also moves readline's history position back inside the shorter list through `clampHistoryPos`, as bash's own `history -d` does, so the position a prompt stands at keeps pointing at the end of the list.
 fn deleteHistoryText(s: *const Syms, text: []const u8) usize {
@@ -531,6 +620,284 @@ fn deleteHistoryText(s: *const Syms, text: []const u8) usize {
 /// Moves readline's history position back inside the shortened list: `remove_history` decrements `history_length` and leaves readline's position where it was, so a position that sat at the end of the list ends up one past the last entry, and readline's next Up rings the bell before it recalls anything. This is the adjustment bash's own `history -d` makes after each removal, and like that one it moves the position only when it has left the list, so a user browsing history keeps the entry they stand on.
 fn clampHistoryPos(s: *const Syms) void {
     if (s.where_history() > s.history_length.*) _ = s.history_set_pos(s.history_length.*);
+}
+
+/// Builds the picker's stdin from `entries` in list order: each entry's exact bytes followed by one NUL, oldest first, so frame `i` is history index `i`. A null entry ends the list, and an entry with no text is `error.MissingEntryText` rather than a skipped frame, because skipping it would shift every later index.
+fn marshalEntries(gpa: std.mem.Allocator, entries: []const ?*HistEntry) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(gpa);
+    for (entries) |maybe| {
+        const entry = maybe orelse break;
+        const line = entry.line orelse return error.MissingEntryText;
+        try out.appendSlice(gpa, std.mem.span(line));
+        try out.append(gpa, 0);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// The picker's reply, written by `src/main.zig`'s `replyBytes`: `a<dec>\n` accepts the history index, `d<dec>\n` deletes it, and `c\n` cancels, with the index in decimal and no padding.
+const Reply = union(enum) {
+    accept: usize,
+    delete: usize,
+    cancel,
+};
+
+/// Parses the picker's reply, accepting only the exact grammar `Reply` names: a short read, junk, an index that overflows `usize`, trailing bytes or an empty reply is `.cancel`, so a picker that failed or wrote nothing leaves the prompt and history unchanged.
+fn parseReply(bytes: []const u8) Reply {
+    if (std.mem.eql(u8, bytes, "c\n")) return .cancel;
+    if (bytes.len < 3 or bytes[bytes.len - 1] != '\n') return .cancel;
+    const digits = bytes[1 .. bytes.len - 1];
+    for (digits) |c| {
+        if (!std.ascii.isDigit(c)) return .cancel;
+    }
+    const index = std.fmt.parseInt(usize, digits, 10) catch return .cancel;
+    return switch (bytes[0]) {
+        'a' => .{ .accept = index },
+        'd' => .{ .delete = index },
+        else => .cancel,
+    };
+}
+
+/// Physical lines an entry text occupies when bash writes it followed by a newline: one plus each newline inside the text, so a line that looks like a history timestamp counts like any other.
+fn countLines(bytes: []const u8) usize {
+    return 1 + std.mem.count(u8, bytes, "\n");
+}
+
+/// The text of the entry at `index` in the shell's history list, or null when the list is absent or `index` is past the end; the list is bounded by both its null terminator and `history_length`.
+fn entryTextAt(s: *const Syms, index: usize) ?[:0]const u8 {
+    const list = s.history_list() orelse return null;
+    const entries = historyEntries(list, s.history_length.*);
+    if (index >= entries.len) return null;
+    const entry = entries[index] orelse return null;
+    const line = entry.line orelse return null;
+    return std.mem.span(line);
+}
+
+/// Reloads the in-memory history list from `histfile`. A missing file returns non-zero from `read_history` harmlessly, leaving an empty list. `history_lines_read_from_file` counts the non-timestamp physical lines read from the file's start, which is the offset `history -n` passes as `from`, so `history_lines_in_file` takes that count and a following `history -n` re-reads nothing, while `history_lines_this_session` resets to 0 so `history -a` writes nothing again. `using_history` runs because a read leaves the history position at 0, where the next submitted line would blank entry 1.
+fn refreshHistory(s: *const Syms, histfile: [*:0]const u8) void {
+    s.clear_history();
+    _ = s.read_history(histfile);
+    s.history_lines_in_file.* = s.history_lines_read_from_file.*;
+    s.history_lines_this_session.* = 0;
+    s.using_history();
+}
+
+/// Writes the shortened history list back to `histfile` after a delete, then sets bash's counters so the next prompt's `history -a` and `history -n` stay correct. `read_history_range` pulls what other shells appended since this shell last read the file, starting at `history_lines_in_file`, the offset `history -n` uses; a missing file returns non-zero harmlessly, so the pull is best-effort, and `using_history` runs after it because the pull does not move the history position. `write_history` writes the whole list, one `#<epoch>` line per entry when `HISTTIMEFORMAT` is set, and a non-zero return fails the persist so `pick` reports it. `HISTFILESIZE` truncates the file when it parses to zero or more; `history_lines_in_file` then takes the physical line count of the entries written, each entry's own newlines included, or `HISTFILESIZE` when the file was cut to it, and `history_lines_this_session` resets to 0 so the next `history -a` re-appends nothing. `using_history` runs again at the end because the counter fix-up follows the pull that left the position where it was.
+fn persistHistory(s: *const Syms, histfile: [*:0]const u8) !void {
+    _ = s.read_history_range(histfile, s.history_lines_in_file.*, -1);
+    s.using_history();
+    if (s.write_history(histfile) != 0) return error.HistoryWriteFailed;
+    var lines: usize = 0;
+    if (s.history_list()) |list| {
+        for (historyEntries(list, s.history_length.*)) |maybe| {
+            const entry = maybe orelse break;
+            const line = entry.line orelse continue;
+            lines += countLines(std.mem.span(line));
+        }
+    }
+    if (s.get_string_value("HISTFILESIZE")) |value| {
+        if (std.fmt.parseInt(c_int, std.mem.span(value), 10)) |limit| {
+            if (limit >= 0) {
+                _ = s.history_truncate_file(histfile, limit);
+                lines = @min(lines, @as(usize, @intCast(limit)));
+            }
+        } else |_| {}
+    }
+    // Truncating to HISTFILESIZE can cut mid-entry or drop an entry's `#<epoch>` line, which a later reload may split across entries: a limit of bash's history file format.
+    s.history_lines_in_file.* = @intCast(lines);
+    s.history_lines_this_session.* = 0;
+    s.using_history();
+}
+
+/// The program `runPicker` execs, found on `PATH` as `execvp` does.
+const picker_name: [*:0]const u8 = "bash-fuzzy-history-search";
+
+/// The byte cap on the picker's reply: a reply holds a letter, at most 20 decimal digits and a newline, so a child that writes more is cut off and the extra bytes make `parseReply` cancel.
+const max_reply_bytes: usize = 32;
+
+/// Replaces the `SIGPIPE` disposition with `act` and returns the disposition it replaced; `runPicker` installs `SIG.IGN` before the frame write and puts the returned entry back afterwards, so a picker that dies early cannot kill the shell on `EPIPE`.
+fn replaceSigpipe(act: std.posix.Sigaction) std.posix.Sigaction {
+    var old: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.PIPE, &act, &old);
+    return old;
+}
+
+/// Writes all of `frames` to the picker's stdin pipe and returns whether every byte went out; the caller has `SIGPIPE` ignored, so a picker that has already exited turns the write into an `EPIPE` error return rather than a dead shell.
+fn writeFrames(fd: c_int, frames: []const u8) bool {
+    var off: usize = 0;
+    while (off < frames.len) {
+        const rc = write(fd, frames.ptr + off, frames.len - off);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {
+                if (rc <= 0) return false;
+                off += @intCast(rc);
+            },
+            .INTR => {},
+            else => return false,
+        }
+    }
+    return true;
+}
+
+/// Reaps the picker child, retrying `waitpid` on `EINTR`; returns the raw wait status, or null when the wait itself failed.
+fn waitChild(pid: c_int) ?c_int {
+    var status: c_int = 0;
+    while (true) {
+        const rc = waitpid(pid, &status, 0);
+        if (rc >= 0) return status;
+        if (std.posix.errno(rc) != .INTR) return null;
+    }
+}
+
+/// Runs the picker over `frames`: it owns the two pipes and the child, writes the frames on the child's stdin, reads one bounded reply from its stdout, reaps the child and returns the parsed reply. Every failure, whether a pipe, a fork, a failed frame write, a failed reply read or a failed wait, is one error, so `pick` reports it with one line.
+fn runPicker(frames: []const u8) !Reply {
+    // Pipes: one pipe for the frames the picker reads on stdin and one for the reply it writes on stdout.
+    var input_fds: [2]c_int = undefined;
+    if (pipe(&input_fds) != 0) return error.PickerFailed;
+    var output_fds: [2]c_int = undefined;
+    if (pipe(&output_fds) != 0) {
+        _ = close(input_fds[0]);
+        _ = close(input_fds[1]);
+        return error.PickerFailed;
+    }
+
+    // Fork: the child runs the picker while the parent feeds it and reads its reply.
+    const child = fork();
+    if (child < 0) {
+        _ = close(input_fds[0]);
+        _ = close(input_fds[1]);
+        _ = close(output_fds[0]);
+        _ = close(output_fds[1]);
+        return error.PickerFailed;
+    }
+    if (child == 0) {
+        // Child side: the child `dup2`s the pipes onto stdin and stdout and closes the other ends, and a failed exec calls `_exit(127)` because a forked child must not run an allocator's or atexit's cleanup.
+        _ = close(input_fds[1]);
+        _ = close(output_fds[0]);
+        if (dup2(input_fds[0], std.posix.STDIN_FILENO) < 0) _exit(127);
+        if (dup2(output_fds[1], std.posix.STDOUT_FILENO) < 0) _exit(127);
+        _ = close(input_fds[0]);
+        _ = close(output_fds[1]);
+        var argv = [_]?[*:0]const u8{ picker_name, null };
+        _ = execvp(picker_name, &argv);
+        _exit(127);
+    }
+
+    // Parent side: the parent closes the ends it does not use, so the child sees EOF on stdin once the frames are written and the parent's read ends when the child exits; the SIGPIPE disposition is saved and restored around the frame write, because a picker that dies early would otherwise kill the user's shell on `EPIPE`.
+    _ = close(input_fds[0]);
+    _ = close(output_fds[1]);
+    const ignore = std.posix.Sigaction{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    const previous = replaceSigpipe(ignore);
+    const wrote = writeFrames(input_fds[1], frames);
+    _ = replaceSigpipe(previous);
+    _ = close(input_fds[1]);
+    if (!wrote) {
+        _ = close(output_fds[0]);
+        _ = waitChild(child);
+        return error.PickerFailed;
+    }
+
+    // Wait: the reply read is bounded so a child that floods stdout cannot allocate without limit, `waitpid` is retried on `EINTR`, and the child's exit status carries no meaning, since the reply is the one failure channel.
+    var reply_buf: [max_reply_bytes]u8 = undefined;
+    var reply_len: usize = 0;
+    var read_ok = true;
+    while (reply_len < reply_buf.len) {
+        const n = read(output_fds[0], reply_buf[reply_len..].ptr, reply_buf.len - reply_len);
+        if (n < 0) {
+            if (std.posix.errno(n) == .INTR) continue;
+            read_ok = false;
+            break;
+        }
+        if (n == 0) break;
+        reply_len += @intCast(n);
+    }
+    _ = close(output_fds[0]);
+    const status = waitChild(child);
+    if (!read_ok or status == null) return error.PickerFailed;
+    // The child exits 127 when `execvp` failed, which is the one picker failure no reply can report.
+    if ((status.? & 0x7f) == 0 and ((status.? >> 8) & 0xff) == 127) return error.PickerFailed;
+    return parseReply(reply_buf[0..reply_len]);
+}
+
+/// The `pick` subcommand: reloads the history file, hands every entry to the picker over a NUL-framed stream, and applies the reply. Accept puts the picked entry on the prompt through `READLINE_LINE` and `READLINE_POINT`, delete removes the picked entry and every byte-equal copy from the history list and rewrites the history file, and cancel leaves the prompt and history alone. Every failure writes one line naming no history text to stderr and leaves the prompt unchanged; the return is always 0 so a `bind -x` widget never errors the prompt.
+fn pick(s: *const Syms) c_int {
+    const gpa = std.heap.c_allocator;
+    const histfile = s.get_string_value("HISTFILE") orelse {
+        writeStderr("bash_history_autocomplete: no HISTFILE is set, so there is no history file to read\n");
+        return 0;
+    };
+    refreshHistory(s, histfile);
+    const list = s.history_list() orelse {
+        writeStderr("bash_history_autocomplete: history is empty\n");
+        return 0;
+    };
+    const entries = historyEntries(list, s.history_length.*);
+    if (entries.len == 0) {
+        writeStderr("bash_history_autocomplete: history is empty\n");
+        return 0;
+    }
+    const frames = marshalEntries(gpa, entries) catch |err| {
+        const msg = switch (err) {
+            error.MissingEntryText => "bash_history_autocomplete: a history entry has no text\n",
+            else => "bash_history_autocomplete: out of memory\n",
+        };
+        writeStderr(msg);
+        return 0;
+    };
+    defer gpa.free(frames);
+    const reply = runPicker(frames) catch {
+        writeStderr("bash_history_autocomplete: could not run the picker\n");
+        return 0;
+    };
+    switch (reply) {
+        .accept => |index| {
+            const text = entryTextAt(s, index) orelse {
+                writeStderr("bash_history_autocomplete: the picked entry is no longer in the history list\n");
+                return 0;
+            };
+            const line_copy = strdup(text.ptr) orelse {
+                writeStderr("bash_history_autocomplete: out of memory\n");
+                return 0;
+            };
+            defer free(line_copy);
+            if (s.bind_variable("READLINE_LINE", line_copy, 0) == null) {
+                writeStderr("bash_history_autocomplete: cannot set READLINE_LINE, so the prompt is unchanged\n");
+                return 0;
+            }
+            var point_buf: [32]u8 = undefined;
+            const point_text = std.mem.printSentinel(&point_buf, "{d}", .{text.len}, 0) catch {
+                writeStderr("bash_history_autocomplete: out of memory\n");
+                return 0;
+            };
+            const point_copy = strdup(point_text.ptr) orelse {
+                writeStderr("bash_history_autocomplete: out of memory\n");
+                return 0;
+            };
+            defer free(point_copy);
+            if (s.bind_variable("READLINE_POINT", point_copy, 0) == null) {
+                writeStderr("bash_history_autocomplete: cannot set READLINE_POINT, so the cursor is unchanged\n");
+                return 0;
+            }
+        },
+        .delete => |index| {
+            const text = entryTextAt(s, index) orelse {
+                writeStderr("bash_history_autocomplete: the picked entry is no longer in the history list\n");
+                return 0;
+            };
+            const copy = strdup(text.ptr) orelse {
+                writeStderr("bash_history_autocomplete: out of memory\n");
+                return 0;
+            };
+            defer free(copy);
+            _ = deleteHistoryText(s, std.mem.span(copy));
+            persistHistory(s, histfile) catch {
+                writeStderr("bash_history_autocomplete: could not write the history file\n");
+                return 0;
+            };
+        },
+        .cancel => {},
+    }
+    return 0;
 }
 
 /// The suffix of the newest history entry that starts with `line`, or null when history holds none; `history_length` bounds the walk, the array's own null entry ends it, and the list itself may be absent.
@@ -824,10 +1191,7 @@ fn trapPanic(msg: []const u8, first_trace_addr: ?usize) noreturn {
 pub const panic = if (@import("builtin").is_test) std.debug.FullPanic(std.debug.defaultPanic) else std.debug.FullPanic(trapPanic);
 
 /// The one-line usage message for a `bash_history_autocomplete` invocation the builtin does not accept.
-const usage_message = "bash_history_autocomplete: usage: bash_history_autocomplete delete <text>\n";
-
-/// The notice the builtin writes when `delete` removed nothing, so a row whose text matches no stored history line, or a deletion that did not shorten the list, fails loud instead of looking like a successful deletion. It is a fixed string: it carries no address and none of the history text it was given.
-const delete_no_match_note = "bash_history_autocomplete: delete removed no history entry, so your history is unchanged\n";
+const usage_message = "bash_history_autocomplete: usage: bash_history_autocomplete pick\n";
 
 /// Writes `usage_message` to stderr and returns the status for a usage error, 2.
 fn usageError() c_int {
@@ -835,30 +1199,23 @@ fn usageError() c_int {
     return 2; // Bash's `EX_BADUSAGE`.
 }
 
-/// The `bash_history_autocomplete` builtin: with no arguments it succeeds and does nothing, since the hint is drawn by the redisplay hook; `delete <text>` deletes every history entry whose text matches `<text>` byte for byte, and writes `delete_no_match_note` to stderr when it deleted nothing; anything else prints the usage message and fails.
-/// Bash hands a builtin only its argument words, with the builtin name left out of the `WordList`, so the first word is the subcommand; `enable -f` under bash 5.2.37 was observed to pass no list at all for a bare `bash_history_autocomplete` and `delete` as the first word for `bash_history_autocomplete delete 'echo one'`.
-/// A node whose word is missing, which bash's parser never builds, takes the usage path rather than being dereferenced, so a malformed chain can neither crash the shell nor report a `delete` as successful.
+/// The `bash_history_autocomplete` builtin: with no arguments it succeeds and does nothing, since the hint is drawn by the redisplay hook; `pick` reloads the history file, runs the picker and applies its reply; anything else prints the usage message and fails.
+/// Bash hands a builtin only its argument words, with the builtin name left out of the `WordList`, so the first word is the subcommand; `enable -f` under bash 5.2.37 was observed to pass no list at all for a bare `bash_history_autocomplete` and `pick` as the first word for `bash_history_autocomplete pick`.
+/// A node whose word is missing, which bash's parser never builds, takes the usage path rather than being dereferenced, so a malformed chain can neither crash the shell nor report a `pick` as successful.
 fn builtinDispatch(list: ?*WordList) callconv(.c) c_int {
     const subcommand_node = list orelse return 0; // Bash's `EXECUTION_SUCCESS`.
     const subcommand_desc = subcommand_node.word orelse return usageError();
     const subcommand = subcommand_desc.word orelse return usageError();
-    if (!std.mem.eql(u8, std.mem.span(subcommand), "delete")) return usageError();
-    const text_word = subcommand_node.next orelse return usageError();
-    if (text_word.next != null) return usageError();
-    const text_desc = text_word.word orelse return usageError();
-    const text_word_ptr = text_desc.word orelse return usageError();
-    const text = std.mem.span(text_word_ptr);
-    if (text.len == 0) return usageError();
+    if (!std.mem.eql(u8, std.mem.span(subcommand), "pick")) return usageError();
+    if (subcommand_node.next != null) return usageError();
     // Unreachable while the builtin is enabled: `bash_history_autocomplete_builtin_load` returns 0, so bash discards the builtin, when `syms` is null.
     const s = if (syms) |*v| v else return 1; // Bash's `EXECUTION_FAILURE`.
-    if (deleteHistoryText(s, text) > 0) return 0; // Bash's `EXECUTION_SUCCESS`.
-    writeStderr(delete_no_match_note);
-    return 1; // Bash's `EXECUTION_FAILURE`.
+    return pick(s);
 }
 
 const bash_history_autocomplete_long_doc = [_]?[*:0]const u8{
     "bash_history_autocomplete draws the rest of the newest matching history line in dim text at the prompt and returns 0 when run with no arguments.",
-    "bash_history_autocomplete delete <text> deletes every history entry whose text matches <text> byte for byte from the shell's in-memory history without writing any file, and returns 0 when it deleted at least one entry, 1 when it deleted nothing (either no entry matched or a removal did not shorten the list), and 2 for a usage error; when it deleted nothing it also writes a one-line notice to stderr saying so.",
+    "bash_history_autocomplete pick reloads the history file, runs bash-fuzzy-history-search over the history and applies its reply: Enter puts the selected command on the prompt, Delete removes every copy of it from the history and rewrites the history file, and cancel leaves both alone; it writes one diagnostic line to stderr and leaves the prompt unchanged when it cannot run the picker or write the history file, and returns 0.",
     null,
 };
 
@@ -867,7 +1224,7 @@ export var bash_history_autocomplete_struct: Builtin = .{
     .function = builtinDispatch,
     .flags = 0x01, // `BUILTIN_ENABLED`.
     .long_doc = &bash_history_autocomplete_long_doc,
-    .short_doc = "Draw the rest of the newest matching history line in dim text at the prompt",
+    .short_doc = "Draw the rest of the newest matching history line in dim text at the prompt and pick a history entry",
     .handle = null,
 };
 
@@ -1576,7 +1933,7 @@ test "an entry stored with leading whitespace stays unless the text carries it" 
     fake_delete_length = 2;
     const s = deletionSyms();
 
-    // A text without the leading whitespace matches only the entry that stores those bytes, so the padded entry stays and the unpadded one goes; a text carrying the padded bytes, as `src/main.zig`'s `finishChoice` sends for that entry's row, removes the padded entry alone.
+    // A text without the leading whitespace matches only the entry that stores those bytes, so the padded entry stays and the unpadded one goes; a text carrying the padded bytes, as `pick` hands over for that entry, removes the padded entry alone.
     try std.testing.expectEqual(@as(usize, 1), deleteHistoryText(&s, "echo one"));
     try std.testing.expectEqual(@as(usize, 1), fake_removed_count);
     try std.testing.expectEqual(@as(c_int, 1), fake_removed_indices[0]);
@@ -1672,6 +2029,83 @@ test "an absent or empty history list deletes nothing and attempts no removal" {
     try std.testing.expect(fake_delete_history[0] == &one);
 }
 
+test "entries are framed NUL-terminated oldest first" {
+    const gpa = std.testing.allocator;
+    var first_text = "echo one".*;
+    var second_text = "cat <<EOF\nhi\nEOF\n".*;
+    var third_text = "pwd".*;
+    var first = HistEntry{ .line = &first_text, .timestamp = null, .data = null };
+    var second = HistEntry{ .line = &second_text, .timestamp = null, .data = null };
+    var third = HistEntry{ .line = &third_text, .timestamp = null, .data = null };
+    const entries = [_]?*HistEntry{ &first, &second, &third };
+
+    const frames = try marshalEntries(gpa, &entries);
+    defer gpa.free(frames);
+
+    // Oldest first, each entry's exact bytes and a NUL: frame i is history index i.
+    try std.testing.expectEqualStrings("echo one\x00cat <<EOF\nhi\nEOF\n\x00pwd\x00", frames);
+}
+
+test "an entry with no text fails the marshal instead of shifting indices" {
+    const gpa = std.testing.allocator;
+    var one_text = "echo one".*;
+    var one = HistEntry{ .line = &one_text, .timestamp = null, .data = null };
+    var missing = HistEntry{ .line = null, .timestamp = null, .data = null };
+    const entries = [_]?*HistEntry{ &one, &missing };
+
+    // Skipping the entry would make the next one frame 1, so the whole marshal fails instead.
+    try std.testing.expectError(error.MissingEntryText, marshalEntries(gpa, &entries));
+}
+
+test "a reply names an index, a delete or a cancel" {
+    const cases = [_]struct { bytes: []const u8, want: Reply }{
+        .{ .bytes = "a0\n", .want = .{ .accept = 0 } },
+        .{ .bytes = "a12\n", .want = .{ .accept = 12 } },
+        .{ .bytes = "d0\n", .want = .{ .delete = 0 } },
+        .{ .bytes = "d42\n", .want = .{ .delete = 42 } },
+        .{ .bytes = "c\n", .want = .cancel },
+        // Anything outside the grammar is a cancel: an empty reply, a missing newline, trailing bytes, junk and an index too large for usize.
+        .{ .bytes = "", .want = .cancel },
+        .{ .bytes = "a1", .want = .cancel },
+        .{ .bytes = "a1\nx", .want = .cancel },
+        .{ .bytes = "x1\n", .want = .cancel },
+        .{ .bytes = "a\n", .want = .cancel },
+        .{ .bytes = "a-1\n", .want = .cancel },
+        .{ .bytes = "a 1\n", .want = .cancel },
+        .{ .bytes = "c\r\n", .want = .cancel },
+        .{ .bytes = "a999999999999999999999999999999999999999999\n", .want = .cancel },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.want, parseReply(case.bytes));
+    }
+}
+
+test "count lines counts physical lines, timestamps included" {
+    // A single-line entry is one physical line and each newline inside the text adds one, including a trailing newline.
+    try std.testing.expectEqual(@as(usize, 1), countLines("echo one"));
+    try std.testing.expectEqual(@as(usize, 2), countLines("echo one\necho two"));
+    try std.testing.expectEqual(@as(usize, 4), countLines("cat <<EOF\nhi\nEOF\n"));
+    // A line that looks like a history timestamp is an ordinary physical line, not skipped.
+    try std.testing.expectEqual(@as(usize, 2), countLines("#1700000000\necho one"));
+}
+
+test "an index past the history list reads no entry" {
+    resetDeleteFixture();
+    defer resetDeleteFixture();
+    const s = deletionSyms();
+
+    // The fixture holds two entries, both "echo one", oldest first.
+    try std.testing.expect(entryTextAt(&s, 0) != null);
+    try std.testing.expectEqualStrings("echo one", entryTextAt(&s, 1).?);
+
+    // An index at or past the list, and a list that is absent, read nothing.
+    try std.testing.expect(entryTextAt(&s, 2) == null);
+    try std.testing.expect(entryTextAt(&s, 99) == null);
+    var absent = deletionSyms();
+    absent.history_list = &fakeAbsentHistoryList;
+    try std.testing.expect(entryTextAt(&absent, 0) == null);
+}
+
 /// Builds the argument `WordList` chain bash hands a builtin over `words`, with the builtin name left out: node `i` holds word `i`, and the last node's `next` is null, so an empty `words` yields null as bash passes no node.
 /// This chain is the shape `builtinDispatch`'s doc states `enable -f` under bash 5.2.37 was observed to pass.
 fn argList(words: []const [*:0]u8, nodes: []WordList, descs: []WordDesc) ?*WordList {
@@ -1683,106 +2117,47 @@ fn argList(words: []const [*:0]u8, nodes: []WordList, descs: []WordDesc) ?*WordL
     return &nodes[0];
 }
 
-test "bare bash_history_autocomplete succeeds and delete removes every matching entry" {
+test "bare bash_history_autocomplete succeeds and pick with extra arguments is a usage error" {
     resetHookState();
     defer resetHookState();
     resetDeleteFixture();
     defer resetDeleteFixture();
-
-    var sub = "delete".*;
-    var one_text = "echo one".*;
-    var one_again_text = "echo one".*;
-    var two_text = "echo two".*;
-    var one = HistEntry{ .line = &one_text, .timestamp = null, .data = null };
-    var one_again = HistEntry{ .line = &one_again_text, .timestamp = null, .data = null };
-    var two = HistEntry{ .line = &two_text, .timestamp = null, .data = null };
-    fake_delete_history[0] = &one;
-    fake_delete_history[1] = &one_again;
-    fake_delete_history[2] = &two;
-    fake_delete_length = 3;
     syms = deletionSyms();
 
+    var pick_word = "pick".*;
+    var delete_word = "delete".*;
+    var extra = "extra".*;
     var nodes: [2]WordList = undefined;
     var descs: [2]WordDesc = undefined;
 
-    // With no arguments the builtin succeeds and leaves the history list alone.
+    // No node at all is a bare `bash_history_autocomplete`, which succeeds and does nothing.
     try std.testing.expectEqual(@as(c_int, 0), builtinDispatch(null));
-    try std.testing.expectEqual(@as(usize, 0), fake_removed_count);
-    try std.testing.expectEqual(@as(c_int, 3), fake_delete_length);
 
-    // `delete <text>` removes every identical entry and succeeds.
-    var text_word = "echo one".*;
-    var args = [_][*:0]u8{ &sub, &text_word };
-    try std.testing.expectEqual(@as(c_int, 0), builtinDispatch(argList(&args, &nodes, &descs)));
-    try std.testing.expectEqual(@as(c_int, 1), fake_delete_length);
-    try std.testing.expectEqual(@as(usize, 2), fake_removed_count);
-    try std.testing.expectEqual(@as(usize, 2), fake_freed_count);
-
-    // `delete <text>` for text no entry holds fails with 1 and removes nothing.
-    var absent_word = "echo three".*;
-    var absent_args = [_][*:0]u8{ &sub, &absent_word };
-    try std.testing.expectEqual(@as(c_int, 1), builtinDispatch(argList(&absent_args, &nodes, &descs)));
-    try std.testing.expectEqual(@as(usize, 2), fake_removed_count);
-    try std.testing.expectEqual(@as(c_int, 1), fake_delete_length);
-}
-
-test "a malformed delete and an unknown subcommand fail with usage and delete nothing" {
-    resetHookState();
-    defer resetHookState();
-    resetDeleteFixture();
-    defer resetDeleteFixture();
-
-    var sub = "delete".*;
-    var unknown = "hint".*;
-    var empty = "".*;
-    var one_text = "echo one".*;
-    var one = HistEntry{ .line = &one_text, .timestamp = null, .data = null };
-    fake_delete_history[0] = &one;
-    fake_delete_length = 1;
-    syms = deletionSyms();
-
-    var nodes: [4]WordList = undefined;
-    var descs: [4]WordDesc = undefined;
-
-    // `delete` with no text is a usage error.
-    var missing = [_][*:0]u8{&sub};
-    try std.testing.expectEqual(@as(c_int, 2), builtinDispatch(argList(&missing, &nodes, &descs)));
-
-    // `delete ""` is a usage error too: empty text can never be a stored command.
-    var empty_args = [_][*:0]u8{ &sub, &empty };
-    try std.testing.expectEqual(@as(c_int, 2), builtinDispatch(argList(&empty_args, &nodes, &descs)));
-
-    // A second word after the text is a usage error.
-    var extra_args = [_][*:0]u8{ &sub, &one_text, &one_text };
+    // `pick` takes no arguments, so a second word is a usage error.
+    var extra_args = [_][*:0]u8{ &pick_word, &extra };
     try std.testing.expectEqual(@as(c_int, 2), builtinDispatch(argList(&extra_args, &nodes, &descs)));
 
-    // An unknown subcommand is a usage error.
-    var unknown_args = [_][*:0]u8{&unknown};
-    try std.testing.expectEqual(@as(c_int, 2), builtinDispatch(argList(&unknown_args, &nodes, &descs)));
+    // `delete` is no longer a subcommand and takes the usage path like any other unknown word.
+    var delete_args = [_][*:0]u8{&delete_word};
+    try std.testing.expectEqual(@as(c_int, 2), builtinDispatch(argList(&delete_args, &nodes, &descs)));
 
-    // None of the malformed calls touched the history list.
+    // None of them touched the history list.
     try std.testing.expectEqual(@as(usize, 0), fake_removed_count);
     try std.testing.expectEqual(@as(usize, 0), fake_freed_count);
-    try std.testing.expectEqual(@as(c_int, 1), fake_delete_length);
+    try std.testing.expectEqual(@as(c_int, 2), fake_delete_length);
 }
 
-test "a node without a word takes the usage path and deletes nothing" {
+test "a node without a word takes the usage path" {
     resetHookState();
     defer resetHookState();
     resetDeleteFixture();
     defer resetDeleteFixture();
-
-    var sub = "delete".*;
-    var one_text = "echo one".*;
-    var one = HistEntry{ .line = &one_text, .timestamp = null, .data = null };
-    fake_delete_history[0] = &one;
-    fake_delete_length = 1;
     syms = deletionSyms();
 
     // No node at all is a bare `bash_history_autocomplete`, which succeeds and does nothing.
     try std.testing.expectEqual(@as(c_int, 0), builtinDispatch(null));
 
-    // A subcommand node whose word is missing cannot be a `delete`, so it fails with the usage status instead of dereferencing nothing.
+    // A subcommand node whose word is missing cannot be `pick`, so it fails with the usage status instead of dereferencing nothing.
     var wordless_subcommand = WordList{ .next = null, .word = null };
     try std.testing.expectEqual(@as(c_int, 2), builtinDispatch(&wordless_subcommand));
 
@@ -1790,22 +2165,10 @@ test "a node without a word takes the usage path and deletes nothing" {
     var desc_without_word = WordList{ .next = null, .word = &wordless_desc };
     try std.testing.expectEqual(@as(c_int, 2), builtinDispatch(&desc_without_word));
 
-    // `delete` with a text node that carries no word is a usage error too, so the walk reads no null word on either hop.
-    var sub_desc = WordDesc{ .word = &sub, .flags = 0 };
-    var text_desc = WordDesc{ .word = null, .flags = 0 };
-    var text_without_word = WordList{ .next = null, .word = &text_desc };
-    var delete_without_text = WordList{ .next = &text_without_word, .word = &sub_desc };
-    try std.testing.expectEqual(@as(c_int, 2), builtinDispatch(&delete_without_text));
-
-    // A text node that holds no descriptor fails the same way.
-    var text_desc_missing = WordList{ .next = null, .word = null };
-    var delete_without_desc = WordList{ .next = &text_desc_missing, .word = &sub_desc };
-    try std.testing.expectEqual(@as(c_int, 2), builtinDispatch(&delete_without_desc));
-
-    // None of the malformed chains deleted the one entry the fixture holds.
+    // None of the malformed chains touched the history list.
     try std.testing.expectEqual(@as(usize, 0), fake_removed_count);
     try std.testing.expectEqual(@as(usize, 0), fake_freed_count);
-    try std.testing.expectEqual(@as(c_int, 1), fake_delete_length);
+    try std.testing.expectEqual(@as(c_int, 2), fake_delete_length);
 }
 
 /// Stands in for readline's `rl_insert_text`: it records the text it was given and moves the fake line's end and point past it, as readline does.

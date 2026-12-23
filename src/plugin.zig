@@ -471,12 +471,19 @@ fn reportMissing(name: []const u8) void {
     writeStderr("\n");
 }
 
+/// The buffer `reportUnsupportedVersion` formats the refusal line into, which holds the longest line `unsupportedVersionMessage` can build: the version found prints as at most eight hex digits and each number of the floor as at most three digits.
+const unsupported_version_buf_bytes: usize = 128;
+
+/// The one diagnostic line for a shell whose `rl_readline_version` is `found`, or null when `buf` cannot hold the whole line, so a buffer too short writes nothing rather than a truncated message.
+fn unsupportedVersionMessage(buf: []u8, found: c_int) ?[]const u8 {
+    const low: u32 = @intCast(readline_version_min);
+    return std.fmt.bufPrint(buf, "bash_history_autocomplete: shell readline is 0x{x:0>4}, but this plugin needs readline {d}.{d} or newer (0x{x:0>4})\n", .{ @as(u32, @bitCast(found)), low >> 8, low & 0xff, low }) catch null;
+}
+
 /// Names the readline version the shell exports, so a failed `enable -f` says which readline the plugin cannot work with.
 fn reportUnsupportedVersion(found: c_int) void {
-    var buf: [128]u8 = undefined;
-    const low: u32 = @intCast(readline_version_min);
-    const line = std.fmt.bufPrint(&buf, "bash_history_autocomplete: shell readline is 0x{x:0>4}, but this plugin needs readline {d}.{d} or newer (0x{x:0>4})\n", .{ @as(u32, @bitCast(found)), low >> 8, low & 0xff, low }) catch return;
-    writeStderr(line);
+    var buf: [unsupported_version_buf_bytes]u8 = undefined;
+    if (unsupportedVersionMessage(&buf, found)) |line| writeStderr(line);
 }
 
 /// Gives a resolved address the type readline declares for it; a `Raw` field holds only an address that resolved, so the cast needs no check of its own.
@@ -3664,6 +3671,21 @@ test "a shell whose readline is older than 8.2 fails the load and 8.2 or newer l
         try std.testing.expect(fake_prep_slot == &ourPrep);
         try std.testing.expect(fake_deprep_slot == &ourDeprep);
     }
+}
+
+test "the load refusal line names the readline version found and the 8.2 floor" {
+    var buf: [unsupported_version_buf_bytes]u8 = undefined;
+
+    // The line names the version readline exports in hex and the floor in both forms, ending in a newline, and the production buffer holds the widest version a `c_int` can carry.
+    try std.testing.expectEqualStrings("bash_history_autocomplete: shell readline is 0x0801, but this plugin needs readline 8.2 or newer (0x0802)\n", unsupportedVersionMessage(&buf, 0x0801).?);
+    try std.testing.expectEqualStrings("bash_history_autocomplete: shell readline is 0x0603, but this plugin needs readline 8.2 or newer (0x0802)\n", unsupportedVersionMessage(&buf, 0x0603).?);
+    try std.testing.expectEqualStrings("bash_history_autocomplete: shell readline is 0xffffffff, but this plugin needs readline 8.2 or newer (0x0802)\n", unsupportedVersionMessage(&buf, -1).?);
+
+    // A buffer exactly the line's length holds it whole, and one byte less produces nothing, so a short buffer writes no truncated diagnostic.
+    const line = unsupportedVersionMessage(&buf, 0x0801).?;
+    var exact: [unsupported_version_buf_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(line, unsupportedVersionMessage(exact[0..line.len], 0x0801).?);
+    try std.testing.expect(unsupportedVersionMessage(exact[0 .. line.len - 1], 0x0801) == null);
 }
 
 /// Stands in for the command a key runs before the plugin binds its widget over it.

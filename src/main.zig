@@ -819,7 +819,8 @@ fn selectedIndex(matches: []const Match, sel: usize) ?usize {
 const InteractiveError = error{ NoTerminal, ReadFailed, WriteFailed, OutOfMemory };
 
 /// Draws the results box on `/dev/tty` and reads keys from it until a key ends the pick.
-fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) InteractiveError!wire.Reply {
+/// The query list starts holding `initial_query`, so the first frame already shows the query and the match list computed from it with the first row selected; Backspace, arrows, Enter, Delete, Esc and Ctrl-C behave as before.
+fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry, initial_query: []const u8) InteractiveError!wire.Reply {
     const tty = posix.openat(posix.AT.FDCWD, "/dev/tty", .{ .ACCMODE = .RDWR }, 0) catch return error.NoTerminal;
     const orig = posix.tcgetattr(tty) catch {
         _ = posix.system.close(tty);
@@ -854,6 +855,7 @@ fn runInteractive(gpa: std.mem.Allocator, entries: []const Entry) InteractiveErr
 
     var query = std.ArrayList(u8).empty;
     defer query.deinit(gpa);
+    try query.appendSlice(gpa, initial_query);
     var matches = std.ArrayList(Match).empty;
     defer matches.deinit(gpa);
     var sel: usize = 0;
@@ -947,8 +949,54 @@ fn readInput(gpa: std.mem.Allocator) InputError![]u8 {
     return readAllBounded(gpa, posix.STDIN_FILENO, wire.max_input_bytes);
 }
 
-pub fn main() !void {
+/// Returns the one optional positional argument from `args`, which are the process arguments without `argv[0]`: no argument yields `""`, one yields that argument, and more is `error.TooManyArguments`; `main` holds the usage path.
+fn queryArgument(args: []const []const u8) error{TooManyArguments}![]const u8 {
+    return switch (args.len) {
+        0 => "",
+        1 => args[0],
+        else => error.TooManyArguments,
+    };
+}
+
+/// Turns the prompt line from the plugin's `wholeLine` into the query the picker starts with: every byte the picker's own keyboard can produce is kept (0x20..=0x7e, and 0x80..=0xff verbatim); each ASCII whitespace byte other than space (tab, LF, VT, FF, CR) becomes a space, so a multi-line prompt line stays one word list; every other byte below 0x20 plus 0x7f is dropped, because no keystroke produces it; trailing spaces are kept, not trimmed, because the query is what the user typed, Backspace deletes one as usual, and matching already ignores empty words. The normalized query holds only bytes a typed query holds, so the render path's `sanitize` needs no change.
+fn initialQuery(gpa: std.mem.Allocator, line: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(gpa);
+    for (line) |c| {
+        if (c < 0x20 or c == 0x7f) {
+            if (std.ascii.isWhitespace(c)) try out.append(gpa, ' ');
+        } else {
+            try out.append(gpa, c);
+        }
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// `bash-fuzzy-history-search [QUERY]` takes zero or one positional argument, where an absent or empty argument means an empty query and more than one argument is a usage error; the argument is the prompt line as the plugin read it, and `initialQuery` turns it into a query the keyboard could have typed.
+/// Exits 0 when a reply was written and 1 when none was.
+pub fn main(init: std.process.Init.Minimal) !void {
     const gpa = std.heap.smp_allocator;
+
+    var arg_buf: [2][]const u8 = undefined;
+    var arg_count: usize = 0;
+    var arg_it = init.args.iterate();
+    _ = arg_it.skip();
+    while (arg_it.next()) |arg| {
+        if (arg_count == arg_buf.len) break;
+        arg_buf[arg_count] = arg;
+        arg_count += 1;
+    }
+    const query = queryArgument(arg_buf[0..arg_count]) catch |err| switch (err) {
+        error.TooManyArguments => {
+            writeAll(posix.STDERR_FILENO, "bash-fuzzy-history-search: usage: bash-fuzzy-history-search [QUERY]\n") catch {};
+            std.process.exit(1);
+        },
+    };
+    const initial_query = initialQuery(gpa, query) catch {
+        writeAll(posix.STDERR_FILENO, "bash-fuzzy-history-search: out of memory\n") catch {};
+        std.process.exit(1);
+    };
+    defer gpa.free(initial_query);
 
     const input = readInput(gpa) catch |err| {
         const msg = switch (err) {
@@ -972,7 +1020,7 @@ pub fn main() !void {
     };
     defer gpa.free(entries);
 
-    const reply = runInteractive(gpa, entries) catch |err| {
+    const reply = runInteractive(gpa, entries, initial_query) catch |err| {
         const msg = switch (err) {
             error.NoTerminal => "bash-fuzzy-history-search: cannot open /dev/tty; run this from a terminal\n",
             error.ReadFailed => "bash-fuzzy-history-search: cannot read the terminal\n",
@@ -1953,4 +2001,83 @@ test "wide characters are measured at two columns so rows stay inside the box" {
     defer gpa.free(rows);
     try std.testing.expectEqual(@as(usize, 2), rows.len);
     try expectRowsFitColumns(gpa, entries, matches, rows, geo.cols, "e");
+}
+
+test "the query argument is the one positional argument and more than one is refused" {
+    // No argument and one argument both yield a query, and two arguments are refused.
+    try std.testing.expectEqualStrings("", try queryArgument(&[_][]const u8{}));
+    const one = [_][]const u8{"git sta"};
+    try std.testing.expectEqualStrings("git sta", try queryArgument(&one));
+    const two = [_][]const u8{ "git", "sta" };
+    try std.testing.expectError(error.TooManyArguments, queryArgument(&two));
+}
+
+test "the initial query keeps typed bytes, turns prompt whitespace into spaces and drops the rest" {
+    const gpa = std.testing.allocator;
+
+    // A multi-line prompt line stays one word list with spaces where its newlines were.
+    const multi = try initialQuery(gpa, "cat <<EOF\nhi\nEOF");
+    defer gpa.free(multi);
+    try std.testing.expectEqualStrings("cat <<EOF hi EOF", multi);
+
+    // A tab and a CR become spaces like the newline.
+    const tab = try initialQuery(gpa, "git\tsta");
+    defer gpa.free(tab);
+    try std.testing.expectEqualStrings("git sta", tab);
+    const cr = try initialQuery(gpa, "git\rsta");
+    defer gpa.free(cr);
+    try std.testing.expectEqualStrings("git sta", cr);
+
+    // 0x01 and 0x7f are not keystrokes the picker can produce, so they are dropped.
+    const controls = try initialQuery(gpa, "a\x01b\x7fc");
+    defer gpa.free(controls);
+    try std.testing.expectEqualStrings("abc", controls);
+
+    // A trailing space survives, because the query is what the user typed.
+    const trailing = try initialQuery(gpa, "git ");
+    defer gpa.free(trailing);
+    try std.testing.expectEqualStrings("git ", trailing);
+
+    // UTF-8 and raw high bytes are kept verbatim.
+    const high = try initialQuery(gpa, "é\xff");
+    defer gpa.free(high);
+    try std.testing.expectEqualStrings("é\xff", high);
+
+    // An empty line and a line of only non-whitespace control bytes both yield an empty query.
+    const empty = try initialQuery(gpa, "");
+    defer gpa.free(empty);
+    try std.testing.expectEqualStrings("", empty);
+    const only_controls = try initialQuery(gpa, "\x01\x02\x7f");
+    defer gpa.free(only_controls);
+    try std.testing.expectEqualStrings("", only_controls);
+}
+
+test "an initial query filters the history and shows on the box's first line" {
+    const gpa = std.testing.allocator;
+    const input = "cat <<EOF\nhi\nEOF\x00cat <<EOF\nhi EO\x00";
+    const entries = try parseEntries(gpa, input);
+    defer gpa.free(entries);
+    const query = try initialQuery(gpa, "cat <<EOF\nhi\nEOF");
+    defer gpa.free(query);
+
+    // The normalized query matches only the entry whose words appear in order.
+    const matches = try computeMatches(gpa, entries, query);
+    defer gpa.free(matches);
+    try std.testing.expectEqual(@as(usize, 1), matches.len);
+    try std.testing.expectEqual(@as(usize, 0), matches[0].index);
+
+    // The box's first line shows the normalized query, not the raw prompt line.
+    const geo = boxGeometry(12, 40);
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(gpa);
+    try renderFrame(gpa, &out, geo, entries, matches, query, 0);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[0mcat <<EOF hi EOF\x1b[0m") != null);
+
+    // One Backspace drops the query's last character, so the search widens from the seeded query.
+    const shortened = query[0..backspaceLen(query)];
+    try std.testing.expectEqualStrings("cat <<EOF hi EO", shortened);
+    const widened = try computeMatches(gpa, entries, shortened);
+    defer gpa.free(widened);
+    try std.testing.expectEqual(@as(usize, 2), widened.len);
+    try std.testing.expectEqual(@as(usize, 1), widened[0].index);
 }

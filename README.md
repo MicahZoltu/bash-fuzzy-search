@@ -4,6 +4,8 @@ A small Ctrl-R history search for bash that replaces bash's built-in Ctrl-R. Typ
 
 Ability to delete history items from Ctrl-R search.
 
+Pressing Ctrl-R with text already on your prompt starts the search with that text.
+
 A small bash plugin for inline auto-complete from history.
 
 ## Build and Install

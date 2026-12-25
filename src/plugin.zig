@@ -1,6 +1,6 @@
 //! The bash-history-autocomplete hint plugin, a bash loadable builtin that draws the rest of the newest matching history line in dim text at the prompt and provides the `pick` subcommand, which reloads the history file, runs `bash-fuzzy-history-search` over a NUL-framed entry stream, and applies its reply inside the shell.
 //!
-//! The contract this file rests on: a load verifies readline's version and the symbols `Raw` resolves, and every other property of bash and readline named below is taken on trust.
+//! The contract this file rests on: a load verifies readline's version and the symbols `Raw` in `src/bash/syms.zig` resolves, and every other property of bash and readline named below is taken on trust.
 //! It assumes Linux on LP64 with glibc 2.34 or newer, where `dlsym` lives in libc and needs no `libdl`, and bash 5.2 or newer with readline 8.2 or newer, whose LP64 C struct layouts it mirrors by hand in `src/bash/abi.zig`; only readline's version is checked at load, and only against the 8.2 lower bound, so the bash-side layouts and readline's internals are assumed and a newer readline loads with its layouts unverified.
 //! It also assumes `HISTTIMEFORMAT` is set, so bash marks each entry's boundary in the history file and a command spanning several lines reloads as one entry.
 //! A load under a readline older than 8.2, as `rl_readline_version` reports it, fails, naming the version it found, and a load also fails, naming the symbol, when the shell exports no address for any symbol in `Raw`: those include the readline history functions `clear_history`, `read_history`, `read_history_range`, `using_history`, `write_history`, `history_truncate_file`, `remove_history`, `free_history_entry`, `history_list`, `where_history` and `history_set_pos`, bash's `get_string_value` and `bind_variable`, and the counters `history_lines_in_file`, `history_lines_read_from_file` and `history_lines_this_session`, so a shell that exports no address for any one of them loses the hint as well. `history_lines_in_file` and `history_lines_this_session` are bash's alone, where libreadline 8.2 exports neither, while `history_lines_read_from_file` lives in readline and libreadline 8.2 exports it: the bash measured here links readline statically (`ldd /bin/bash` lists only libtinfo and libc), so `nm -D /bin/bash` lists all three counters and `RTLD_DEFAULT` resolves its own copies.
@@ -19,24 +19,37 @@
 const std = @import("std");
 const wire = @import("wire.zig");
 const abi = @import("bash/abi.zig");
+const adapters = @import("bash/adapters.zig");
+const ports = @import("bash/ports.zig");
+const symbols = @import("bash/syms.zig");
 const policy = @import("hint/policy.zig");
 const render = @import("hint/render.zig");
 
 const Reply = wire.Reply;
+const Syms = symbols.Syms;
 
-// The plugin's own libc surface, so an auditor reads every libc entry point the plugin calls in one place; the tests reach four more through `std.c` (`chdir`, `dup`, `fmemopen` and `fclose`) and declare `ftell` beside the paint fixture that uses it.
+// The libc entry points this file calls, each declared beside the code calling it; `src/bash/adapters.zig` declares the two the output port writes through, and the tests reach four more through `std.c` (`chdir`, `dup`, `fmemopen` and `fclose`) and declare `ftell` beside the paint fixture that uses it.
 // `writeStderr`, `writeFrames`, `readReply` and `waitChild` read `std.posix.errno`, and the signal guards call `std.posix.sigaction`, `std.posix.sigemptyset` and `std.posix.sigaddset`, the libc calls std mediates so the kernel's `Sigaction` and glibc's `sigset_t` layouts stay std's; all of them consult libc only because `build.zig` links libc, so the plugin's dependence on libc outlives these declarations.
 
 /// `void *dlsym (void *handle, const char *name)`: resolves a readline symbol out of the shell that loaded the plugin, so the library links no readline symbol and every readline address arrives by name at load time.
 extern "c" fn dlsym(handle: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
 
+/// `RTLD_DEFAULT` held in memory, because a port's context is a pointer and this is the one handle the plugin resolves out of.
+const shell_handle: ?*anyopaque = abi.rtld_default;
+
+/// The real `dlsym` over `shell_handle`: the load resolves the symbol table through this port.
+fn dlsymInShell(ctx: *const anyopaque, name: [*:0]const u8) ?*anyopaque {
+    const handle: *const ?*anyopaque = @ptrCast(@alignCast(ctx));
+    return dlsym(handle.*, name);
+}
+
+/// The production symbol-lookup port, which the reset a test starts with puts back in place.
+const real_dlsym: ports.Dlsym = .{ .ctx = @ptrCast(&shell_handle), .f = dlsymInShell };
+
+/// The symbol-lookup port the load resolves through, which a test replaces with a fake that makes one symbol go missing.
+var shell_dlsym: ports.Dlsym = real_dlsym;
+
 extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
-
-/// `size_t fwrite (const void *, size_t, size_t, FILE *)`: writing the hint through readline's own stream keeps it in the same buffered order as readline's redisplay.
-extern "c" fn fwrite(ptr: [*]const u8, size: usize, count: usize, stream: *anyopaque) usize;
-
-/// `int fflush (FILE *)`, so the hint reaches the terminal before readline waits for the next key.
-extern "c" fn fflush(stream: *anyopaque) c_int;
 
 /// `char *getenv (const char *)`, read on every redisplay so the hint follows a `TERM` the shell changed.
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
@@ -82,104 +95,6 @@ extern "c" fn sigprocmask(how: c_int, set: ?*const std.posix.sigset_t, oldset: ?
 
 /// `void _exit (int status)`: ends the forked child without running an allocator's or atexit's cleanup when the exec fails.
 extern "c" fn _exit(status: c_int) noreturn;
-
-/// Every readline, history and bash symbol the plugin uses, named exactly as `dlsym` is asked for it and holding only an address that resolved: `resolveSyms` resolves each field in one inline pass and fails the load naming the first symbol that came back null, so the names, the resolution and the missing-symbol report share one list that cannot fall out of step.
-const Raw = struct {
-    rl_redisplay_function: *anyopaque,
-    rl_prep_term_function: *anyopaque,
-    rl_deprep_term_function: *anyopaque,
-    rl_readline_state: *anyopaque,
-    _rl_last_c_pos: *anyopaque,
-    rl_get_screen_size: *anyopaque,
-    history_list: *anyopaque,
-    history_length: *anyopaque,
-    remove_history: *anyopaque,
-    free_history_entry: *anyopaque,
-    where_history: *anyopaque,
-    history_set_pos: *anyopaque,
-    clear_history: *anyopaque,
-    read_history: *anyopaque,
-    read_history_range: *anyopaque,
-    using_history: *anyopaque,
-    write_history: *anyopaque,
-    history_truncate_file: *anyopaque,
-    get_string_value: *anyopaque,
-    bind_variable: *anyopaque,
-    history_lines_in_file: *anyopaque,
-    history_lines_read_from_file: *anyopaque,
-    history_lines_this_session: *anyopaque,
-    rl_outstream: *anyopaque,
-    rl_line_buffer: *anyopaque,
-    rl_point: *anyopaque,
-    rl_end: *anyopaque,
-    rl_done: *anyopaque,
-    rl_bind_keyseq_in_map: *anyopaque,
-    rl_function_of_keyseq: *anyopaque,
-    rl_insert_text: *anyopaque,
-    rl_forward_char: *anyopaque,
-    rl_end_of_line: *anyopaque,
-    rl_newline: *anyopaque,
-    rl_complete: *anyopaque,
-    rl_last_func: *anyopaque,
-    _rl_keymap: *anyopaque,
-    rl_executing_keyseq: *anyopaque,
-    rl_key_sequence_length: *anyopaque,
-    rl_attempted_completion_function: *anyopaque,
-    _rl_horizontal_scroll_mode: *anyopaque,
-    emacs_standard_keymap: *anyopaque,
-    vi_insertion_keymap: *anyopaque,
-    vi_movement_keymap: *anyopaque,
-    rl_readline_version: *anyopaque,
-};
-
-/// The same symbols once they carry their declared types: a field named after a readline or bash variable points at that variable, so the plugin reads and writes the live value, and a field named after a function holds a callable address. The three keymap fields hold the keymap itself rather than a pointer to it, as `Keymap` describes.
-const Syms = struct {
-    redisplay_function: *abi.VoidFn,
-    prep_term_function: *abi.IntFn,
-    deprep_term_function: *abi.VoidFn,
-    readline_state: *c_ulong,
-    last_c_pos: *c_int,
-    get_screen_size: abi.ScreenSizeFn,
-    history_list: abi.HistoryListFn,
-    history_length: *c_int,
-    remove_history: abi.RemoveHistoryFn,
-    free_history_entry: abi.FreeHistoryEntryFn,
-    where_history: abi.WhereHistoryFn,
-    history_set_pos: abi.HistorySetPosFn,
-    clear_history: abi.ClearHistoryFn,
-    read_history: abi.ReadHistoryFn,
-    read_history_range: abi.ReadHistoryRangeFn,
-    using_history: abi.UsingHistoryFn,
-    write_history: abi.WriteHistoryFn,
-    history_truncate_file: abi.HistoryTruncateFileFn,
-    get_string_value: abi.GetStringValueFn,
-    bind_variable: abi.BindVariableFn,
-    history_lines_in_file: *c_int,
-    history_lines_read_from_file: *c_int,
-    history_lines_this_session: *c_int,
-    outstream: *?*anyopaque,
-    line_buffer: *?[*:0]u8,
-    point: *c_int,
-    end: *c_int,
-    done: *c_int,
-    bind_keyseq_in_map: abi.BindKeyseqFn,
-    function_of_keyseq: abi.FunctionOfKeyseqFn,
-    insert_text: abi.InsertTextFn,
-    forward_char: abi.CommandFn,
-    end_of_line: abi.CommandFn,
-    newline: abi.CommandFn,
-    complete: abi.CommandFn,
-    last_func: *?abi.CommandFn,
-    keymap: *abi.Keymap,
-    executing_keyseq: *?[*]const u8,
-    key_sequence_length: *c_int,
-    attempted_completion_function: *?abi.AttemptedCompletionFn,
-    horizontal_scroll_mode: *c_int,
-    emacs_standard_keymap: abi.Keymap,
-    vi_insertion_keymap: abi.Keymap,
-    vi_movement_keymap: abi.Keymap,
-    readline_version: *c_int,
-};
 
 /// The line of a history entry over the first `limit` bytes of it, or null when no sentinel lies inside those bytes, so a hint never reads further into an entry than the bytes it could draw from and a matcher never reads further than the byte that decides its comparison.
 fn boundedLine(text: [*:0]const u8, limit: usize) ?[:0]const u8 {
@@ -268,89 +183,15 @@ fn writeStderr(bytes: []const u8) void {
 }
 
 /// Writes the one line naming the symbol the shell does not export, so a failed `enable -f` says which readline symbol the plugin could not resolve.
-fn reportMissing(name: []const u8) void {
-    writeStderr("bash_history_autocomplete: missing symbol ");
-    writeStderr(name);
-    writeStderr("\n");
-}
-
-/// The buffer `reportUnsupportedVersion` formats the refusal line into, which holds the longest line `unsupportedVersionMessage` can build: the version found prints as at most eight hex digits and each number of the floor as at most three digits.
-const unsupported_version_buf_bytes: usize = 128;
-
-/// The one diagnostic line for a shell whose `rl_readline_version` is `found`, or null when `buf` cannot hold the whole line, so a buffer too short writes nothing rather than a truncated message.
-fn unsupportedVersionMessage(buf: []u8, found: c_int) ?[]const u8 {
-    const low: u32 = @intCast(abi.readline_version_min);
-    return std.fmt.bufPrint(buf, "bash_history_autocomplete: shell readline is 0x{x:0>4}, but this plugin needs readline {d}.{d} or newer (0x{x:0>4})\n", .{ @as(u32, @bitCast(found)), low >> 8, low & 0xff, low }) catch null;
+fn reportMissing(symbol: []const u8) void {
+    var buf: [symbols.missing_symbol_buf_bytes]u8 = undefined;
+    if (symbols.missingSymbolMessage(&buf, symbol)) |line| writeStderr(line);
 }
 
 /// Names the readline version the shell exports, so a failed `enable -f` says which readline the plugin cannot work with.
 fn reportUnsupportedVersion(found: c_int) void {
-    var buf: [unsupported_version_buf_bytes]u8 = undefined;
-    if (unsupportedVersionMessage(&buf, found)) |line| writeStderr(line);
-}
-
-/// Gives a resolved address the type readline declares for it; a `Raw` field holds only an address that resolved, so the cast needs no check of its own.
-fn resolved(comptime T: type, address: *anyopaque) T {
-    return @ptrCast(@alignCast(address));
-}
-
-/// Resolves every readline, history and bash symbol the plugin uses. A missing symbol is named on stderr and returns null, so the load fails before the plugin has changed any readline state.
-fn resolveSyms() ?Syms {
-    var raw: Raw = undefined;
-    inline for (@typeInfo(Raw).@"struct".field_names) |name| {
-        @field(raw, name) = dlsym(abi.rtld_default, name.ptr) orelse {
-            reportMissing(name);
-            return null;
-        };
-    }
-
-    return .{
-        .redisplay_function = resolved(*abi.VoidFn, raw.rl_redisplay_function),
-        .prep_term_function = resolved(*abi.IntFn, raw.rl_prep_term_function),
-        .deprep_term_function = resolved(*abi.VoidFn, raw.rl_deprep_term_function),
-        .readline_state = resolved(*c_ulong, raw.rl_readline_state),
-        .last_c_pos = resolved(*c_int, raw._rl_last_c_pos),
-        .get_screen_size = resolved(abi.ScreenSizeFn, raw.rl_get_screen_size),
-        .history_list = resolved(abi.HistoryListFn, raw.history_list),
-        .history_length = resolved(*c_int, raw.history_length),
-        .remove_history = resolved(abi.RemoveHistoryFn, raw.remove_history),
-        .free_history_entry = resolved(abi.FreeHistoryEntryFn, raw.free_history_entry),
-        .where_history = resolved(abi.WhereHistoryFn, raw.where_history),
-        .history_set_pos = resolved(abi.HistorySetPosFn, raw.history_set_pos),
-        .clear_history = resolved(abi.ClearHistoryFn, raw.clear_history),
-        .read_history = resolved(abi.ReadHistoryFn, raw.read_history),
-        .read_history_range = resolved(abi.ReadHistoryRangeFn, raw.read_history_range),
-        .using_history = resolved(abi.UsingHistoryFn, raw.using_history),
-        .write_history = resolved(abi.WriteHistoryFn, raw.write_history),
-        .history_truncate_file = resolved(abi.HistoryTruncateFileFn, raw.history_truncate_file),
-        .get_string_value = resolved(abi.GetStringValueFn, raw.get_string_value),
-        .bind_variable = resolved(abi.BindVariableFn, raw.bind_variable),
-        .history_lines_in_file = resolved(*c_int, raw.history_lines_in_file),
-        .history_lines_read_from_file = resolved(*c_int, raw.history_lines_read_from_file),
-        .history_lines_this_session = resolved(*c_int, raw.history_lines_this_session),
-        .outstream = resolved(*?*anyopaque, raw.rl_outstream),
-        .line_buffer = resolved(*?[*:0]u8, raw.rl_line_buffer),
-        .point = resolved(*c_int, raw.rl_point),
-        .end = resolved(*c_int, raw.rl_end),
-        .done = resolved(*c_int, raw.rl_done),
-        .bind_keyseq_in_map = resolved(abi.BindKeyseqFn, raw.rl_bind_keyseq_in_map),
-        .function_of_keyseq = resolved(abi.FunctionOfKeyseqFn, raw.rl_function_of_keyseq),
-        .insert_text = resolved(abi.InsertTextFn, raw.rl_insert_text),
-        .forward_char = resolved(abi.CommandFn, raw.rl_forward_char),
-        .end_of_line = resolved(abi.CommandFn, raw.rl_end_of_line),
-        .newline = resolved(abi.CommandFn, raw.rl_newline),
-        .complete = resolved(abi.CommandFn, raw.rl_complete),
-        .last_func = resolved(*?abi.CommandFn, raw.rl_last_func),
-        .keymap = resolved(*abi.Keymap, raw._rl_keymap),
-        .executing_keyseq = resolved(*?[*]const u8, raw.rl_executing_keyseq),
-        .key_sequence_length = resolved(*c_int, raw.rl_key_sequence_length),
-        .attempted_completion_function = resolved(*?abi.AttemptedCompletionFn, raw.rl_attempted_completion_function),
-        .horizontal_scroll_mode = resolved(*c_int, raw._rl_horizontal_scroll_mode),
-        .emacs_standard_keymap = resolved(abi.Keymap, raw.emacs_standard_keymap),
-        .vi_insertion_keymap = resolved(abi.Keymap, raw.vi_insertion_keymap),
-        .vi_movement_keymap = resolved(abi.Keymap, raw.vi_movement_keymap),
-        .readline_version = resolved(*c_int, raw.rl_readline_version),
-    };
+    var buf: [symbols.unsupported_version_buf_bytes]u8 = undefined;
+    if (symbols.unsupportedVersionMessage(&buf, found)) |line| writeStderr(line);
 }
 
 /// Whether the terminal is the one readline offers no cursor control for; an unset `TERM` counts as dumb, since nothing is known about what the escape sequences would do there.
@@ -985,15 +826,6 @@ fn historyGhost(s: *const Syms, line: []const u8) ?[:0]const u8 {
     return findHistoryGhost(line, historyEntries(list, s.history_length.*));
 }
 
-/// Writes `bytes` to readline's own output stream and flushes it. Nothing is written when readline has no stream.
-/// The `fwrite` and `fflush` results are deliberately dropped, unlike `writeStderr`'s retry loop: a short write or a failed flush in the redisplay path has nothing to report to and nothing to retry, and readline repaints the row on the next line event regardless.
-fn writeOut(s: *const Syms, bytes: []const u8) void {
-    if (bytes.len == 0) return;
-    const stream = s.outstream.* orelse return;
-    _ = fwrite(bytes.ptr, 1, bytes.len, stream);
-    _ = fflush(stream);
-}
-
 /// Zeroes the buffer the last hint was drawn into; `std.crypto.secureZero` zeroes through a `volatile` slice, so no later redisplay can optimise the clear away.
 fn clearGhostBuf() void {
     std.crypto.secureZero(u8, &ghost_buf);
@@ -1004,7 +836,7 @@ fn eraseGhost(s: *const Syms) void {
     if (!ghost_painted or prep_depth != 1) return;
     ghost_painted = false;
     clearGhostBuf();
-    writeOut(s, render.seq_erase);
+    adapters.out(s, render.seq_erase);
 }
 
 /// Paints the hint when the guards allow one, history has a match and the columns left on the row can hold part of it; the columns are counted from `_rl_last_c_pos`, the column readline has just left the cursor in.
@@ -1012,14 +844,12 @@ fn drawGhost(s: *const Syms, term_dumb: bool) void {
     const line = currentLine(s) orelse return;
     if (!policy.ghostAllowed(guards(s, line, term_dumb, prep_depth))) return;
     const suffix = historyGhost(s, line) orelse return;
-    var rows: c_int = 0;
-    var cols: c_int = 0;
-    s.get_screen_size(&rows, &cols);
+    const cols = adapters.screenColumns(s);
     const room = @as(i64, cols) - @as(i64, @max(s.last_c_pos.*, 0)) - 1;
     if (room <= 0) return;
     const seq = render.seqGhost(&ghost_buf, suffix, @intCast(room));
     if (seq.len == 0) return;
-    writeOut(s, seq);
+    adapters.out(s, seq);
     ghost_painted = true;
 }
 
@@ -1309,10 +1139,18 @@ export var bash_history_autocomplete_struct: abi.Builtin = .{
 /// Bash calls this after `dlopen`; a non-zero return means the builtin is ready to use, and zero makes `enable` report a load failure. A shell whose readline is older than 8.2 fails the load, naming the version it found, before the plugin has touched any readline state; otherwise the wrappers go in once, and the redisplay hook and the widget bindings are installed at the next prompt readline preps, so a second load finds them already in place.
 export fn bash_history_autocomplete_builtin_load(name: [*:0]u8) c_int {
     _ = name;
-    if (syms == null) syms = resolveSyms() orelse return 0;
+    if (syms == null) {
+        switch (symbols.resolveSyms(shell_dlsym)) {
+            .ok => |table| syms = table,
+            .missing => |symbol| {
+                reportMissing(symbol);
+                return 0;
+            },
+        }
+    }
     const s = if (syms) |*v| v else return 0;
     const version = s.readline_version.*;
-    if (version < abi.readline_version_min) {
+    if (!symbols.versionSupported(version)) {
         reportUnsupportedVersion(version);
         syms = null;
         return 0;
@@ -3546,19 +3384,19 @@ fn fakeGetScreenSize(rows: *c_int, cols: *c_int) callconv(.c) void {
     cols.* = fake_cols;
 }
 
-/// `long ftell (FILE *)`: the paint test's in-memory stream reports how many bytes `writeOut` has written to it.
+/// `long ftell (FILE *)`: the paint test's in-memory stream reports how many bytes `adapters.out` has written to it.
 extern "c" fn ftell(stream: *anyopaque) c_long;
 
-/// The bytes the paint test's stream holds: `writeOut` goes through `fwrite`, so the fixture needs a real `FILE *`, and `fmemopen` keeps what it writes in memory instead of in a file the test would have to create somewhere writable.
+/// The bytes the paint test's stream holds: the port writes through `fwrite`, so the fixture needs a real `FILE *`, and `fmemopen` keeps what it writes in memory instead of in a file the test would have to create somewhere writable.
 var fake_out_buf: [ghost_buf.len + render.seq_erase.len]u8 = undefined;
 
 /// The in-memory stream the paint test opens as the shell's `stdout`, which is what `rl_outstream` holds.
 var fake_out_stream: ?*std.c.FILE = null;
 
-/// How far into that buffer the test has already looked, so each drain hands back only what `writeOut` wrote since the last one.
+/// How far into that buffer the test has already looked, so each drain hands back only what the port wrote since the last one.
 var fake_out_drained: usize = 0;
 
-/// The bytes `writeOut` has written to the fake stream since the last drain; `writeOut` flushes after every write, so the buffer and the stream's position agree and readline's buffering cannot hide a write.
+/// The bytes the port has written to the fake stream since the last drain; it flushes after every write, so the buffer and the stream's position agree and readline's buffering cannot hide a write.
 fn fakeOutDrain(buf: []u8) []const u8 {
     const stream = fake_out_stream orelse return buf[0..0];
     const written = std.math.cast(usize, ftell(stream)) orelse return buf[0..0];
@@ -3706,8 +3544,13 @@ test "a process that exports no readline symbol fails the load instead of half-l
     resetHookState();
     var name = "bash_history_autocomplete".*;
 
+    // The last name the table asks the shell for is the one that goes missing, so the pass resolves every other symbol before it gives up.
+    var fake: FakeDlsym = .{ .missing = "rl_readline_version" };
+    shell_dlsym = .{ .ctx = @ptrCast(&fake), .f = fakeDlsym };
+
     try std.testing.expectEqual(@as(c_int, 0), bash_history_autocomplete_builtin_load(&name));
     try std.testing.expect(syms == null);
+    try std.testing.expect(!term_hooked);
 }
 
 test "a shell whose readline is older than 8.2 fails the load and 8.2 or newer loads and installs the wrappers" {
@@ -3742,19 +3585,18 @@ test "a shell whose readline is older than 8.2 fails the load and 8.2 or newer l
     }
 }
 
-test "the load refusal line names the readline version found and the 8.2 floor" {
-    var buf: [unsupported_version_buf_bytes]u8 = undefined;
+/// Stands in for the shell's exported symbol table: every name resolves to the same address except `missing`, which resolves to nothing.
+const FakeDlsym = struct {
+    missing: [*:0]const u8,
+};
 
-    // The line names the version readline exports in hex and the floor in both forms, ending in a newline, and the production buffer holds the widest version a `c_int` can carry.
-    try std.testing.expectEqualStrings("bash_history_autocomplete: shell readline is 0x0801, but this plugin needs readline 8.2 or newer (0x0802)\n", unsupportedVersionMessage(&buf, 0x0801).?);
-    try std.testing.expectEqualStrings("bash_history_autocomplete: shell readline is 0x0603, but this plugin needs readline 8.2 or newer (0x0802)\n", unsupportedVersionMessage(&buf, 0x0603).?);
-    try std.testing.expectEqualStrings("bash_history_autocomplete: shell readline is 0xffffffff, but this plugin needs readline 8.2 or newer (0x0802)\n", unsupportedVersionMessage(&buf, -1).?);
+/// A cell whose address every other symbol resolves to; the load casts a resolved address and never dereferences one before the version gate.
+var fake_symbol_cell: u64 = 0;
 
-    // A buffer exactly the line's length holds it whole, and one byte less produces nothing, so a short buffer writes no truncated diagnostic.
-    const line = unsupportedVersionMessage(&buf, 0x0801).?;
-    var exact: [unsupported_version_buf_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings(line, unsupportedVersionMessage(exact[0..line.len], 0x0801).?);
-    try std.testing.expect(unsupportedVersionMessage(exact[0 .. line.len - 1], 0x0801) == null);
+fn fakeDlsym(ctx: *const anyopaque, name: [*:0]const u8) ?*anyopaque {
+    const fake: *const FakeDlsym = @ptrCast(@alignCast(ctx));
+    if (std.mem.eql(u8, std.mem.span(name), std.mem.span(fake.missing))) return null;
+    return @ptrCast(&fake_symbol_cell);
 }
 
 /// Stands in for the command a key runs before the plugin binds its widget over it.
@@ -3914,6 +3756,7 @@ fn fakeHookedSyms() Syms {
 /// Puts the plugin's hook state and the fake readline slots back to what a freshly loaded plugin finds, and forgets the resolved symbols, so no test inherits the last one's hooks, depth or bindings.
 fn resetHookState() void {
     syms = null;
+    shell_dlsym = real_dlsym;
     prep_depth = 0;
     term_hooked = false;
     original_prep = null;

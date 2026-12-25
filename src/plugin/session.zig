@@ -11,6 +11,9 @@ const store = @import("../history/store.zig");
 
 const Syms = symbols.Syms;
 
+const fake_history = @import("../testing/fake_history.zig");
+const fake_readline = @import("../testing/fake_readline.zig");
+
 /// `char *getenv (const char *)`, read on every redisplay so the hint follows a `TERM` the shell changed.
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 
@@ -27,19 +30,19 @@ pub const EntryPoints = struct {
 };
 
 /// What a widget did with its key: `accepted` is true when the hint on the row went into the line and `status` is what that insert returned, and false when no hint was on the row, where `status` is what the fallback command returned.
-pub const Outcome = struct {
+const Outcome = struct {
     accepted: bool,
     status: c_int,
 };
 
 /// The rows of `bindings`, which sizes `saved_bindings` here and the fake keymap a test fills with the same key sequences.
-pub const binding_count = 7;
+const binding_count = 7;
 
 /// The buffer one redisplay builds its escape sequence in: the longest suffix a hint draws between the opening and closing sequences.
-pub const ghost_buf_bytes = policy.ghost_max_bytes + render.ghost_open.len + render.ghost_close.len;
+const ghost_buf_bytes = policy.ghost_max_bytes + render.ghost_open.len + render.ghost_close.len;
 
 /// The key sequences the widgets go on. Every sequence keeps the command it held before the plugin took it over while no hint is on the row, so binding them adds nothing but the accept.
-pub fn bindings(e: EntryPoints) [binding_count]policy.Binding {
+fn bindings(e: EntryPoints) [binding_count]policy.Binding {
     return .{
         .{ .keyseq = "\x1b[C", .widget = e.accept_forward_char, .default = .forward_char }, // Right arrow.
         .{ .keyseq = "\x1bOC", .widget = e.accept_forward_char, .default = .forward_char }, // Right arrow in application cursor mode.
@@ -52,7 +55,7 @@ pub fn bindings(e: EntryPoints) [binding_count]policy.Binding {
 }
 
 /// The emacs map for the default editing mode and vi's insertion map, so a vi-mode line accepts a hint the same way.
-pub fn bindingMaps(s: *const Syms) [policy.keymap_count]abi.Keymap {
+fn bindingMaps(s: *const Syms) [policy.keymap_count]abi.Keymap {
     return .{ s.emacs_standard_keymap, s.vi_insertion_keymap };
 }
 
@@ -166,7 +169,7 @@ pub const Session = struct {
 
     /// Accepts the hint on the row: the dim text comes off the row, the rest of the matched history entry goes into the line at the point, and the point ends at the end of the line, which is the whole entry because a hint is only drawn at the end of the line.
     /// With no hint on the row `fallback` runs, so the key keeps the command it held before the plugin took it over.
-    pub fn acceptOr(self: *Session, s: *const Syms, fallback: abi.CommandFn, count: c_int, key: c_int, term_dumb: bool) Outcome {
+    fn acceptOr(self: *Session, s: *const Syms, fallback: abi.CommandFn, count: c_int, key: c_int, term_dumb: bool) Outcome {
         const suffix = self.visibleGhost(s, term_dumb) orelse return .{ .accepted = false, .status = fallback(count, key) };
         self.eraseGhost(s);
         const status = s.insert_text(suffix);
@@ -175,7 +178,7 @@ pub const Session = struct {
     }
 
     /// Erases the hint the previous redisplay painted, from the cursor that `ghost_close` left at the start of the hint text to the end of the row, and clears the buffer the hint was drawn into. A nested readline session never owns the row the hint was painted on, so it leaves the record for the outermost session.
-    pub fn eraseGhost(self: *Session, s: *const Syms) void {
+    fn eraseGhost(self: *Session, s: *const Syms) void {
         if (!self.ghost_painted or self.prep_depth != 1) return;
         self.ghost_painted = false;
         self.clearGhostBuf();
@@ -183,7 +186,7 @@ pub const Session = struct {
     }
 
     /// Paints the hint when the guards allow one, history has a match and the columns left on the row can hold part of it; the columns are counted from `_rl_last_c_pos`, the column readline has just left the cursor in.
-    pub fn drawGhost(self: *Session, s: *const Syms, term_dumb: bool) void {
+    fn drawGhost(self: *Session, s: *const Syms, term_dumb: bool) void {
         const line = currentLine(s) orelse return;
         if (!policy.ghostAllowed(guards(s, line, term_dumb, self.prep_depth))) return;
         const suffix = historyGhost(s, line) orelse return;
@@ -197,12 +200,12 @@ pub const Session = struct {
     }
 
     /// Zeroes the buffer the last hint was drawn into; `std.crypto.secureZero` zeroes through a `volatile` slice, so no later redisplay can optimise the clear away.
-    pub fn clearGhostBuf(self: *Session) void {
+    fn clearGhostBuf(self: *Session) void {
         std.crypto.secureZero(u8, &self.ghost_buf);
     }
 
     /// A binding the plugin already holds is left alone, so a prep that repeats cannot record the plugin's own widget as its predecessor.
-    pub fn installKeyBindings(self: *Session, s: *const Syms) void {
+    fn installKeyBindings(self: *Session, s: *const Syms) void {
         for (bindingMaps(s), 0..) |map, map_index| {
             for (bindings(self.entry_points), 0..) |binding, i| {
                 if (self.saved_bindings[map_index][i] != null) continue;
@@ -213,7 +216,7 @@ pub const Session = struct {
 
     /// Puts back the command the plugin displaced for a key it still holds, and leaves alone a key that holds some other command now, such as a `bind` of the user's made while the plugin held the key.
     /// The record of what the plugin displaced is cleared either way, so the next prompt binds the widget over the key again and records the command the key holds then, the user's included, as the command the widget runs while no hint is on the row.
-    pub fn restoreKeyBindings(self: *Session, s: *const Syms) void {
+    fn restoreKeyBindings(self: *Session, s: *const Syms) void {
         for (bindingMaps(s), 0..) |map, map_index| {
             for (bindings(self.entry_points), 0..) |binding, i| {
                 const previous = self.saved_bindings[map_index][i] orelse continue;
@@ -333,7 +336,7 @@ fn terminalDumb() bool {
 }
 
 /// The text left of the point, read straight out of `rl_line_buffer`; null when readline reports a point outside the line, which no redisplay should, but the hook does not rely on it.
-pub fn currentLine(s: *const Syms) ?[]const u8 {
+fn currentLine(s: *const Syms) ?[]const u8 {
     const point = s.point.*;
     const end = s.end.*;
     if (point <= 0 or end < point) return null;
@@ -350,7 +353,7 @@ fn executingKeyseq(s: *const Syms) ?[]const u8 {
 }
 
 /// Copies the live readline state into the plain guard value `ghostAllowed` decides on. `term_dumb` and `depth` arrive from the caller, so the only state the function reads is the `Syms` it is given and a test can call it without touching the plugin's own state.
-pub fn guards(s: *const Syms, line: []const u8, term_dumb: bool, depth: usize) policy.Guards {
+fn guards(s: *const Syms, line: []const u8, term_dumb: bool, depth: usize) policy.Guards {
     const state = s.readline_state.*;
     const point = s.point.*;
     const end = s.end.*;
@@ -496,4 +499,506 @@ test "a history entry is read no further than the bytes a hint can draw from" {
     var plain = abi.HistEntry{ .line = &plain_text, .timestamp = null, .data = null };
     const non_printable_newest = [_]?*abi.HistEntry{ &plain, &wide };
     try std.testing.expectEqualStrings("w", findHistoryGhost("echo ", &non_printable_newest).?);
+}
+
+/// The `callconv(.c)` entry points a test session holds. Each has an address of its own, so a hook slot, a key binding and `rl_last_func` can be compared against the one the session installed, and none of them runs: a test drives the session's methods directly.
+const test_entry_points: EntryPoints = .{
+    .prep = &testPrep,
+    .deprep = &testDeprep,
+    .redisplay = &testRedisplay,
+    .attempted_completion = &testAttemptedCompletion,
+    .accept_forward_char = &testAcceptForwardChar,
+    .accept_end_of_line = &testAcceptEndOfLine,
+    .accept_complete = &testAcceptComplete,
+    .submit_line = &testSubmitLine,
+};
+
+fn testPrep(meta_flag: c_int) callconv(.c) void {
+    _ = meta_flag;
+}
+
+fn testDeprep() callconv(.c) void {}
+
+fn testRedisplay() callconv(.c) void {}
+
+fn testAttemptedCompletion(text: [*:0]const u8, start: c_int, end: c_int) callconv(.c) ?*anyopaque {
+    _ = text;
+    _ = start;
+    _ = end;
+    return null;
+}
+
+fn testAcceptForwardChar(count: c_int, key: c_int) callconv(.c) c_int {
+    _ = count;
+    _ = key;
+    return 0;
+}
+
+fn testAcceptEndOfLine(count: c_int, key: c_int) callconv(.c) c_int {
+    _ = count;
+    _ = key;
+    return 0;
+}
+
+fn testAcceptComplete(count: c_int, key: c_int) callconv(.c) c_int {
+    _ = count;
+    _ = key;
+    return 0;
+}
+
+fn testSubmitLine(count: c_int, key: c_int) callconv(.c) c_int {
+    _ = count;
+    _ = key;
+    return 0;
+}
+
+/// Fills the fake keymap with every key sequence the plugin binds, in both keymaps it binds them into, each holding the command readline has before the plugin takes the key over.
+fn fillKeys(r: *fake_readline.FakeReadline, s: *const Syms, e: EntryPoints) void {
+    const maps = bindingMaps(s);
+    const rows = bindings(e);
+    r.fillKeys(&maps, &rows);
+}
+
+test "the typed text stops at the point and nowhere past the end of the line" {
+    var r: fake_readline.FakeReadline = .{};
+    var s = r.syms();
+    r.setLine("ls -la");
+    r.point = 4;
+
+    try std.testing.expectEqualStrings("ls -", currentLine(&s).?);
+
+    r.point = 6;
+    try std.testing.expectEqualStrings("ls -la", currentLine(&s).?);
+
+    r.point = 0;
+    try std.testing.expect(currentLine(&s) == null);
+
+    r.point = 7;
+    try std.testing.expect(currentLine(&s) == null);
+    r.point = 4;
+    r.end = 3;
+    try std.testing.expect(currentLine(&s) == null);
+    r.end = 6;
+
+    r.line_buffer = null;
+    try std.testing.expect(currentLine(&s) == null);
+}
+
+test "the guard table reads the readline state bits it is given" {
+    var r: fake_readline.FakeReadline = .{ .point = 4, .end = 4 };
+    var s = r.syms();
+
+    const idle = guards(&s, "git c", false, 1);
+    try std.testing.expectEqual(@as(usize, 1), idle.prep_depth);
+    try std.testing.expect(!idle.done);
+    try std.testing.expectEqual(@as(usize, 4), idle.point);
+    try std.testing.expectEqual(@as(usize, 4), idle.end);
+    try std.testing.expect(idle.line_printable);
+    try std.testing.expect(!idle.horizontal_scroll);
+    try std.testing.expect(!idle.vi_movement_keymap);
+    try std.testing.expect(!idle.searching);
+    try std.testing.expect(!idle.completing);
+    try std.testing.expect(!idle.in_signal_handler);
+    try std.testing.expect(!idle.char_search);
+    try std.testing.expect(!idle.numeric_arg);
+    try std.testing.expect(!idle.vi_motion);
+    try std.testing.expect(!idle.term_dumb);
+    try std.testing.expect(guards(&s, "git c", true, 1).term_dumb);
+    try std.testing.expect(!guards(&s, "git \x7f", false, 1).line_printable);
+
+    r.state = abi.rl_state_isearch;
+    try std.testing.expect(guards(&s, "git c", false, 1).searching);
+    r.state = abi.rl_state_nsearch;
+    try std.testing.expect(guards(&s, "git c", false, 1).searching);
+    r.state = abi.rl_state_search;
+    try std.testing.expect(guards(&s, "git c", false, 1).searching);
+    r.state = abi.rl_state_numericarg;
+    try std.testing.expect(guards(&s, "git c", false, 1).numeric_arg);
+    r.state = abi.rl_state_completing;
+    const completing = guards(&s, "git c", false, 1);
+    try std.testing.expect(completing.completing);
+    try std.testing.expect(!completing.searching);
+    r.state = abi.rl_state_sighandler;
+    try std.testing.expect(guards(&s, "git c", false, 1).in_signal_handler);
+    r.state = abi.rl_state_vimotion;
+    try std.testing.expect(guards(&s, "git c", false, 1).vi_motion);
+    r.state = abi.rl_state_charsearch;
+    try std.testing.expect(guards(&s, "git c", false, 1).char_search);
+    r.state = 0;
+
+    r.done = 1;
+    try std.testing.expect(guards(&s, "git c", false, 1).done);
+    r.done = 0;
+
+    r.point = 2;
+    try std.testing.expectEqual(@as(usize, 2), guards(&s, "git c", false, 1).point);
+    r.point = 4;
+
+    r.end = 0;
+    try std.testing.expectEqual(@as(usize, 0), guards(&s, "git c", false, 1).end);
+    r.end = 4;
+
+    r.horizontal_scroll = 1;
+    try std.testing.expect(guards(&s, "git c", false, 1).horizontal_scroll);
+    r.horizontal_scroll = 0;
+
+    r.keymap = fake_readline.vi_movement_map;
+    try std.testing.expect(guards(&s, "git c", false, 1).vi_movement_keymap);
+
+    // The session depth is an argument of the table, not something it reads out of the plugin's own state.
+    try std.testing.expectEqual(@as(usize, 2), guards(&s, "git c", false, 2).prep_depth);
+}
+
+test "a key with a hint inserts the rest of the history line and a key without one runs its own command" {
+    var entry_text = "echo hello world".*;
+    var h: fake_history.FakeHistory = .{};
+    h.setLines(&.{&entry_text});
+    var r: fake_readline.FakeReadline = .{};
+    var s = r.syms();
+    h.install(&s);
+    r.setLine("echo he");
+    var session: Session = .{ .entry_points = test_entry_points, .syms = s, .prep_depth = 1 };
+
+    // No hint on the row: the key runs readline's own command and the line is left alone.
+    const fellBack = session.acceptOr(&s, &fake_readline.fallback, 1, 'C', false);
+    try std.testing.expect(!fellBack.accepted);
+    try std.testing.expectEqual(@as(c_int, 42), fellBack.status);
+    try std.testing.expectEqual(@as(usize, 1), r.fallback_calls);
+    try std.testing.expectEqual(@as(usize, 0), r.inserted_len);
+
+    // A hint on the row: the line grows by the rest of the history entry, the point ends after it and the hint record is cleared.
+    session.ghost_painted = true;
+    const accepted = session.acceptOr(&s, &fake_readline.fallback, 1, 'C', false);
+    try std.testing.expect(accepted.accepted);
+    try std.testing.expectEqual(@as(c_int, 0), accepted.status);
+    try std.testing.expectEqual(@as(usize, 1), r.fallback_calls);
+    try std.testing.expectEqualStrings("llo world", r.inserted[0..r.inserted_len]);
+    try std.testing.expectEqual(@as(c_int, 16), r.end);
+    try std.testing.expectEqual(@as(c_int, 16), r.point);
+    try std.testing.expect(!session.ghost_painted);
+}
+
+test "the hint is painted dimmed into the columns left on the row and nothing is painted without room" {
+    var entry_text = "echo hello world".*;
+    var h: fake_history.FakeHistory = .{};
+    h.setLines(&.{&entry_text});
+    var r: fake_readline.FakeReadline = .{ .last_c_pos = 7, .screen_rows = 24, .screen_cols = 14 };
+    var s = r.syms();
+    h.install(&s);
+    r.setLine("echo he");
+    try r.openOutStream();
+    defer r.closeOutStream();
+    var session: Session = .{ .entry_points = test_entry_points, .syms = s, .prep_depth = 1 };
+
+    var written: [fake_readline.out_buf_bytes + 16]u8 = undefined;
+
+    // Six columns are left after the cursor column, one short of the right edge: the seven byte suffix is cut to six, and the hint is dimmed between the cursor save and restore.
+    session.drawGhost(&s, false);
+    try std.testing.expect(session.ghost_painted);
+    try std.testing.expectEqualStrings("\x1b7\x1b[2mllo wo\x1b[0m\x1b8", r.drainOut(&written));
+
+    // Erasing the hint takes it off the row, and the whole suffix fits when the row is wide enough.
+    session.eraseGhost(&s);
+    try std.testing.expectEqualStrings("\x1b[K", r.drainOut(&written));
+    r.screen_cols = 80;
+    session.drawGhost(&s, false);
+    try std.testing.expect(session.ghost_painted);
+    try std.testing.expectEqualStrings("\x1b7\x1b[2mllo world\x1b[0m\x1b8", r.drainOut(&written));
+
+    // The last column on the row is left for the cursor, so nothing is drawn there: the previous hint stays on the row and nothing reaches the stream.
+    r.last_c_pos = 79;
+    session.drawGhost(&s, false);
+    try std.testing.expect(session.ghost_painted);
+    try std.testing.expectEqual(@as(usize, 0), r.drainOut(&written).len);
+
+    // A dumb terminal draws nothing either, and the record of the hint on the row stays as it was.
+    r.last_c_pos = 7;
+    session.drawGhost(&s, true);
+    try std.testing.expect(session.ghost_painted);
+    try std.testing.expectEqual(@as(usize, 0), r.drainOut(&written).len);
+}
+
+test "a repeated prep keeps the pointers it saved and two depreps unwind the depth and restore them" {
+    var r: fake_readline.FakeReadline = .{};
+    var s = r.syms();
+    fillKeys(&r, &s, test_entry_points);
+    var session: Session = .{ .entry_points = test_entry_points, .syms = s };
+    session.installTermHooks(&s);
+
+    // The outermost prep displaces the pointers readline had, saves them and binds the widgets.
+    session.prep(0);
+    try std.testing.expectEqual(@as(usize, 1), session.prep_depth);
+    try std.testing.expect(r.redisplay_slot == &testRedisplay);
+    try std.testing.expect(session.saved_redisplay.? == &fake_readline.originalRedisplay);
+    try std.testing.expect(r.completion_slot == &testAttemptedCompletion);
+    try std.testing.expect(session.saved_completion.? == &fake_readline.originalCompletion);
+    for (session.saved_bindings) |row| {
+        for (row) |cell| try std.testing.expect(cell.? == &fake_readline.boundWidget);
+    }
+
+    // A prep that repeats inside the outermost session only counts depth: the saved pointers stay the ones readline had rather than the plugin's own hooks, and the recorded bindings stay readline's commands.
+    session.prep(0);
+    try std.testing.expectEqual(@as(usize, 2), session.prep_depth);
+    try std.testing.expect(session.saved_redisplay.? == &fake_readline.originalRedisplay);
+    try std.testing.expect(r.redisplay_slot == &testRedisplay);
+    try std.testing.expect(session.saved_completion.? == &fake_readline.originalCompletion);
+    try std.testing.expect(r.completion_slot == &testAttemptedCompletion);
+    for (session.saved_bindings) |row| {
+        for (row) |cell| try std.testing.expect(cell.? == &fake_readline.boundWidget);
+    }
+
+    // The inner deprep ends only the nested session: the outermost one is still live, so its hooks stay in place.
+    session.deprep();
+    try std.testing.expectEqual(@as(usize, 1), session.prep_depth);
+    try std.testing.expect(r.redisplay_slot == &testRedisplay);
+    try std.testing.expect(r.completion_slot == &testAttemptedCompletion);
+
+    // The outermost deprep puts every pointer and every binding back and forgets what it saved.
+    session.deprep();
+    try std.testing.expectEqual(@as(usize, 0), session.prep_depth);
+    try std.testing.expect(r.redisplay_slot == &fake_readline.originalRedisplay);
+    try std.testing.expect(r.completion_slot == &fake_readline.originalCompletion);
+    try std.testing.expect(session.saved_redisplay == null);
+    try std.testing.expect(session.saved_completion == null);
+    for (r.keys[0..r.key_count]) |entry| try std.testing.expect(entry.widget == &fake_readline.boundWidget);
+    for (session.saved_bindings) |row| {
+        for (row) |cell| try std.testing.expect(cell == null);
+    }
+}
+
+test "a binding round trip puts the original commands back and leaves a macro or a nested keymap alone" {
+    var r: fake_readline.FakeReadline = .{};
+    var s = r.syms();
+    fillKeys(&r, &s, test_entry_points);
+    var session: Session = .{ .entry_points = test_entry_points, .syms = s };
+
+    // Tab in the emacs map readline holds as a macro and Right arrow in the vi insertion map it holds as another keymap: neither is a command to put back, so the plugin skips both.
+    var macro_binding: ?[*:0]const u8 = null;
+    var keymap_binding: ?[*:0]const u8 = null;
+    for (bindings(test_entry_points)) |binding| {
+        if (std.mem.eql(u8, std.mem.span(binding.keyseq), "\t")) macro_binding = binding.keyseq;
+        if (std.mem.eql(u8, std.mem.span(binding.keyseq), "\x1b[C")) keymap_binding = binding.keyseq;
+    }
+    const macro_keyseq = macro_binding orelse return error.TestExpectedBinding;
+    const keymap_keyseq = keymap_binding orelse return error.TestExpectedBinding;
+    r.keyEntry(macro_keyseq, fake_readline.emacs_map).kind = fake_readline.keymap_ismacr;
+    r.keyEntry(keymap_keyseq, fake_readline.vi_map).kind = fake_readline.keymap_iskmap;
+
+    // The second install stands for a prep that repeats: it leaves the recorded commands where the outermost install put them.
+    session.installKeyBindings(&s);
+    session.installKeyBindings(&s);
+
+    for (bindingMaps(&s), 0..) |map, map_index| {
+        for (bindings(test_entry_points), 0..) |binding, i| {
+            const entry = r.keyEntry(binding.keyseq, map);
+            const skipped = (map == fake_readline.emacs_map and binding.keyseq == macro_keyseq) or (map == fake_readline.vi_map and binding.keyseq == keymap_keyseq);
+            if (skipped) {
+                try std.testing.expect(entry.widget == &fake_readline.boundWidget);
+                try std.testing.expect(session.saved_bindings[map_index][i] == null);
+                continue;
+            }
+            try std.testing.expect(entry.widget == binding.widget);
+            try std.testing.expect(session.saved_bindings[map_index][i].? == &fake_readline.boundWidget);
+        }
+    }
+
+    session.restoreKeyBindings(&s);
+    for (r.keys[0..r.key_count]) |entry| try std.testing.expect(entry.widget == &fake_readline.boundWidget);
+    for (session.saved_bindings) |row| {
+        for (row) |cell| try std.testing.expect(cell == null);
+    }
+}
+
+test "a key with no hint runs the command the plugin displaced over readline's default" {
+    var r: fake_readline.FakeReadline = .{ .executing_keyseq = "\x1b[C", .key_sequence_length = 3 };
+    const s = r.syms();
+    var session: Session = .{ .entry_points = test_entry_points, .syms = s, .prep_depth = 1 };
+
+    // With nothing captured for Right arrow the key runs readline's own command, `boundWidget`, which returns 0.
+    try std.testing.expectEqual(@as(c_int, 0), session.acceptForwardChar(1, 'C'));
+    try std.testing.expectEqual(@as(usize, 0), r.fallback_calls);
+
+    // A command the plugin displaced on Right arrow in the emacs map is the one the key runs instead.
+    session.saved_bindings[0][0] = &fake_readline.fallback;
+    try std.testing.expectEqual(@as(c_int, 42), session.acceptForwardChar(1, 'C'));
+    try std.testing.expectEqual(@as(usize, 1), r.fallback_calls);
+
+    // The matching key in the vi insertion map carries its own displaced command, so a key readline is executing there runs that one rather than the emacs map's.
+    session.saved_bindings[1][0] = &fake_readline.boundWidget;
+    r.keymap = fake_readline.vi_map;
+    try std.testing.expectEqual(@as(c_int, 0), session.acceptForwardChar(1, 'C'));
+    try std.testing.expectEqual(@as(usize, 1), r.fallback_calls);
+
+    session.saved_bindings[1][0] = &fake_readline.fallback;
+    try std.testing.expectEqual(@as(c_int, 42), session.acceptForwardChar(1, 'C'));
+    try std.testing.expectEqual(@as(usize, 2), r.fallback_calls);
+
+    // The alias the plugin captured nothing for keeps readline's own command for that key rather than the command saved for the alias the same widget holds, and the other alias keeps its own saved command.
+    r.keymap = fake_readline.emacs_map;
+    session.saved_bindings[0][0] = &fake_readline.fallback;
+    r.executing_keyseq = "\x1bOC";
+    try std.testing.expectEqual(@as(c_int, 0), session.acceptForwardChar(1, 'C'));
+    try std.testing.expectEqual(@as(usize, 2), r.fallback_calls);
+    r.executing_keyseq = "\x1b[C";
+    try std.testing.expectEqual(@as(c_int, 42), session.acceptForwardChar(1, 'C'));
+    try std.testing.expectEqual(@as(usize, 3), r.fallback_calls);
+
+    // Two aliases that had different commands before the plugin took them each keep their own: End in application cursor mode runs the command the user put there, while `\x1b[F` runs the one it had.
+    session.saved_bindings[0][2] = &fake_readline.boundWidget;
+    session.saved_bindings[0][3] = &fake_readline.fallback;
+    r.executing_keyseq = "\x1b[F";
+    try std.testing.expectEqual(@as(c_int, 0), session.acceptEndOfLine(1, 'F'));
+    try std.testing.expectEqual(@as(usize, 3), r.fallback_calls);
+    r.executing_keyseq = "\x1bOF";
+    try std.testing.expectEqual(@as(c_int, 42), session.acceptEndOfLine(1, 'O'));
+    try std.testing.expectEqual(@as(usize, 4), r.fallback_calls);
+
+    // A key sequence that matches no binding of the plugin, and a length readline reports as zero, both fall through to readline's own command instead of a saved one.
+    r.executing_keyseq = "\x1b[D";
+    try std.testing.expectEqual(@as(c_int, 0), session.acceptEndOfLine(1, 'D'));
+    r.key_sequence_length = 0;
+    r.executing_keyseq = "\x1bOF";
+    try std.testing.expectEqual(@as(c_int, 0), session.acceptEndOfLine(1, 'O'));
+    try std.testing.expectEqual(@as(usize, 4), r.fallback_calls);
+    r.executing_keyseq = null;
+    r.key_sequence_length = 3;
+    try std.testing.expectEqual(@as(c_int, 0), session.acceptEndOfLine(1, 'O'));
+    try std.testing.expectEqual(@as(usize, 4), r.fallback_calls);
+
+    // Enter runs the command its own key displaced as well, so a binding of the user's on either newline sequence survives the plugin.
+    r.executing_keyseq = "\r";
+    r.key_sequence_length = 1;
+    session.saved_bindings[0][5] = &fake_readline.fallback;
+    session.saved_bindings[0][6] = &fake_readline.boundWidget;
+    try std.testing.expectEqual(@as(c_int, 42), session.submitLine(1, 'm'));
+    try std.testing.expectEqual(@as(usize, 5), r.fallback_calls);
+    r.executing_keyseq = "\n";
+    try std.testing.expectEqual(@as(c_int, 0), session.submitLine(1, 'j'));
+    try std.testing.expectEqual(@as(usize, 5), r.fallback_calls);
+}
+
+test "a repeated Tab shows readline the completion command it runs as the last command" {
+    var r: fake_readline.FakeReadline = .{ .executing_keyseq = "\t", .key_sequence_length = 1 };
+    var s = r.syms();
+    s.complete = &fake_readline.menuComplete;
+    var session: Session = .{ .entry_points = test_entry_points, .syms = s, .prep_depth = 1 };
+
+    // The first Tab follows another command, so it stays a first completion attempt and leaves the slot in place for readline itself to record the widget in once the widget returns.
+    r.last_func_slot = &fake_readline.fallback;
+    try std.testing.expectEqual(@as(c_int, 0), session.acceptComplete(1, '\t'));
+    try std.testing.expectEqual(@as(?abi.CommandFn, &fake_readline.fallback), r.last_func_slot);
+
+    // The second Tab follows this same widget running the same completion command, so the plugin puts that command back in the slot before calling it, which is the value readline's completion code compares against.
+    r.last_func_slot = test_entry_points.accept_complete;
+    try std.testing.expectEqual(@as(c_int, 0), session.acceptComplete(1, '\t'));
+    try std.testing.expectEqual(@as(?abi.CommandFn, &fake_readline.menuComplete), r.last_func_slot);
+
+    // A Tab after any other command is a first attempt again, even though the Tab before that one was this widget.
+    r.last_func_slot = &fake_readline.fallback;
+    try std.testing.expectEqual(@as(c_int, 0), session.acceptComplete(1, '\t'));
+    try std.testing.expectEqual(@as(?abi.CommandFn, &fake_readline.fallback), r.last_func_slot);
+
+    // A Tab whose predecessor ran a different command does not repeat it: the plugin compares the command it is about to run, so a fallback that changed between two Tabs starts a first attempt.
+    session.last_tab_command = &fake_readline.fallback;
+    r.last_func_slot = test_entry_points.accept_complete;
+    try std.testing.expectEqual(@as(c_int, 0), session.acceptComplete(1, '\t'));
+    try std.testing.expectEqual(@as(?abi.CommandFn, test_entry_points.accept_complete), r.last_func_slot);
+}
+
+test "the redisplay hook leaves the hint alone while readline runs it from a signal handler" {
+    var r: fake_readline.FakeReadline = .{};
+    var s = r.syms();
+    fillKeys(&r, &s, test_entry_points);
+    r.setLine("");
+    var session: Session = .{ .entry_points = test_entry_points, .syms = s };
+    session.installTermHooks(&s);
+
+    session.prep(0);
+    try std.testing.expect(r.redisplay_slot == &testRedisplay);
+
+    // Readline calls the hook from its signal handler on a resize: only readline's own redraw runs, and the hint record and scratch buffer stay untouched.
+    @memset(&session.ghost_buf, 'a');
+    session.ghost_painted = true;
+    r.state = abi.rl_state_sighandler;
+    session.redisplay();
+    try std.testing.expectEqual(@as(usize, 1), r.redisplay_calls);
+    try std.testing.expect(session.ghost_painted);
+    try std.testing.expectEqual(@as(u8, 'a'), session.ghost_buf[0]);
+
+    // The normal redisplay erases the hint and clears the scratch buffer before readline redraws.
+    r.state = 0;
+    session.redisplay();
+    try std.testing.expectEqual(@as(usize, 2), r.redisplay_calls);
+    try std.testing.expect(!session.ghost_painted);
+    try std.testing.expectEqual(@as(u8, 0), session.ghost_buf[0]);
+}
+
+test "the hint scratch buffer is all zeroes after an erase and after the session's hooks are restored" {
+    var r: fake_readline.FakeReadline = .{};
+    var s = r.syms();
+    fillKeys(&r, &s, test_entry_points);
+    var session: Session = .{ .entry_points = test_entry_points, .syms = s };
+
+    const zeros: [ghost_buf_bytes]u8 = @splat(0);
+
+    // A session that ends while a hint is still on the row clears the buffer as it restores the hooks.
+    @memset(&session.ghost_buf, 'a');
+    session.ghost_painted = true;
+    session.prep_depth = 1;
+    try std.testing.expect(!session.restoreTermHooks(&s));
+    try std.testing.expect(!session.ghost_painted);
+    try std.testing.expectEqualSlices(u8, &zeros, &session.ghost_buf);
+
+    // Erasing the hint off the row clears it as well.
+    @memset(&session.ghost_buf, 'a');
+    session.ghost_painted = true;
+    session.prep_depth = 1;
+    session.eraseGhost(&s);
+    try std.testing.expect(!session.ghost_painted);
+    try std.testing.expectEqualSlices(u8, &zeros, &session.ghost_buf);
+    session.prep_depth = 0;
+}
+
+test "the completion hook erases the hint before it runs the shell's completion function" {
+    var r: fake_readline.FakeReadline = .{};
+    const s = r.syms();
+    try r.openOutStream();
+    defer r.closeOutStream();
+    var session: Session = .{ .entry_points = test_entry_points, .syms = s, .prep_depth = 1 };
+
+    var written: [fake_readline.out_buf_bytes + 16]u8 = undefined;
+
+    // A completion attempt arrives while a hint is on the row: the erase is on the shell's stream by the time the shell's function looks for matches, that function gets the arguments readline gave the hook, and its answer goes back to readline untouched.
+    session.saved_completion = &fake_readline.recordingCompletion;
+    @memset(&session.ghost_buf, 'a');
+    session.ghost_painted = true;
+    const answer = session.attemptedCompletion("ls fooba", 3, 8);
+    try std.testing.expectEqual(@as(c_long, render.seq_erase.len), r.completion_written);
+    try std.testing.expectEqualStrings("\x1b[K", r.drainOut(&written));
+    try std.testing.expect(!session.ghost_painted);
+    try std.testing.expectEqual(@as(u8, 0), session.ghost_buf[0]);
+    try std.testing.expectEqual(@as(usize, 1), r.completion_calls);
+    try std.testing.expectEqualStrings("ls fooba", std.mem.span(r.completion_text));
+    try std.testing.expectEqual(@as(c_int, 3), r.completion_start);
+    try std.testing.expectEqual(@as(c_int, 8), r.completion_end);
+    const expected: ?*anyopaque = @ptrCast(&r.completion_answer);
+    try std.testing.expectEqual(expected, answer);
+
+    // No hint of this plugin is on the row: nothing goes to the stream and the scratch buffer is left alone, while the shell's function still runs.
+    session.ghost_painted = false;
+    @memset(&session.ghost_buf, 'a');
+    _ = session.attemptedCompletion("ls fooba", 3, 8);
+    try std.testing.expectEqual(@as(usize, 0), r.drainOut(&written).len);
+    try std.testing.expectEqual(@as(usize, 2), r.completion_calls);
+    try std.testing.expectEqual(@as(u8, 'a'), session.ghost_buf[0]);
+
+    // The shell had no completion function of its own: readline is told so, which is what makes it fall back to its own filename completion, and the hint still went off the row first.
+    session.saved_completion = null;
+    session.ghost_painted = true;
+    @memset(&session.ghost_buf, 'a');
+    try std.testing.expectEqual(@as(?*anyopaque, null), session.attemptedCompletion("ls fooba", 3, 8));
+    try std.testing.expectEqualStrings("\x1b[K", r.drainOut(&written));
+    try std.testing.expect(!session.ghost_painted);
+    try std.testing.expectEqual(@as(u8, 0), session.ghost_buf[0]);
+    try std.testing.expectEqual(@as(usize, 2), r.completion_calls);
 }

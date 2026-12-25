@@ -6,6 +6,8 @@ const wire = @import("../wire.zig");
 const envp = @import("envp.zig");
 const outcome = @import("outcome.zig");
 
+const picker_child = @import("../testing/picker_child.zig");
+
 const PickOutcome = outcome.PickOutcome;
 
 /// `int pipe (int pipefd[2])`, returning 0 on success.
@@ -418,27 +420,6 @@ test "the reply reader reads a whole reply and cuts off one longer than its buff
     try std.testing.expectEqual(wire.Reply.cancel, wire.parseReply(empty_buf[0..empty_len]));
 }
 
-/// Writes an executable `bash-fuzzy-history-search` script into an absolute directory under `tmp` and returns its absolute path as a `PATH` element.
-fn makePickerDir(gpa: std.mem.Allocator, tmp: *std.testing.TmpDir, dir_name: []const u8, script: []const u8) ![:0]u8 {
-    const io = std.testing.io;
-    const mode = std.Io.Dir.Permissions.fromMode(0o755);
-    try tmp.dir.createDir(io, dir_name, mode);
-    const sub_path = try std.fmt.allocPrint(gpa, "{s}/bash-fuzzy-history-search", .{dir_name});
-    defer gpa.free(sub_path);
-    try tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = script });
-    try tmp.dir.setFilePermissions(io, sub_path, mode, .{});
-    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const root_len = try tmp.dir.realPath(io, &root_buf);
-    return try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ root_buf[0..root_len], dir_name }, 0);
-}
-
-/// Whether this test process has no child left to reap, so a `runPicker` path that forgot its `waitChild` fails the test.
-fn noChildrenLeft() bool {
-    var status: c_int = 0;
-    const rc = waitpid(-1, &status, 1); // `WNOHANG`.
-    return rc == -1 and std.posix.errno(rc) == .CHILD;
-}
-
 /// A custom `SIGPIPE` handler whose delivery count proves `runPicker` ignored the signal around the frame write.
 var test_sigpipe_deliveries: usize = 0;
 
@@ -464,9 +445,9 @@ test "runPicker reads a reply, reports an unread frame stream and an exec failur
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const ok_dir = try makePickerDir(gpa, &tmp, "ok", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'a1\\n'\n");
+    const ok_dir = try picker_child.makeDir(gpa, &tmp, "ok", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'a1\\n'\n");
     defer gpa.free(ok_dir);
-    const early_dir = try makePickerDir(gpa, &tmp, "early", "#!/bin/sh\nexit 0\n");
+    const early_dir = try picker_child.makeDir(gpa, &tmp, "early", "#!/bin/sh\nexit 0\n");
     defer gpa.free(early_dir);
 
     const ok_path = try std.fmt.allocPrintSentinel(gpa, "{s}/bash-fuzzy-history-search", .{ok_dir}, 0);
@@ -477,7 +458,7 @@ test "runPicker reads a reply, reports an unread frame stream and an exec failur
     // A live child that reads the frames and prints a reply returns the parsed reply, and the child is reaped.
     const frames = "echo one\x00echo two\x00";
     try std.testing.expectEqual(PickOutcome{ .reply = .{ .accept = 1 } }, runPicker(ok_path, frames, ""));
-    try std.testing.expect(noChildrenLeft());
+    try std.testing.expect(picker_child.noChildrenLeft());
 
     // A child that exits before reading a stream larger than the pipe buffer makes the frame write fail; the child's own exit 0 is not an exec failure, and the child is reaped.
     const big = try gpa.alloc(u8, 128 * 1024);
@@ -504,35 +485,35 @@ test "runPicker reads a reply, reports an unread frame stream and an exec failur
     var current: std.posix.Sigaction = undefined;
     std.posix.sigaction(.PIPE, null, &current);
     try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, &testSigpipeHandler), current.handler.handler);
-    try std.testing.expect(noChildrenLeft());
+    try std.testing.expect(picker_child.noChildrenLeft());
 
     // A path that does not exist fails execve in the child and is reported as an exec failure with the child reaped.
     try std.testing.expectEqual(PickOutcome{ .failed = error.PickerExecFailed }, runPicker("/nonexistent/bash-fuzzy-history-search", frames, ""));
-    try std.testing.expect(noChildrenLeft());
+    try std.testing.expect(picker_child.noChildrenLeft());
 
     // A picker that reads the frames and then dies by a signal without writing a reply is its own outcome rather than a picker that exited without a reply, so the line `pick` writes can name the signal.
-    const killed_dir = try makePickerDir(gpa, &tmp, "killed", "#!/bin/sh\ncat >/dev/null || exit 1\nkill -9 $$\n");
+    const killed_dir = try picker_child.makeDir(gpa, &tmp, "killed", "#!/bin/sh\ncat >/dev/null || exit 1\nkill -9 $$\n");
     defer gpa.free(killed_dir);
     const killed_path = try std.fmt.allocPrintSentinel(gpa, "{s}/bash-fuzzy-history-search", .{killed_dir}, 0);
     defer gpa.free(killed_path);
     try std.testing.expectEqual(PickOutcome{ .killed = 9 }, runPicker(killed_path, frames, ""));
-    try std.testing.expect(noChildrenLeft());
+    try std.testing.expect(picker_child.noChildrenLeft());
 
     // A picker that writes a reply and then exits with the setup-failure status is honored: a foreign `bash-fuzzy-history-search` on PATH is such a wrapper when its last command is not found, and the reply it wrote is the answer it was asked for.
-    const answered_dir = try makePickerDir(gpa, &tmp, "answered", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'a1\\n'\nno-such-command\n");
+    const answered_dir = try picker_child.makeDir(gpa, &tmp, "answered", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'a1\\n'\nno-such-command\n");
     defer gpa.free(answered_dir);
     const answered_path = try std.fmt.allocPrintSentinel(gpa, "{s}/bash-fuzzy-history-search", .{answered_dir}, 0);
     defer gpa.free(answered_path);
     try std.testing.expectEqual(PickOutcome{ .reply = .{ .accept = 1 } }, runPicker(answered_path, frames, ""));
-    try std.testing.expect(noChildrenLeft());
+    try std.testing.expect(picker_child.noChildrenLeft());
 
     // A picker that answers and then closes its stdin early loses the frame stream, and the reply it wrote is honored on that path too rather than reported as a stopped picker.
-    const answered_early_dir = try makePickerDir(gpa, &tmp, "answered_early", "#!/bin/sh\nprintf 'd1\\n'\nexec 0<&-\\nexit 0\n");
+    const answered_early_dir = try picker_child.makeDir(gpa, &tmp, "answered_early", "#!/bin/sh\nprintf 'd1\\n'\nexec 0<&-\\nexit 0\n");
     defer gpa.free(answered_early_dir);
     const answered_early_path = try std.fmt.allocPrintSentinel(gpa, "{s}/bash-fuzzy-history-search", .{answered_early_dir}, 0);
     defer gpa.free(answered_early_path);
     try std.testing.expectEqual(PickOutcome{ .reply = .{ .delete = 1 } }, runPicker(answered_early_path, big, ""));
-    try std.testing.expect(noChildrenLeft());
+    try std.testing.expect(picker_child.noChildrenLeft());
 
     // With descriptors 0 and 1 closed, the pipes take those numbers; the child's fd-numbering guard keeps its own stdin and stdout open, so the picker still reads the frames and replies.
     {
@@ -548,7 +529,7 @@ test "runPicker reads a reply, reports an unread frame stream and an exec failur
         _ = close(std.posix.STDIN_FILENO);
         _ = close(std.posix.STDOUT_FILENO);
         try std.testing.expectEqual(PickOutcome{ .reply = .{ .accept = 1 } }, runPicker(ok_path, frames, ""));
-        try std.testing.expect(noChildrenLeft());
+        try std.testing.expect(picker_child.noChildrenLeft());
     }
 }
 
@@ -557,7 +538,7 @@ test "runPicker honors the reply when a SIGCHLD handler in the process reaps chi
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const ok_dir = try makePickerDir(gpa, &tmp, "reaper_ok", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'a1\\n'\n");
+    const ok_dir = try picker_child.makeDir(gpa, &tmp, "reaper_ok", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'a1\\n'\n");
     defer gpa.free(ok_dir);
     const ok_path = try std.fmt.allocPrintSentinel(gpa, "{s}/bash-fuzzy-history-search", .{ok_dir}, 0);
     defer gpa.free(ok_path);
@@ -573,5 +554,5 @@ test "runPicker honors the reply when a SIGCHLD handler in the process reaps chi
     try std.testing.expectEqual(PickOutcome{ .reply = .{ .accept = 1 } }, runPicker(ok_path, "echo one\x00", ""));
     try std.testing.expect(test_sigchld_deliveries >= 1);
     try std.testing.expectEqual(@as(usize, 0), test_sigchld_reaped_children);
-    try std.testing.expect(noChildrenLeft());
+    try std.testing.expect(picker_child.noChildrenLeft());
 }

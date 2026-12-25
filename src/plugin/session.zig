@@ -5,6 +5,7 @@ const std = @import("std");
 const abi = @import("../bash/abi.zig");
 const adapters = @import("../bash/adapters.zig");
 const symbols = @import("../bash/syms.zig");
+const hint = @import("../hint/hint.zig");
 const policy = @import("../hint/policy.zig");
 const render = @import("../hint/render.zig");
 const store = @import("../history/store.zig");
@@ -185,11 +186,14 @@ pub const Session = struct {
         adapters.out(s, render.seq_erase);
     }
 
-    /// Paints the hint when the guards allow one, history has a match and the columns left on the row can hold part of it; the columns are counted from `_rl_last_c_pos`, the column readline has just left the cursor in.
+    /// Paints the hint when the guards allow one, a source has a match and the columns left on the row can hold part of it; the columns are counted from `_rl_last_c_pos`, the column readline has just left the cursor in.
     fn drawGhost(self: *Session, s: *const Syms, term_dumb: bool) void {
         const line = currentLine(s) orelse return;
         if (!policy.ghostAllowed(guards(s, line, term_dumb, self.prep_depth))) return;
-        const suffix = historyGhost(s, line) orelse return;
+        const suffix = switch (hint.decide(line, hintInputs(s)).plan) {
+            .draw => |suffix| suffix,
+            .wait, .none => return,
+        };
         const cols = adapters.screenColumns(s);
         const room = @as(i64, cols) - @as(i64, @max(s.last_c_pos.*, 0)) - 1;
         if (room <= 0) return;
@@ -298,12 +302,15 @@ pub const Session = struct {
     }
 
     /// The hint a widget accepts: the suffix the line as it stands now extends to, or null when no hint is on the row.
-    /// It is recomputed from the buffer and the guard table rather than trusted from the bytes painted last, so a key that arrives while the row holds a hint still accepts only what history matches and the guards allow.
+    /// It is recomputed from the buffer and the guard table rather than trusted from the bytes painted last, so a key that arrives while the row holds a hint still accepts only what a source answers and the guards allow.
     fn visibleGhost(self: *const Session, s: *const Syms, term_dumb: bool) ?[:0]const u8 {
         if (!self.ghost_painted) return null;
         const line = currentLine(s) orelse return null;
         if (!policy.ghostAllowed(guards(s, line, term_dumb, self.prep_depth))) return null;
-        return historyGhost(s, line);
+        return switch (hint.decide(line, hintInputs(s)).plan) {
+            .draw => |suffix| suffix,
+            .wait, .none => null,
+        };
     }
 
     /// The command a key runs when no hint is on the row: the one `installKeyBindings` displaced for the key sequence readline executed, in the keymap `_rl_keymap` names, which is where the plugin bound that sequence, since `rl_executing_keymap` holds the last submap of a multi-key sequence instead.
@@ -375,28 +382,15 @@ fn guards(s: *const Syms, line: []const u8, term_dumb: bool, depth: usize) polic
     };
 }
 
-/// The suffix of the newest history entry that starts with `line`, or null when history holds none; `history_length` bounds the walk, the array's own null entry ends it, and the list itself may be absent.
-fn historyGhost(s: *const Syms, line: []const u8) ?[:0]const u8 {
-    const list = s.history_list() orelse return null;
-    return findHistoryGhost(line, store.historyEntries(list, s.history_length.*));
+/// The hint's inputs for the line as it stands: the path source owns no line, so the history list readline holds is the one source that answers.
+fn hintInputs(s: *const Syms) hint.Inputs {
+    return .{ .path = .not_mine, .history = historyEntries(s) };
 }
 
-/// Walks `entries` as `history_list` stores them, oldest first, backwards so the newest entry that starts with `line` and is longer supplies the hint; a null entry ends the walk, and an entry readline holds without a line is skipped.
-/// A candidate is rejected on its length and prefix before `classifyLine` looks at a byte of it, so a keystroke that matches nothing classifies nothing, and the entry is read no further than `line.len + ghost_max_bytes + 1` bytes, the longest suffix a hint can draw plus its sentinel; an entry with no sentinel inside those bytes is passed over.
-/// The suffix keeps the entry's own sentinel, so a widget can hand it straight back to readline without copying it.
-fn findHistoryGhost(line: []const u8, entries: []const ?*abi.HistEntry) ?[:0]const u8 {
-    const limit = line.len + policy.ghost_max_bytes + 1;
-    var i = entries.len;
-    while (i > 0) {
-        i -= 1;
-        const entry = entries[i] orelse break;
-        const text = entry.line orelse continue;
-        const cand = store.boundedLine(text, limit) orelse continue;
-        const suffix = policy.ghostSuffix(line, cand) orelse continue;
-        if (!policy.classifyLine(cand)) continue;
-        return suffix;
-    }
-    return null;
+/// The history list as readline holds it, bounded by both `history_length` and the list's own null entry, or an empty slice when the shell holds no list.
+fn historyEntries(s: *const Syms) []const ?*abi.HistEntry {
+    const list = s.history_list() orelse return &.{};
+    return store.historyEntries(list, s.history_length.*);
 }
 
 /// Binds `binding.widget` over `binding.keyseq` in `map` and returns the command that was there.
@@ -407,98 +401,6 @@ fn replaceBinding(s: *const Syms, map: abi.Keymap, binding: policy.Binding) ?abi
     if (kind != abi.keymap_isfunc) return null;
     if (s.bind_keyseq_in_map(binding.keyseq, binding.widget, map) != 0) return null;
     return previous;
-}
-
-test "history entries are walked newest first and a null entry ends the walk" {
-    var older_text = "echo older".*;
-    var wide_text = "echo 命令".*;
-    var newest_text = "echo newest".*;
-    const older_line: [*:0]u8 = &older_text;
-    const wide_line: [*:0]u8 = &wide_text;
-    const newest_line: [*:0]u8 = &newest_text;
-
-    var without_line = abi.HistEntry{ .line = null, .timestamp = null, .data = null };
-    var older = abi.HistEntry{ .line = older_line, .timestamp = null, .data = null };
-    var wide = abi.HistEntry{ .line = wide_line, .timestamp = null, .data = null };
-    var newest = abi.HistEntry{ .line = newest_line, .timestamp = null, .data = null };
-
-    // Oldest first, the order `history_list` stores the entries in, with a null entry where the list has a hole.
-    const entries = [_]?*abi.HistEntry{ &without_line, &older, null, &wide, &newest };
-    try std.testing.expectEqualStrings("newest", findHistoryGhost("echo ", &entries).?);
-    try std.testing.expectEqualStrings("ewest", findHistoryGhost("echo n", &entries).?);
-    try std.testing.expect(findHistoryGhost("echo newest", &entries) == null);
-    try std.testing.expect(findHistoryGhost("zzz", &entries) == null);
-    try std.testing.expect(findHistoryGhost("echo old", &entries) == null);
-
-    var long_text = "echo abcdef".*;
-    var short_text = "echo abc".*;
-    const long_line: [*:0]u8 = &long_text;
-    const short_line: [*:0]u8 = &short_text;
-    var long = abi.HistEntry{ .line = long_line, .timestamp = null, .data = null };
-    var short = abi.HistEntry{ .line = short_line, .timestamp = null, .data = null };
-
-    // The newest entry that matches the line without being longer is passed over for the older one that adds something.
-    const nested = [_]?*abi.HistEntry{ &long, &short };
-    try std.testing.expectEqualStrings("def", findHistoryGhost("echo abc", &nested).?);
-
-    // A `history_length` past the array's terminator stops at the null entry instead of reading an entry stored past it.
-    var ghost_text = "echo ghost".*;
-    var stale_text = "echo stale".*;
-    var ghost = abi.HistEntry{ .line = &ghost_text, .timestamp = null, .data = null };
-    var stale = abi.HistEntry{ .line = &stale_text, .timestamp = null, .data = null };
-    const desynced = [_]?*abi.HistEntry{ &ghost, null, &stale };
-    try std.testing.expectEqual(@as(usize, 1), store.historyEntries(&desynced, 3).len);
-    try std.testing.expectEqualStrings("ghost", findHistoryGhost("echo ", store.historyEntries(&desynced, 3)).?);
-    try std.testing.expectEqual(@as(usize, 0), store.historyEntries(&desynced, -1).len);
-}
-
-test "a line an accepted hint extends can extend again from an older entry" {
-    var oldest_text = "ls -la /tmp".*;
-    var middle_text = "ls -la".*;
-    var newest_text = "ls".*;
-    var oldest = abi.HistEntry{ .line = &oldest_text, .timestamp = null, .data = null };
-    var middle = abi.HistEntry{ .line = &middle_text, .timestamp = null, .data = null };
-    var newest = abi.HistEntry{ .line = &newest_text, .timestamp = null, .data = null };
-    const entries = [_]?*abi.HistEntry{ &oldest, &middle, &newest };
-
-    // The newest entry that is longer than the typed line supplies the hint.
-    const first = findHistoryGhost("ls", &entries).?;
-    try std.testing.expectEqualStrings(" -la", first);
-
-    // The line the accept inserts into is the typed line plus that suffix, and an older entry extending it supplies a hint again, so an accept key that runs twice takes both hints rather than completing.
-    var extended: [16]u8 = undefined;
-    const typed = "ls";
-    @memcpy(extended[0..typed.len], typed);
-    @memcpy(extended[typed.len..][0..first.len], first);
-    try std.testing.expectEqualStrings("ls -la", extended[0 .. typed.len + first.len]);
-    try std.testing.expectEqualStrings(" /tmp", findHistoryGhost(extended[0 .. typed.len + first.len], &entries).?);
-
-    // The longest line of the three has nothing longer behind it, so the next accept key finds no hint and runs the command it displaced.
-    try std.testing.expect(findHistoryGhost("ls -la /tmp", &entries) == null);
-}
-
-test "a history entry is read no further than the bytes a hint can draw from" {
-    // A sentinel just past the bound is never reached, so the entry is passed over instead of scanned to its end: the suffix it holds is longer than a hint can draw.
-    var too_long: [policy.ghost_max_bytes + 3]u8 = @splat('a');
-    too_long[policy.ghost_max_bytes + 2] = 0;
-    var too_long_entry = abi.HistEntry{ .line = too_long[0 .. policy.ghost_max_bytes + 2 :0], .timestamp = null, .data = null };
-    const only_too_long = [_]?*abi.HistEntry{&too_long_entry};
-    try std.testing.expect(findHistoryGhost("a", &only_too_long) == null);
-
-    // One byte shorter puts the sentinel inside the bound and the suffix is the longest one a hint draws.
-    var fits: [policy.ghost_max_bytes + 2]u8 = @splat('a');
-    fits[policy.ghost_max_bytes + 1] = 0;
-    var fits_entry = abi.HistEntry{ .line = fits[0 .. policy.ghost_max_bytes + 1 :0], .timestamp = null, .data = null };
-    const only_fits = [_]?*abi.HistEntry{&fits_entry};
-    try std.testing.expectEqual(@as(usize, policy.ghost_max_bytes), findHistoryGhost("a", &only_fits).?.len);
-
-    // A candidate that starts with the typed line but is not printable ASCII is passed over for the older entry that is.
-    var wide_text = "echo 命令".*;
-    var plain_text = "echo w".*;
-    var wide = abi.HistEntry{ .line = &wide_text, .timestamp = null, .data = null };
-    var plain = abi.HistEntry{ .line = &plain_text, .timestamp = null, .data = null };
-    const non_printable_newest = [_]?*abi.HistEntry{ &plain, &wide };
-    try std.testing.expectEqualStrings("w", findHistoryGhost("echo ", &non_printable_newest).?);
 }
 
 /// The `callconv(.c)` entry points a test session holds. Each has an address of its own, so a hook slot, a key binding and `rl_last_func` can be compared against the one the session installed, and none of them runs: a test drives the session's methods directly.

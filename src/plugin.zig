@@ -24,12 +24,14 @@ const ports = @import("bash/ports.zig");
 const symbols = @import("bash/syms.zig");
 const policy = @import("hint/policy.zig");
 const render = @import("hint/render.zig");
+const outcome = @import("proc/outcome.zig");
+const spawn = @import("proc/spawn.zig");
 
 const Reply = wire.Reply;
 const Syms = symbols.Syms;
 
-// The libc entry points this file calls, each declared beside the code calling it; `src/bash/adapters.zig` declares the two the output port writes through, and the tests reach four more through `std.c` (`chdir`, `dup`, `fmemopen` and `fclose`) and declare `ftell` beside the paint fixture that uses it.
-// `writeStderr`, `writeFrames`, `readReply` and `waitChild` read `std.posix.errno`, and the signal guards call `std.posix.sigaction`, `std.posix.sigemptyset` and `std.posix.sigaddset`, the libc calls std mediates so the kernel's `Sigaction` and glibc's `sigset_t` layouts stay std's; all of them consult libc only because `build.zig` links libc, so the plugin's dependence on libc outlives these declarations.
+// The libc entry points this file calls, each declared beside the code calling it: `src/bash/adapters.zig` declares the two the output port writes through, `src/proc/spawn.zig` the pipes, fork, execve and wait of the picker child, and the tests below the five their fixtures call themselves.
+// `writeStderr` reads `std.posix.errno`, and the tests reach `dup`, `fmemopen`, `fclose` and `FILE` through `std.c` and declare `ftell` beside the paint fixture; all of them consult libc only because `build.zig` links libc, so the plugin's dependence on libc outlives these declarations.
 
 /// `void *dlsym (void *handle, const char *name)`: resolves a readline symbol out of the shell that loaded the plugin, so the library links no readline symbol and every readline address arrives by name at load time.
 extern "c" fn dlsym(handle: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
@@ -59,42 +61,6 @@ extern "c" fn strdup(text: [*:0]const u8) ?[*:0]u8;
 
 /// `void free (void *)`: releases a `strdup`ed copy.
 extern "c" fn free(ptr: ?*anyopaque) void;
-
-/// `int pipe (int pipefd[2])`: creates the two pipes `runPicker` uses to feed the picker and read its reply; returns 0 on success.
-extern "c" fn pipe(fds: [*]c_int) c_int;
-
-/// `int dup2 (int oldfd, int newfd)`: moves the picker child's pipe ends onto stdin and stdout.
-extern "c" fn dup2(oldfd: c_int, newfd: c_int) c_int;
-
-/// `int close (int fd)`: closes a pipe end, returning 0 on success.
-extern "c" fn close(fd: c_int) c_int;
-
-/// `ssize_t read (int fd, void *buf, size_t count)`: reads the picker's reply up to a fixed cap; returns the byte count, 0 at end of file, or -1 with `errno` set.
-extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
-
-/// `pid_t fork (void)`: starts the picker child; returns the child's pid to the parent, 0 in the child and -1 on failure.
-extern "c" fn fork() c_int;
-
-/// `char **environ`: the environment the shell was started with, which `runPicker` hands `buildPickerEnvp` to copy into the picker child's envp so the prompt line travels there instead of in the child's argument list. C declares it `char **` and the plugin only ever reads the pointers in it, so the element type is const here and no cast turns one type into the other. The pointer itself is optional because a process can clear its environment, leaving `environ` null, which `buildPickerEnvp` reads as an empty environment instead of dereferencing.
-extern "c" var environ: ?[*:null]const ?[*:0]const u8;
-
-/// `int execve (const char *path, char *const argv[], char *const envp[])`: replaces the child with the picker whose path `resolvePicker` found in the shell's `PATH`, returning only on failure. Both arrays are read up to their terminating null pointer, and each parameter type carries that terminator so no caller can pass an array that ends without one.
-extern "c" fn execve(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) c_int;
-
-/// `int access (const char *, int)`: checks whether a candidate on `PATH` is executable, returning 0 when it is, so `resolvePicker` reads the `PATH` the shell exports now instead of the one libc's `execvp` would read from bash's startup environment.
-extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
-
-/// `int statx (int dirfd, const char *path, int flags, unsigned mask, struct statx *buf)`: asks the kernel for a candidate's file type, because `access (path, X_OK)` is true for a directory as well, so a directory named like the picker earlier on `PATH` would be resolved and `execve` would then fail with `EACCES` where `execvp` would have gone on to the next `PATH` entry. The `statx` layout is the kernel's and the same on every architecture, so it comes from `std.os.linux.Statx` rather than a hand mirror.
-extern "c" fn statx(dirfd: c_int, path: [*:0]const u8, flags: c_int, mask: c_uint, buf: *std.os.linux.Statx) c_int;
-
-/// `pid_t waitpid (pid_t pid, int *wstatus, int options)`: reaps the picker child, returning its pid on success or -1 with `errno` set.
-extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
-
-/// `int sigprocmask (int how, const sigset_t *set, sigset_t *oldset)`: blocks `SIGCHLD` from before `fork` until after `waitpid`, so an interactive bash's `SIGCHLD` handler cannot reap the picker child first and leave `waitpid` returning `ECHILD` with the exit status lost; returns 0 on success. `std.posix.sigset_t` is glibc's 1024-bit `sigset_t`, which is the set this call reads and writes.
-extern "c" fn sigprocmask(how: c_int, set: ?*const std.posix.sigset_t, oldset: ?*std.posix.sigset_t) c_int;
-
-/// `void _exit (int status)`: ends the forked child without running an allocator's or atexit's cleanup when the exec fails.
-extern "c" fn _exit(status: c_int) noreturn;
 
 /// The line of a history entry over the first `limit` bytes of it, or null when no sentinel lies inside those bytes, so a hint never reads further into an entry than the bytes it could draw from and a matcher never reads further than the byte that decides its comparison.
 fn boundedLine(text: [*:0]const u8, limit: usize) ?[:0]const u8 {
@@ -390,319 +356,6 @@ fn persistHistory(s: *const Syms, histfile: [*:0]const u8) HistoryPersistError!v
     s.using_history();
 }
 
-/// The program `pick` resolves on the shell's `PATH` and `runPicker` execs.
-const picker_name: [*:0]const u8 = "bash-fuzzy-history-search";
-
-/// Whether `candidate` is a regular file the shell can execute. `access` answers for a directory too, since `X_OK` on a directory means search permission, so the file type comes from `statx` as well: a candidate whose type cannot be read, or that is not a regular file, is passed over so the `PATH` walk goes on to the next entry as `execvp` would. `statx` follows a symbolic link the way `access` and `execve` do, so a link to the picker resolves.
-fn executableFile(candidate: [*:0]const u8) bool {
-    if (access(candidate, std.posix.X_OK) != 0) return false;
-    var buf: std.os.linux.Statx = undefined;
-    if (statx(std.posix.AT.FDCWD, candidate, 0, @bitCast(std.os.linux.STATX{ .TYPE = true }), &buf) != 0) return false;
-    return std.os.linux.S.ISREG(buf.mode);
-}
-
-/// The ways resolving the picker can fail: building a candidate path cannot be allocated.
-const PickerPathError = error{OutOfMemory};
-
-/// The path of the picker executable: the shell's `PATH` split on `:` with an empty part meaning the current directory, returning the first candidate `executableFile` accepts, or null when `path_value` is null or names none. `pick` resolves it before `fork` because libc's `execvp` reads the environment bash started with, not the `PATH` the shell exports now.
-fn resolvePicker(gpa: std.mem.Allocator, path_value: ?[]const u8) PickerPathError!?[:0]u8 {
-    const path = path_value orelse return null;
-    const name = std.mem.span(picker_name);
-    var parts = std.mem.splitScalar(u8, path, ':');
-    while (parts.next()) |dir| {
-        const candidate = if (dir.len == 0)
-            try std.fmt.allocPrintSentinel(gpa, "./{s}", .{name}, 0)
-        else
-            try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir, name }, 0);
-        if (executableFile(candidate.ptr)) return candidate;
-        gpa.free(candidate);
-    }
-    return null;
-}
-
-/// Replaces the `SIGPIPE` disposition with `act` and returns the disposition it replaced; `runPicker` installs `SIG.IGN` before the frame write and puts the returned entry back afterwards, so a picker that dies early cannot kill the shell on `EPIPE`.
-fn replaceSigpipe(act: std.posix.Sigaction) std.posix.Sigaction {
-    var old: std.posix.Sigaction = undefined;
-    std.posix.sigaction(.PIPE, &act, &old);
-    return old;
-}
-
-/// Writes all of `frames` to the picker's stdin pipe and returns whether every byte went out; the caller has `SIGPIPE` ignored, so a picker that has already exited turns the write into an `EPIPE` error return rather than a dead shell.
-fn writeFrames(fd: c_int, frames: []const u8) bool {
-    var off: usize = 0;
-    while (off < frames.len) {
-        const rc = write(fd, frames.ptr + off, frames.len - off);
-        switch (std.posix.errno(rc)) {
-            .SUCCESS => {
-                if (rc <= 0) return false;
-                off += @intCast(rc);
-            },
-            .INTR => {},
-            else => return false,
-        }
-    }
-    return true;
-}
-
-/// Reads the picker's reply from `fd` into `buf`, stopping when `buf` is full or the child closes its end, and returns the bytes read or null when a read failed for a reason other than `EINTR`. `buf` is `wire.max_reply_bytes` bytes, the reply cap: a reply longer than it fills `buf` and is cut off there rather than read whole, so a child that floods stdout cannot allocate without limit; `wire.parseReply`'s doc explains why a full buffer is rejected.
-fn readReply(fd: c_int, buf: []u8) ?usize {
-    var len: usize = 0;
-    while (len < buf.len) {
-        const n = read(fd, buf[len..].ptr, buf.len - len);
-        if (n < 0) {
-            if (std.posix.errno(n) == .INTR) continue;
-            return null;
-        }
-        if (n == 0) break;
-        len += @intCast(n);
-    }
-    return len;
-}
-
-/// Reaps the picker child, retrying `waitpid` on `EINTR`; returns the raw wait status, or null when the wait itself failed. `runPicker` calls this with `SIGCHLD` blocked from before the fork, so a `SIGCHLD` handler in the shell cannot have reaped the child first and turned the wait into `ECHILD`.
-fn waitChild(pid: c_int) ?c_int {
-    var status: c_int = 0;
-    while (true) {
-        const rc = waitpid(pid, &status, 0);
-        if (rc >= 0) return status;
-        if (std.posix.errno(rc) != .INTR) return null;
-    }
-}
-
-/// The exit status `runPicker`'s child takes when it cannot start the picker, and the status `execFailed` recognizes: 127 is the shell's conventional "command not found", so a picker is told never to exit 127 itself (`wire.Reply`'s doc states that precondition where a picker author reads the protocol).
-const child_setup_failed_status: c_int = 127;
-
-/// Whether a wait status reports the child's own `_exit` with `child_setup_failed_status`: the child takes that exit itself both when `execve` fails and when either `dup2` fails, because in both cases the picker program never gets its stdin and stdout and no reply can exist, and a failed `dup2` shares the exec-failure status and diagnostic because either way the picker could not be started. A child that did not exit normally has no exit status at all — the low seven bits hold the signal number there, or 0x7f for a stopped child — so only a normal exit reads its status from the next byte, and 127 in those bits marks a stopped child rather than the `_exit (127)` this asks about. `runPicker` only asks this question when the child wrote no reply, because the same status from a picker that did answer is a picker's own exit code and its reply stands.
-fn execFailed(status: c_int) bool {
-    return (status & 0x7f) == 0 and ((status >> 8) & 0xff) == child_setup_failed_status;
-}
-
-/// The signal that killed the child when the wait status reports a signalled death, or null when it reports something else: the low seven bits hold the signal number there, 0 marks a normal exit, and 0x7f marks a stopped child rather than a signalled one.
-fn killedBySignal(status: c_int) ?u8 {
-    const low: u8 = @intCast(status & 0x7f);
-    if (low == 0 or low == 0x7f) return null;
-    return low;
-}
-
-/// The distinct ways `runPicker` can fail, each with its own diagnostic, so a fork failure under descriptor pressure is not reported as a picker problem and a picker that exits without answering is not reported as a cancel. A child the wait reports as killed by a signal is not one of these, because its diagnostic names the signal number that no error value can carry: `PickOutcome.killed` carries that outcome instead.
-const PickerError = error{
-    PickerPipeFailed,
-    PickerSignalBlockFailed,
-    PickerForkFailed,
-    PickerFrameWriteFailed,
-    PickerReplyReadFailed,
-    PickerWaitFailed,
-    PickerExecFailed,
-    PickerNoReply,
-};
-
-/// The one diagnostic line `pick` writes for a `PickerError`; the frame-write message does not claim the picker never ran, because the picker may have exited and printed its own diagnosis, the signal-block, setup and wait failures name the shell's own step, and the no-reply message covers a picker that exited normally without answering, whose empty reply would otherwise read as a cancel and leave Ctrl-R silent. A child killed by a signal gets `pickerKilledMessage`'s line instead, because that line names the signal number.
-fn pickerFailureMessage(err: PickerError) []const u8 {
-    return switch (err) {
-        error.PickerPipeFailed => "bash_history_autocomplete: could not create the pipes for the picker\n",
-        error.PickerSignalBlockFailed => "bash_history_autocomplete: could not block SIGCHLD before running the picker\n",
-        error.PickerForkFailed => "bash_history_autocomplete: could not fork to run the picker\n",
-        error.PickerFrameWriteFailed => "bash_history_autocomplete: the picker stopped before the history was sent\n",
-        error.PickerReplyReadFailed => "bash_history_autocomplete: could not read the picker's reply\n",
-        error.PickerWaitFailed => "bash_history_autocomplete: could not wait for the picker\n",
-        error.PickerExecFailed => "bash_history_autocomplete: could not start the picker\n",
-        error.PickerNoReply => "bash_history_autocomplete: the picker exited without a reply\n",
-    };
-}
-
-/// What one pick produced: the picker's reply, or why there is none. A child the wait reports as killed by a signal carries the signal number in its own outcome, because no `PickerError` value can carry it and the diagnostic names it.
-const PickOutcome = union(enum) {
-    reply: Reply,
-    failed: PickerError,
-    killed: u8,
-};
-
-/// The one diagnostic line `pick` writes for a picker child the wait reports as killed by `killed_signal`, which is the number in the wait status; `buf` holds the longest line the message can be, a three-digit number and a newline included.
-fn pickerKilledMessage(buf: *[96]u8, killed_signal: u8) []const u8 {
-    return std.fmt.bufPrint(buf, "bash_history_autocomplete: the picker was killed by signal {d}\n", .{killed_signal}) catch unreachable;
-}
-
-/// The environment the picker child `execve`s with: a copy of the pointers in libc's `environ` with every entry named `wire.query_env_name` dropped, plus one `wire.query_env_name=<query>` entry carrying the prompt line when there is a query to carry, so the prompt line reaches the picker in its environment instead of in its argument list and the picker starts with no query when the prompt line is empty. Both the pointer array and the entry string are allocated in the parent before the fork and freed by `deinit` once `runPicker` has reaped the child, because nothing may be allocated between `fork` and `exec`, where a forked child must not run an allocator's cleanup. A failed allocation leaves `envp` pointing at the array `PickerEnvpFallback` fills in `runPicker`'s frame, with nothing owned, so the pick still starts the picker rather than failing while no inherited `wire.query_env_name` entry reaches it.
-const PickerEnvp = struct {
-    envp: [*:null]const ?[*:0]const u8,
-    pointers: ?[:null]?[*:0]const u8 = null,
-    entry: ?[:0]u8 = null,
-
-    fn deinit(e: PickerEnvp, gpa: std.mem.Allocator) void {
-        if (e.entry) |entry| gpa.free(entry);
-        if (e.pointers) |pointers| gpa.free(pointers);
-    }
-};
-
-/// The longest query the heap-less fallback entry carries, small enough that `PickerEnvpFallback` costs `runPicker`'s frame 4 KiB instead of the 64 KiB `query_max_bytes` allows: a longer prompt line is left out of the fallback entry and reaches the picker only through the heap copy.
-const picker_fallback_query_max_bytes: usize = 4096;
-
-/// The longest `wire.query_env_name=<query>` entry the plugin builds without the heap: the name, the `=`, and `picker_fallback_query_max_bytes` of query.
-const picker_query_entry_max_bytes = wire.query_env_name.len + 1 + picker_fallback_query_max_bytes;
-
-/// The storage `runPicker` keeps in its own frame for the environment `buildPickerEnvp` hands back when it cannot allocate the copy: `entries` holds only the plugin's own query entry and `entry` holds that entry's bytes, so the fallback outlives the fork, nothing in it is allocated or freed, and an inherited `wire.query_env_name` entry cannot reach the picker even under memory pressure.
-const PickerEnvpFallback = struct {
-    entries: [2:null]?[*:0]const u8 = .{ null, null },
-    entry: [picker_query_entry_max_bytes + 1]u8 = undefined,
-
-    /// Clears `entries`, fills it with the `wire.query_env_name=<query>` entry for `query` when there is a query, and returns it for `execve`: an array holding that one entry and then a null pointer, or empty when there is no query. A prompt line longer than `entry` is left out rather than truncated, so under the allocation-failure path a prompt line longer than `picker_fallback_query_max_bytes` reaches the picker without a query, while the heap path carries up to `query_max_bytes`.
-    fn fill(self: *PickerEnvpFallback, query: ?[:0]const u8) [*:null]const ?[*:0]const u8 {
-        self.entries[0] = null;
-        const text = query orelse return &self.entries;
-        const len = wire.query_env_name.len + 1 + text.len;
-        if (len > picker_query_entry_max_bytes) return &self.entries;
-        @memcpy(self.entry[0..wire.query_env_name.len], wire.query_env_name);
-        self.entry[wire.query_env_name.len] = '=';
-        @memcpy(self.entry[wire.query_env_name.len + 1 .. len], text);
-        self.entry[len] = 0;
-        self.entries[0] = self.entry[0..len :0].ptr;
-        return &self.entries;
-    }
-};
-
-/// Whether an inherited environment entry names `wire.query_env_name` at all: the `name=value` entry a shell exported under that name, or the bare name with no `=`. Either would leave the picker an entry of that name when the plugin means it to have none, and the picker reads the first match.
-fn carriesQueryName(entry: [*:0]const u8) bool {
-    const bytes = std.mem.span(entry);
-    if (bytes.len < wire.query_env_name.len) return false;
-    if (!std.mem.eql(u8, bytes[0..wire.query_env_name.len], wire.query_env_name)) return false;
-    return bytes.len == wire.query_env_name.len or bytes[wire.query_env_name.len] == '=';
-}
-
-/// Builds the picker child's environment from `env`, libc's `environ`, which holds the environment bash started with rather than the shell's current exports: every entry `carriesQueryName` does not claim is copied into a fresh pointer array, and one `wire.query_env_name=<query>` entry is appended when there is a query, so the prompt line reaches the picker in its environment rather than in its argument list. `/proc/<pid>/cmdline` is world-readable and would show the prompt line to every local user for the duration of the pick, while `/proc/<pid>/environ` is readable only by processes with ptrace-read access to the picker (the same user, root or a process with `CAP_SYS_PTRACE`), and the copy `execve` receives carries that environment for the pick's lifetime. Nothing is set in this process: only the environment handed to `execve` is built, so this process's own environment is untouched.
-/// The copy is made whether or not there is a query, so a `wire.query_env_name` entry the shell inherited is dropped on the empty-query path too and the picker starts with no query rather than with that entry's value. A failed allocation of the entry string or of the pointer array hands `execve` the array `fallback` fills, with nothing owned: it carries only the plugin's own query entry, or nothing at all when there is no query, so the picker still starts instead of the pick failing and no inherited entry of that name reaches it. The picker then runs with an otherwise empty environment, with no `PATH` and no `TERM`, because the fallback copies none of `env`.
-fn buildPickerEnvp(gpa: std.mem.Allocator, env: ?[*:null]const ?[*:0]const u8, query: ?[:0]const u8, fallback: *PickerEnvpFallback) PickerEnvp {
-    var entry: ?[:0]u8 = null;
-    if (query) |text| {
-        entry = std.fmt.allocPrintSentinel(gpa, "{s}={s}", .{ wire.query_env_name, text }, 0) catch return .{ .envp = fallback.fill(text) };
-    }
-    var kept: usize = 0;
-    if (env) |inherited| {
-        var i: usize = 0;
-        while (inherited[i]) |item| : (i += 1) {
-            if (!carriesQueryName(item)) kept += 1;
-        }
-    }
-    const owned = if (entry != null) kept + 1 else kept;
-    const pointers = gpa.allocSentinel(?[*:0]const u8, owned, null) catch {
-        if (entry) |allocated| gpa.free(allocated);
-        return .{ .envp = fallback.fill(query) };
-    };
-    var at: usize = 0;
-    if (env) |inherited| {
-        var j: usize = 0;
-        while (inherited[j]) |item| : (j += 1) {
-            if (carriesQueryName(item)) continue;
-            if (at >= owned) break;
-            pointers[at] = item;
-            at += 1;
-        }
-    }
-    if (entry) |allocated| {
-        if (at < owned) {
-            pointers[at] = allocated.ptr;
-            at += 1;
-        }
-    }
-    if (at < owned) pointers[at] = null;
-    return .{ .envp = pointers.ptr, .pointers = pointers, .entry = entry };
-}
-
-/// Runs the picker at `picker_path` over `frames` and returns a `PickOutcome`: it owns the two pipes and the child, writes the frames on the child's stdin, reads one bounded reply from its stdout, reaps the child and gives back the parsed reply, or the reason there is none. Each failure — a pipe, a signal mask that could not be set, a fork, a failed frame write, a failed reply read, a failed wait, a child that exited with `child_setup_failed_status` because it could not set up or exec the picker, or a child that exited without writing a reply — is its own `PickerError`, so `pick` reports the shell's step rather than calling a fork failure a picker problem; a frame write fails once the picker has already exited, which is a case where the picker printed its own diagnosis and the shell's line does not claim it never ran. A child that writes no reply is `PickerNoReply` rather than a silent cancel, because an empty reply parses as a cancel and `pick` would print nothing at all for a picker that exited non-zero having printed nothing, while a child the wait reports as killed by a signal is `PickOutcome.killed` so that its line can name the signal.
-/// A reply that the child wrote is honored on both paths: on the normal one, and also when the frame write failed, because a picker that answered and then closed its stdin early leaves a reply the write's `EPIPE` says nothing about. The setup-failure diagnosis is made only when no reply was read, so a picker that writes a reply and then exits with that status — a wrapper script whose last command is not found does exactly that — is honored rather than reported as one that could not start.
-/// The picker's argv is `[picker_path]` alone: argv[0] is the resolved `picker_path` the child `execve`s, and the prompt line travels in the child's environment instead, so no part of it appears in the child's `/proc/<pid>/cmdline`.
-fn runPicker(picker_path: [:0]const u8, frames: []const u8, query: ?[:0]const u8) PickOutcome {
-    // Build the picker's environment before the fork: the child only reads the array `execve` is handed, so nothing is allocated between `fork` and `exec`, and the buffers are freed once the picker has been reaped. The fallback array lives in this frame, so it outlives the fork when the copy cannot be allocated and then carries the plugin's own query entry alone when it fits the fallback's small buffer.
-    var fallback_envp: PickerEnvpFallback = .{};
-    const picker_env = buildPickerEnvp(std.heap.c_allocator, environ, query, &fallback_envp);
-    defer picker_env.deinit(std.heap.c_allocator);
-    // Pipes: one pipe for the frames the picker reads on stdin and one for the reply it writes on stdout.
-    var input_fds: [2]c_int = undefined;
-    if (pipe(&input_fds) != 0) return .{ .failed = error.PickerPipeFailed };
-    var output_fds: [2]c_int = undefined;
-    if (pipe(&output_fds) != 0) {
-        _ = close(input_fds[0]);
-        _ = close(input_fds[1]);
-        return .{ .failed = error.PickerPipeFailed };
-    }
-
-    // Block `SIGCHLD` before the fork: an interactive bash installs a `SIGCHLD` handler that reaps its children, so without the block that handler can reap the picker between its exit and `waitpid`, leaving the wait failing with `ECHILD` and the exit status — which distinguishes an exec failure from a picker that exited without a reply — lost. The set holds only `SIGCHLD`, the shell's previous mask is saved to restore afterwards, and the child restores it before `execve` so the picker inherits the shell's own mask.
-    var chld_set = std.posix.sigemptyset();
-    std.posix.sigaddset(&chld_set, .CHLD);
-    var saved_mask: std.posix.sigset_t = undefined;
-    if (sigprocmask(std.posix.SIG.BLOCK, &chld_set, &saved_mask) != 0) {
-        _ = close(input_fds[0]);
-        _ = close(input_fds[1]);
-        _ = close(output_fds[0]);
-        _ = close(output_fds[1]);
-        return .{ .failed = error.PickerSignalBlockFailed };
-    }
-
-    // Fork: the child runs the picker while the parent feeds it and reads its reply.
-    const child = fork();
-    if (child < 0) {
-        _ = sigprocmask(std.posix.SIG.SETMASK, &saved_mask, null);
-        _ = close(input_fds[0]);
-        _ = close(input_fds[1]);
-        _ = close(output_fds[0]);
-        _ = close(output_fds[1]);
-        return .{ .failed = error.PickerForkFailed };
-    }
-    if (child == 0) {
-        // Child side: the child restores the signal mask first, using only async-signal-safe calls before `execve`, because it inherits the blocked mask from the parent and the picker must start with the shell's own mask. It then `dup2`s the pipes onto stdin and stdout and closes the other ends, and a failed `dup2` or `execve` exits with `child_setup_failed_status` because a forked child must not run an allocator's or atexit's cleanup.
-        if (sigprocmask(std.posix.SIG.SETMASK, &saved_mask, null) != 0) _exit(child_setup_failed_status);
-        _ = close(input_fds[1]);
-        _ = close(output_fds[0]);
-        if (dup2(input_fds[0], std.posix.STDIN_FILENO) < 0) _exit(child_setup_failed_status);
-        // Close each pipe end right after its `dup2` and only when its number is not the standard descriptor it was moved to: if the shell had descriptor 0 or 1 closed, `pipe` can hand back 0 or 1, and closing that number after both `dup2`s would close the child's new stdin or stdout instead of the old end.
-        if (input_fds[0] != std.posix.STDIN_FILENO) _ = close(input_fds[0]);
-        if (dup2(output_fds[1], std.posix.STDOUT_FILENO) < 0) _exit(child_setup_failed_status);
-        if (output_fds[1] != std.posix.STDOUT_FILENO) _ = close(output_fds[1]);
-        // Child builds argv in a sentinel-terminated array with no allocation after `fork`, because a forked child must not run an allocator's cleanup; the prompt line is not in it, since `picker_env.envp` already carries it.
-        var argv_buf: [1:null]?[*:0]const u8 = .{picker_path.ptr};
-        _ = execve(picker_path.ptr, &argv_buf, picker_env.envp);
-        _exit(child_setup_failed_status);
-    }
-
-    // Parent side: the parent closes the ends it does not use, so the child sees EOF on stdin once the frames are written and the parent's read ends when the child exits; the SIGPIPE disposition is saved and restored around the frame write, because a picker that dies early would otherwise kill the user's shell on `EPIPE`. The parent `dup2`s nothing, so a pipe end numbered 0 or 1 fills a descriptor the shell had closed, and closing it both restores that closed descriptor and releases the pipe end.
-    _ = close(input_fds[0]);
-    _ = close(output_fds[1]);
-    const ignore = std.posix.Sigaction{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
-    const previous = replaceSigpipe(ignore);
-    const wrote = writeFrames(input_fds[1], frames);
-    _ = replaceSigpipe(previous);
-    _ = close(input_fds[1]);
-    if (!wrote) {
-        // The frame write failed, which happens once the picker has stopped reading, but a picker that answered and then closed its stdin did write a reply, so the reply is read on this path too and honored when there is one.
-        var early_buf: [wire.max_reply_bytes]u8 = undefined;
-        const early_len = readReply(output_fds[0], &early_buf);
-        _ = close(output_fds[0]);
-        const early_status = waitChild(child);
-        _ = sigprocmask(std.posix.SIG.SETMASK, &saved_mask, null);
-        const status = early_status orelse return .{ .failed = error.PickerWaitFailed };
-        const len = early_len orelse return .{ .failed = error.PickerReplyReadFailed };
-        if (len > 0) return .{ .reply = wire.parseReply(early_buf[0..len]) };
-        if (execFailed(status)) return .{ .failed = error.PickerExecFailed };
-        return .{ .failed = error.PickerFrameWriteFailed };
-    }
-
-    // Wait: the reply read is bounded so a child that floods stdout cannot allocate without limit, `waitpid` is retried on `EINTR`, and the exit status matters only for the child's own `child_setup_failed_status`, since the reply is otherwise the failure channel; a child that wrote no reply at all is a failure of its own, because an empty reply parses as a cancel and would leave the user with a Ctrl-R that did nothing.
-    var reply_buf: [wire.max_reply_bytes]u8 = undefined;
-    const reply_len = readReply(output_fds[0], &reply_buf);
-    _ = close(output_fds[0]);
-    const status = waitChild(child);
-    _ = sigprocmask(std.posix.SIG.SETMASK, &saved_mask, null);
-    // Both paths check the wait before the reply read, so a failed wait beside a failed read reports the same step whichever path the pick took.
-    const wait_status = status orelse return .{ .failed = error.PickerWaitFailed };
-    const len = reply_len orelse return .{ .failed = error.PickerReplyReadFailed };
-    // A child that exits with `child_setup_failed_status` could not have `execve`d the picker, which is the one picker failure no reply can report; that diagnosis is made only when the child wrote no reply, so a reply that arrived beside such an exit, from a wrapper script of its own, still counts. A child the wait reports as killed by a signal is its own outcome, because no `PickerError` value can carry the signal number its line names.
-    if (len == 0) {
-        if (execFailed(wait_status)) return .{ .failed = error.PickerExecFailed };
-        if (killedBySignal(wait_status)) |killed_signal| return .{ .killed = killed_signal };
-        return .{ .failed = error.PickerNoReply };
-    }
-    return .{ .reply = wire.parseReply(reply_buf[0..len]) };
-}
-
 /// The one line `pick` writes when the reload left nothing to pick, whether the shell handed back no history list at all or an empty one.
 const empty_history_message = "bash_history_autocomplete: history is empty\n";
 
@@ -734,7 +387,7 @@ fn pick(s: *const Syms) c_int {
         return 0;
     };
     defer gpa.free(frames);
-    const picker = resolvePicker(gpa, if (s.get_string_value("PATH")) |value| std.mem.span(value) else null) catch |err| {
+    const picker = spawn.resolvePicker(gpa, if (s.get_string_value("PATH")) |value| std.mem.span(value) else null) catch |err| {
         switch (err) {
             error.OutOfMemory => writeStderr("bash_history_autocomplete: out of memory\n"),
         }
@@ -752,15 +405,15 @@ fn pick(s: *const Syms) c_int {
         return 0;
     };
     defer if (owned_query) |text| gpa.free(text);
-    const reply: Reply = switch (runPicker(picker_path, frames, owned_query)) {
+    const reply: Reply = switch (spawn.runPicker(picker_path, frames, owned_query)) {
         .reply => |parsed| parsed,
         .failed => |err| {
-            writeStderr(pickerFailureMessage(err));
+            writeStderr(outcome.pickerFailureMessage(err));
             return 0;
         },
         .killed => |killed_signal| {
             var line_buf: [96]u8 = undefined;
-            writeStderr(pickerKilledMessage(&line_buf, killed_signal));
+            writeStderr(outcome.pickerKilledMessage(&line_buf, killed_signal));
             return 0;
         },
     };
@@ -920,9 +573,9 @@ fn acceptComplete(count: c_int, key: c_int) callconv(.c) c_int {
     const fallback = keyFallback(s, .complete);
     // The write lands before `acceptOr` runs, so a Tab that accepts a hint instead leaves a completion command in the slot; that reaches nothing, because readline writes the command it dispatches into `rl_last_func` on the next key and an accept clears `last_tab_command`, so no later Tab reads the value.
     if (s.last_func.* == &acceptComplete and last_tab_command == fallback) s.last_func.* = fallback;
-    const outcome = acceptOr(s, fallback, count, key, terminalDumb());
-    last_tab_command = if (outcome.accepted) null else fallback;
-    return outcome.status;
+    const result = acceptOr(s, fallback, count, key, terminalDumb());
+    last_tab_command = if (result.accepted) null else fallback;
+    return result.status;
 }
 
 /// Enter: clears the hint off the row before readline submits, so the dim text is not left behind on the command line, and never accepts: the line runs as typed.
@@ -1933,123 +1586,6 @@ test "count lines counts the lines an entry text is written as, timestamp lines 
     try std.testing.expectEqual(@as(usize, 2), countLines("#1700000000\necho one"));
 }
 
-test "only a child that exited 127 counts as a failed exec" {
-    // The child takes `_exit(127)` itself when `execve` fails, so a normal exit with status 127 is the one status the exit path claims.
-    try std.testing.expect(execFailed(127 << 8));
-
-    // Every other status carries whatever the reply channel already said: the child's own exit codes, and a child killed by a signal, whose low seven bits hold the signal number rather than a status.
-    try std.testing.expect(!execFailed(0));
-    try std.testing.expect(!execFailed(1 << 8));
-    try std.testing.expect(!execFailed(126 << 8));
-    try std.testing.expect(!execFailed(9));
-    try std.testing.expect(!execFailed(127));
-
-    // Both bytes are read independently: a signal in the low byte leaves the status not an exit, and an exit status beside it is still judged by the exit status alone.
-    try std.testing.expect(!execFailed((127 << 8) | 1));
-}
-
-test "a wait status reports a signal only for a signalled death" {
-    // The low seven bits hold the signal number for a signalled death and 0 for a normal exit, and only that byte is read, so an exit status in the byte above leaves a normal exit a normal exit.
-    try std.testing.expectEqual(@as(?u8, null), killedBySignal(0));
-    try std.testing.expectEqual(@as(?u8, null), killedBySignal(1 << 8));
-    try std.testing.expectEqual(@as(?u8, null), killedBySignal(127 << 8));
-
-    // 0x7f in those bits marks a stopped child rather than a signalled one, and no signal carries that number.
-    try std.testing.expectEqual(@as(?u8, null), killedBySignal(0x7f));
-
-    try std.testing.expectEqual(@as(?u8, 9), killedBySignal(9));
-    try std.testing.expectEqual(@as(?u8, 15), killedBySignal(15));
-}
-
-test "the frame writer sends every byte of the stream and reports a picker that has gone" {
-    // A stream the reader drains byte for byte arrives whole, so `writeFrames` loops until every frame is out.
-    var fds: [2]c_int = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), pipe(&fds));
-    defer _ = close(fds[0]);
-    defer _ = close(fds[1]);
-    const frames = "echo one\x00cat <<EOF\nhi\nEOF\n\x00";
-    try std.testing.expect(writeFrames(fds[1], frames));
-    var got: [frames.len]u8 = undefined;
-    var off: usize = 0;
-    while (off < got.len) {
-        const n = read(fds[0], got[off..].ptr, got.len - off);
-        try std.testing.expect(n > 0);
-        off += @intCast(n);
-    }
-    try std.testing.expectEqualStrings(frames, &got);
-
-    // With the read end closed the write is an `EPIPE` error return rather than a dead shell, because the caller has `SIGPIPE` ignored, and the write reports it as a failure.
-    var dead: [2]c_int = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), pipe(&dead));
-    defer _ = close(dead[1]);
-    _ = close(dead[0]);
-    const ignore = std.posix.Sigaction{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
-    const previous = replaceSigpipe(ignore);
-    defer _ = replaceSigpipe(previous);
-    try std.testing.expect(!writeFrames(dead[1], "ls\x00"));
-}
-
-test "the reply reader reads a whole reply and cuts off one longer than its buffer" {
-    // A well-formed reply arrives whole and parses.
-    var ok_fds: [2]c_int = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), pipe(&ok_fds));
-    defer _ = close(ok_fds[0]);
-    const reply = "a12\n";
-    try std.testing.expectEqual(@as(isize, reply.len), write(ok_fds[1], reply.ptr, reply.len));
-    _ = close(ok_fds[1]);
-    var ok_buf: [wire.max_reply_bytes]u8 = undefined;
-    const ok_len = readReply(ok_fds[0], &ok_buf) orelse return error.TestUnexpectedOutput;
-    try std.testing.expectEqualStrings(reply, ok_buf[0..ok_len]);
-    try std.testing.expectEqual(Reply{ .accept = 12 }, wire.parseReply(ok_buf[0..ok_len]));
-
-    // A reply longer than the buffer fills it and is cut off there: the read stops at 32 bytes and leaves the rest unread, and the full buffer cancels for the reason `wire.parseReply`'s doc gives.
-    var long_fds: [2]c_int = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), pipe(&long_fds));
-    defer _ = close(long_fds[0]);
-    var long: [37]u8 = undefined;
-    long[0] = 'a';
-    @memset(long[1..31], '1');
-    long[31] = '\n';
-    @memcpy(long[32..], "extra");
-    try std.testing.expectEqual(@as(isize, long.len), write(long_fds[1], &long, long.len));
-    _ = close(long_fds[1]);
-    var long_buf: [wire.max_reply_bytes]u8 = undefined;
-    const long_len = readReply(long_fds[0], &long_buf) orelse return error.TestUnexpectedOutput;
-    try std.testing.expectEqual(wire.max_reply_bytes, long_len);
-    try std.testing.expectEqualStrings(long[0..wire.max_reply_bytes], long_buf[0..long_len]);
-    try std.testing.expectEqual(Reply.cancel, wire.parseReply(long_buf[0..long_len]));
-    var rest: [long.len - wire.max_reply_bytes]u8 = undefined;
-    const rest_len = read(long_fds[0], &rest, rest.len);
-    try std.testing.expectEqual(@as(isize, rest.len), rest_len);
-    try std.testing.expectEqualStrings(long[wire.max_reply_bytes..], &rest);
-
-    // A 32-byte reply padded with leading zeros still cancels, for the reason `wire.parseReply`'s doc gives.
-    var padded_fds: [2]c_int = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), pipe(&padded_fds));
-    defer _ = close(padded_fds[0]);
-    var padded: [wire.max_reply_bytes]u8 = undefined;
-    padded[0] = 'a';
-    @memset(padded[1..30], '0');
-    padded[30] = '1';
-    padded[31] = '\n';
-    try std.testing.expectEqual(@as(isize, wire.max_reply_bytes), write(padded_fds[1], &padded, padded.len));
-    _ = close(padded_fds[1]);
-    var padded_buf: [wire.max_reply_bytes]u8 = undefined;
-    const padded_len = readReply(padded_fds[0], &padded_buf) orelse return error.TestUnexpectedOutput;
-    try std.testing.expectEqual(wire.max_reply_bytes, padded_len);
-    try std.testing.expectEqual(Reply.cancel, wire.parseReply(padded_buf[0..padded_len]));
-
-    // An empty reply reads as zero bytes rather than a failure and parses as a cancel.
-    var empty_fds: [2]c_int = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), pipe(&empty_fds));
-    defer _ = close(empty_fds[0]);
-    _ = close(empty_fds[1]);
-    var empty_buf: [wire.max_reply_bytes]u8 = undefined;
-    const empty_len = readReply(empty_fds[0], &empty_buf) orelse return error.TestUnexpectedOutput;
-    try std.testing.expectEqual(@as(usize, 0), empty_len);
-    try std.testing.expectEqual(Reply.cancel, wire.parseReply(empty_buf[0..empty_len]));
-}
-
 /// The calls the fake history functions record, in call order, so a test can see that a step ran and where in the sequence it ran.
 const FakeHistoryCall = enum { clear, read, read_range, using, write, truncate };
 
@@ -2477,110 +2013,6 @@ test "a failed pull leaves the file offset where it was instead of taking a coun
     try std.testing.expectEqual(@as(c_int, 3), fake_lines_this_session);
 }
 
-/// Builds the three `PATH` elements the `resolvePicker` tests walk, under `tmp`: one holding the picker as an executable regular file, one holding a directory named like the picker, and one holding a file named like the picker with no execute bit. The paths are absolute, so the tests need no working directory of their own.
-fn makePickerFixture(gpa: std.mem.Allocator, tmp: *std.testing.TmpDir) !struct { executable: []u8, directory: []u8, not_executable: []u8 } {
-    const io = std.testing.io;
-    const dir_mode = std.Io.Dir.Permissions.fromMode(0o755);
-    try tmp.dir.createDir(io, "executable", dir_mode);
-    try tmp.dir.createDir(io, "directory", dir_mode);
-    try tmp.dir.createDir(io, "not_executable", dir_mode);
-    try tmp.dir.writeFile(io, .{ .sub_path = "executable/bash-fuzzy-history-search", .data = "" });
-    try tmp.dir.setFilePermissions(io, "executable/bash-fuzzy-history-search", std.Io.Dir.Permissions.fromMode(0o755), .{});
-    try tmp.dir.createDir(io, "directory/bash-fuzzy-history-search", dir_mode);
-    // A file `writeFile` creates carries no execute bit for anyone, so this one is executable by nobody.
-    try tmp.dir.writeFile(io, .{ .sub_path = "not_executable/bash-fuzzy-history-search", .data = "" });
-
-    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const root_len = try tmp.dir.realPath(io, &root_buf);
-    const root = root_buf[0..root_len];
-    return .{
-        .executable = try std.fmt.allocPrint(gpa, "{s}/executable", .{root}),
-        .directory = try std.fmt.allocPrint(gpa, "{s}/directory", .{root}),
-        .not_executable = try std.fmt.allocPrint(gpa, "{s}/not_executable", .{root}),
-    };
-}
-
-test "the picker is the first regular executable file on PATH" {
-    const gpa = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const fixture = try makePickerFixture(gpa, &tmp);
-    defer gpa.free(fixture.executable);
-    defer gpa.free(fixture.directory);
-    defer gpa.free(fixture.not_executable);
-    var want_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const want = try std.fmt.bufPrint(&want_buf, "{s}/bash-fuzzy-history-search", .{fixture.executable});
-
-    // No PATH at all names nothing.
-    try std.testing.expect(try resolvePicker(gpa, null) == null);
-
-    // A single element holding the picker resolves to that element's candidate.
-    {
-        const found = (try resolvePicker(gpa, fixture.executable)).?;
-        defer gpa.free(found);
-        try std.testing.expectEqualStrings(want, found);
-    }
-
-    // A directory named like the picker earlier on PATH is passed over rather than resolved, which is what `execve` could not have done itself, and a file with no execute bit is passed over too.
-    {
-        const path = try std.fmt.allocPrint(gpa, "{s}:{s}:{s}", .{ fixture.directory, fixture.not_executable, fixture.executable });
-        defer gpa.free(path);
-        const found = (try resolvePicker(gpa, path)).?;
-        defer gpa.free(found);
-        try std.testing.expectEqualStrings(want, found);
-    }
-
-    // The same elements with nothing executable after them resolve nothing: the walk ends rather than returning a candidate `execve` would fail on.
-    {
-        const path = try std.fmt.allocPrint(gpa, "{s}:{s}", .{ fixture.directory, fixture.not_executable });
-        defer gpa.free(path);
-        try std.testing.expect(try resolvePicker(gpa, path) == null);
-    }
-
-    // A trailing colon leaves an empty element last, and the picker's own directory before it still resolves.
-    {
-        const path = try std.fmt.allocPrint(gpa, "{s}:", .{fixture.executable});
-        defer gpa.free(path);
-        const found = (try resolvePicker(gpa, path)).?;
-        defer gpa.free(found);
-        try std.testing.expectEqualStrings(want, found);
-    }
-}
-
-test "an empty PATH element means the current directory" {
-    const gpa = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const io = std.testing.io;
-    try tmp.dir.writeFile(io, .{ .sub_path = "bash-fuzzy-history-search", .data = "" });
-    try tmp.dir.setFilePermissions(io, "bash-fuzzy-history-search", std.Io.Dir.Permissions.fromMode(0o755), .{});
-    try tmp.dir.createDir(io, "empty", std.Io.Dir.Permissions.fromMode(0o755));
-
-    // The picker is in the current directory for these cases, so the tests move there and put the process back afterwards. `std.c.chdir` changes the working directory of the whole process, so this test is sound only while the test runner runs one test at a time: a parallelised runner would run another test in this directory.
-    var here_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const here_len = try tmp.dir.realPath(io, &here_buf);
-    here_buf[here_len] = 0;
-    var saved_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const saved_len = try std.Io.Dir.cwd().realPath(io, &saved_buf);
-    saved_buf[saved_len] = 0;
-    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(here_buf[0..here_len :0].ptr));
-    defer _ = std.c.chdir(saved_buf[0..saved_len :0].ptr);
-
-    // An empty `PATH` is one empty element, and an empty element is the current directory, so the candidate is `./bash-fuzzy-history-search`.
-    {
-        const found = (try resolvePicker(gpa, "")).?;
-        defer gpa.free(found);
-        try std.testing.expectEqualStrings("./bash-fuzzy-history-search", found);
-    }
-
-    // A directory that holds no picker leaves the empty element resolving nothing, so an empty element does not name anything but the directory it stands for.
-    var empty_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const empty_len = try tmp.dir.realPathFile(io, "empty", &empty_buf);
-    empty_buf[empty_len] = 0;
-    try std.testing.expectEqual(@as(c_int, 0), std.c.chdir(empty_buf[0..empty_len :0].ptr));
-    try std.testing.expect(try resolvePicker(gpa, ":") == null);
-}
-
 /// A fake `bind_variable` call recorded in order, so a pick test can check the shell variables a reply set.
 const FakeBindCall = struct {
     name: [32]u8 = undefined,
@@ -2703,6 +2135,12 @@ const PickResult = struct {
     message: []const u8,
 };
 
+// The pipe, duplicate, close and read calls a pick test makes around one `pick` call.
+extern "c" fn pipe(fds: [*]c_int) c_int;
+extern "c" fn dup2(oldfd: c_int, newfd: c_int) c_int;
+extern "c" fn close(fd: c_int) c_int;
+extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
+
 /// Redirects stderr to a pipe around one `pick` call, restores it, and returns the status and the diagnostic bytes read into `buf`.
 fn pickCapturingStderr(s: *const Syms, buf: []u8) PickResult {
     var fds: [2]c_int = undefined;
@@ -2724,31 +2162,13 @@ fn pickCapturingStderr(s: *const Syms, buf: []u8) PickResult {
     return .{ .status = status, .message = buf[0..len] };
 }
 
+extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
+
 /// Whether this test process has no child left to reap, so a `runPicker` path that forgot its `waitChild` fails the test.
 fn noChildrenLeft() bool {
     var status: c_int = 0;
     const rc = waitpid(-1, &status, 1); // `WNOHANG`.
     return rc == -1 and std.posix.errno(rc) == .CHILD;
-}
-
-/// A custom `SIGPIPE` handler whose delivery count proves `runPicker` ignored the signal around the frame write.
-var test_sigpipe_deliveries: usize = 0;
-
-fn testSigpipeHandler(sig: std.posix.SIG) callconv(.c) void {
-    _ = sig;
-    test_sigpipe_deliveries += 1;
-}
-
-/// A `SIGCHLD` handler that reaps every exited child the way an interactive bash's handler does, with counters for the deliveries it saw and the children it reaped; `runPicker` must block `SIGCHLD` so this handler never runs between its fork and its `waitChild`.
-var test_sigchld_deliveries: usize = 0;
-
-var test_sigchld_reaped_children: usize = 0;
-
-fn testSigchldReaper(sig: std.posix.SIG) callconv(.c) void {
-    _ = sig;
-    var status: c_int = 0;
-    while (waitpid(-1, &status, 1) > 0) test_sigchld_reaped_children += 1; // `WNOHANG`.
-    test_sigchld_deliveries += 1;
 }
 
 test "pick maps accept, delete and cancel replies from a real child" {
@@ -2882,112 +2302,6 @@ test "pick reports an out-of-range index, an empty entry delete and a picker tha
     try std.testing.expect(noChildrenLeft());
 }
 
-test "the picker's environment drops an inherited query entry whether or not there is a query to add" {
-    const gpa = std.testing.allocator;
-    const inherited = [_:null]?[*:0]const u8{
-        "PATH=/bin",
-        wire.query_env_name ++ "=stale",
-        wire.query_env_name,
-        wire.query_env_name ++ "X=kept",
-        "TERM=xterm",
-    };
-    var fallback: PickerEnvpFallback = .{};
-
-    // The empty-query path still copies the inherited environment, minus every entry named for the query, so the picker starts with no query rather than with the value the parent shell exported.
-    const no_query = buildPickerEnvp(gpa, &inherited, null, &fallback);
-    defer no_query.deinit(gpa);
-    try std.testing.expect(no_query.entry == null);
-    var kept: [8][*:0]const u8 = undefined;
-    var count: usize = 0;
-    while (no_query.envp[count]) |item| : (count += 1) kept[count] = item;
-    try std.testing.expectEqual(@as(usize, 3), count);
-    try std.testing.expectEqualStrings("PATH=/bin", std.mem.span(kept[0]));
-    try std.testing.expectEqualStrings(wire.query_env_name ++ "X=kept", std.mem.span(kept[1]));
-    try std.testing.expectEqualStrings("TERM=xterm", std.mem.span(kept[2]));
-
-    // With a query the same entries are dropped and the query entry is appended, so the picker reads one entry of that name and it is the one the plugin wrote.
-    const with_query = buildPickerEnvp(gpa, &inherited, "git sta", &fallback);
-    defer with_query.deinit(gpa);
-    count = 0;
-    while (with_query.envp[count]) |item| : (count += 1) kept[count] = item;
-    try std.testing.expectEqual(@as(usize, 4), count);
-    try std.testing.expectEqualStrings("PATH=/bin", std.mem.span(kept[0]));
-    try std.testing.expectEqualStrings(wire.query_env_name ++ "X=kept", std.mem.span(kept[1]));
-    try std.testing.expectEqualStrings("TERM=xterm", std.mem.span(kept[2]));
-    try std.testing.expectEqualStrings(wire.query_env_name ++ "=git sta", std.mem.span(kept[3]));
-
-    // An allocation failure at any point hands the picker the fallback array in the caller's frame, with nothing owned and nothing leaked, so a pick under memory pressure still starts the picker, and that array carries no inherited `wire.query_env_name` entry: with a query it holds only the plugin's own entry, which is the prompt line.
-    for (0..8) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
-        const built = buildPickerEnvp(failing.allocator(), &inherited, "git sta", &fallback);
-        defer built.deinit(failing.allocator());
-        if (!failing.has_induced_failure) break;
-        try std.testing.expectEqual(@intFromPtr(&fallback.entries), @intFromPtr(built.envp));
-        try std.testing.expect(built.entry == null and built.pointers == null);
-        try std.testing.expect(built.envp[0] != null);
-        try std.testing.expectEqualStrings(wire.query_env_name ++ "=git sta", std.mem.span(built.envp[0].?));
-        try std.testing.expect(built.envp[1] == null);
-    }
-
-    // Without a query the fallback array holds no entry of that name at all, so an inherited `wire.query_env_name` entry cannot seed the picker's query under memory pressure either.
-    for (0..8) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
-        const built = buildPickerEnvp(failing.allocator(), &inherited, null, &fallback);
-        defer built.deinit(failing.allocator());
-        if (!failing.has_induced_failure) break;
-        try std.testing.expectEqual(@intFromPtr(&fallback.entries), @intFromPtr(built.envp));
-        try std.testing.expect(built.entry == null and built.pointers == null);
-        try std.testing.expect(built.envp[0] == null);
-    }
-}
-
-test "a picker environment built from a cleared environment carries the query entry alone" {
-    const gpa = std.testing.allocator;
-    var fallback: PickerEnvpFallback = .{};
-
-    // A shell that cleared its environment leaves libc's `environ` null, which is read as an empty environment, so the picker gets the query entry alone and the sentinel follows it.
-    const with_query = buildPickerEnvp(gpa, null, "git sta", &fallback);
-    defer with_query.deinit(gpa);
-    try std.testing.expectEqualStrings(wire.query_env_name ++ "=git sta", std.mem.span(with_query.envp[0].?));
-    try std.testing.expect(with_query.envp[1] == null);
-
-    // With no query either, the array holds no entry at all and the sentinel is what `execve` reads first.
-    const no_query = buildPickerEnvp(gpa, null, null, &fallback);
-    defer no_query.deinit(gpa);
-    try std.testing.expect(no_query.envp[0] == null);
-}
-
-test "the allocation-failure fallback carries the query only while it fits its small entry buffer" {
-    const inherited = [_:null]?[*:0]const u8{ "PATH=/bin", "TERM=xterm" };
-    var fallback: PickerEnvpFallback = .{};
-
-    // A query that fits the fallback entry is the one entry `execve` reads, and the sentinel follows it.
-    const fits = try std.testing.allocator.allocSentinel(u8, picker_fallback_query_max_bytes, 0);
-    defer std.testing.allocator.free(fits);
-    @memset(fits, 'q');
-    var failing_fits = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    const built_fits = buildPickerEnvp(failing_fits.allocator(), &inherited, fits, &fallback);
-    defer built_fits.deinit(failing_fits.allocator());
-    try std.testing.expect(failing_fits.has_induced_failure);
-    try std.testing.expectEqual(@intFromPtr(&fallback.entries), @intFromPtr(built_fits.envp));
-    const carried = std.mem.span(built_fits.envp[0].?);
-    try std.testing.expectEqual(wire.query_env_name.len + 1 + picker_fallback_query_max_bytes, carried.len);
-    try std.testing.expect(std.mem.startsWith(u8, carried, wire.query_env_name ++ "="));
-    try std.testing.expectEqualSlices(u8, fits[0..picker_fallback_query_max_bytes], carried[wire.query_env_name.len + 1 ..]);
-    try std.testing.expect(built_fits.envp[1] == null);
-
-    // One byte more does not fit, so the fallback leaves the query out rather than truncating it, and the array is empty and still terminated.
-    const over = try std.testing.allocator.allocSentinel(u8, picker_fallback_query_max_bytes + 1, 0);
-    defer std.testing.allocator.free(over);
-    @memset(over, 'q');
-    var failing_over = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    const built_over = buildPickerEnvp(failing_over.allocator(), &inherited, over, &fallback);
-    defer built_over.deinit(failing_over.allocator());
-    try std.testing.expect(failing_over.has_induced_failure);
-    try std.testing.expectEqual(@intFromPtr(&fallback.entries), @intFromPtr(built_over.envp));
-    try std.testing.expect(built_over.envp[0] == null);
-}
-
 test "pick hands the prompt line to a real child in its environment, not in its arguments" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -3105,160 +2419,6 @@ test "pick leaves the picker's environment without a query when the prompt line 
     defer gpa.free(query);
     try std.testing.expectEqualStrings("", query);
     try std.testing.expect(noChildrenLeft());
-}
-
-test "runPicker reads a reply, reports an unread frame stream and an exec failure, and restores SIGPIPE and the SIGCHLD mask" {
-    const gpa = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const ok_dir = try makePickerDir(gpa, &tmp, "ok", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'a1\\n'\n");
-    defer gpa.free(ok_dir);
-    const early_dir = try makePickerDir(gpa, &tmp, "early", "#!/bin/sh\nexit 0\n");
-    defer gpa.free(early_dir);
-
-    const ok_path = try std.fmt.allocPrintSentinel(gpa, "{s}/bash-fuzzy-history-search", .{ok_dir}, 0);
-    defer gpa.free(ok_path);
-    const early_path = try std.fmt.allocPrintSentinel(gpa, "{s}/bash-fuzzy-history-search", .{early_dir}, 0);
-    defer gpa.free(early_path);
-
-    // A live child that reads the frames and prints a reply returns the parsed reply, and the child is reaped.
-    const frames = "echo one\x00echo two\x00";
-    try std.testing.expectEqual(PickOutcome{ .reply = .{ .accept = 1 } }, runPicker(ok_path, frames, ""));
-    try std.testing.expect(noChildrenLeft());
-
-    // A child that exits before reading a stream larger than the pipe buffer makes the frame write fail; the child's own exit 0 is not an exec failure, and the child is reaped.
-    const big = try gpa.alloc(u8, 128 * 1024);
-    defer gpa.free(big);
-    @memset(big, 'x');
-
-    // The SIGPIPE disposition is ignored during the frame write and put back afterwards, so an EPIPE delivers no signal and the caller's own handler survives. The `SIGCHLD` block is lifted on this path as well as on the normal one: with the reaper installed the child's `SIGCHLD` sits pending until the mask stops blocking it, so a restore this path dropped would leave the counter at 0.
-    const custom = std.posix.Sigaction{ .handler = .{ .handler = &testSigpipeHandler }, .mask = std.posix.sigemptyset(), .flags = 0 };
-    const original = replaceSigpipe(custom);
-    defer _ = replaceSigpipe(original);
-    test_sigpipe_deliveries = 0;
-    {
-        const reaper = std.posix.Sigaction{ .handler = .{ .handler = &testSigchldReaper }, .mask = std.posix.sigemptyset(), .flags = 0 };
-        var previous_chld: std.posix.Sigaction = undefined;
-        std.posix.sigaction(.CHLD, &reaper, &previous_chld);
-        defer std.posix.sigaction(.CHLD, &previous_chld, null);
-        test_sigchld_deliveries = 0;
-        test_sigchld_reaped_children = 0;
-        try std.testing.expectEqual(PickOutcome{ .failed = error.PickerFrameWriteFailed }, runPicker(early_path, big, ""));
-        try std.testing.expect(test_sigchld_deliveries >= 1);
-        try std.testing.expectEqual(@as(usize, 0), test_sigchld_reaped_children);
-    }
-    try std.testing.expectEqual(@as(usize, 0), test_sigpipe_deliveries);
-    var current: std.posix.Sigaction = undefined;
-    std.posix.sigaction(.PIPE, null, &current);
-    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, &testSigpipeHandler), current.handler.handler);
-    try std.testing.expect(noChildrenLeft());
-
-    // A path that does not exist fails execve in the child and is reported as an exec failure with the child reaped.
-    try std.testing.expectEqual(PickOutcome{ .failed = error.PickerExecFailed }, runPicker("/nonexistent/bash-fuzzy-history-search", frames, ""));
-    try std.testing.expect(noChildrenLeft());
-
-    // A picker that reads the frames and then dies by a signal without writing a reply is its own outcome rather than a picker that exited without a reply, so the line `pick` writes can name the signal.
-    const killed_dir = try makePickerDir(gpa, &tmp, "killed", "#!/bin/sh\ncat >/dev/null || exit 1\nkill -9 $$\n");
-    defer gpa.free(killed_dir);
-    const killed_path = try std.fmt.allocPrintSentinel(gpa, "{s}/bash-fuzzy-history-search", .{killed_dir}, 0);
-    defer gpa.free(killed_path);
-    try std.testing.expectEqual(PickOutcome{ .killed = 9 }, runPicker(killed_path, frames, ""));
-    try std.testing.expect(noChildrenLeft());
-
-    // A picker that writes a reply and then exits with the setup-failure status is honored: a foreign `bash-fuzzy-history-search` on PATH is such a wrapper when its last command is not found, and the reply it wrote is the answer it was asked for.
-    const answered_dir = try makePickerDir(gpa, &tmp, "answered", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'a1\\n'\nno-such-command\n");
-    defer gpa.free(answered_dir);
-    const answered_path = try std.fmt.allocPrintSentinel(gpa, "{s}/bash-fuzzy-history-search", .{answered_dir}, 0);
-    defer gpa.free(answered_path);
-    try std.testing.expectEqual(PickOutcome{ .reply = .{ .accept = 1 } }, runPicker(answered_path, frames, ""));
-    try std.testing.expect(noChildrenLeft());
-
-    // A picker that answers and then closes its stdin early loses the frame stream, and the reply it wrote is honored on that path too rather than reported as a stopped picker.
-    const answered_early_dir = try makePickerDir(gpa, &tmp, "answered_early", "#!/bin/sh\nprintf 'd1\\n'\nexec 0<&-\nexit 0\n");
-    defer gpa.free(answered_early_dir);
-    const answered_early_path = try std.fmt.allocPrintSentinel(gpa, "{s}/bash-fuzzy-history-search", .{answered_early_dir}, 0);
-    defer gpa.free(answered_early_path);
-    try std.testing.expectEqual(PickOutcome{ .reply = .{ .delete = 1 } }, runPicker(answered_early_path, big, ""));
-    try std.testing.expect(noChildrenLeft());
-
-    // With descriptors 0 and 1 closed, the pipes take those numbers; the child's fd-numbering guard keeps its own stdin and stdout open, so the picker still reads the frames and replies.
-    {
-        const saved_in = std.c.dup(std.posix.STDIN_FILENO);
-        const saved_out = std.c.dup(std.posix.STDOUT_FILENO);
-        std.debug.assert(saved_in >= 0 and saved_out >= 0);
-        defer {
-            _ = dup2(saved_in, std.posix.STDIN_FILENO);
-            _ = dup2(saved_out, std.posix.STDOUT_FILENO);
-            _ = close(saved_in);
-            _ = close(saved_out);
-        }
-        _ = close(std.posix.STDIN_FILENO);
-        _ = close(std.posix.STDOUT_FILENO);
-        try std.testing.expectEqual(PickOutcome{ .reply = .{ .accept = 1 } }, runPicker(ok_path, frames, ""));
-        try std.testing.expect(noChildrenLeft());
-    }
-}
-
-test "runPicker honors the reply when a SIGCHLD handler in the process reaps children" {
-    const gpa = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const ok_dir = try makePickerDir(gpa, &tmp, "reaper_ok", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'a1\\n'\n");
-    defer gpa.free(ok_dir);
-    const ok_path = try std.fmt.allocPrintSentinel(gpa, "{s}/bash-fuzzy-history-search", .{ok_dir}, 0);
-    defer gpa.free(ok_path);
-
-    // Install the kind of `SIGCHLD` handler an interactive bash has before calling `runPicker`: it reaps every exited child with `waitpid(-1, ..., WNOHANG)`. Without the block across the fork and the wait, the handler reaps the picker before `waitChild` runs and `runPicker` reports a failed wait instead of the reply; with the block it runs only after `waitChild` has reaped the child, so it reaps nothing and the reply is honored.
-    const reaper = std.posix.Sigaction{ .handler = .{ .handler = &testSigchldReaper }, .mask = std.posix.sigemptyset(), .flags = 0 };
-    var previous: std.posix.Sigaction = undefined;
-    std.posix.sigaction(.CHLD, &reaper, &previous);
-    defer std.posix.sigaction(.CHLD, &previous, null);
-    test_sigchld_deliveries = 0;
-    test_sigchld_reaped_children = 0;
-
-    try std.testing.expectEqual(PickOutcome{ .reply = .{ .accept = 1 } }, runPicker(ok_path, "echo one\x00", ""));
-    try std.testing.expect(test_sigchld_deliveries >= 1);
-    try std.testing.expectEqual(@as(usize, 0), test_sigchld_reaped_children);
-    try std.testing.expect(noChildrenLeft());
-}
-
-test "every runPicker failure has its own diagnostic line" {
-    // The pipe, signal-block, fork, reply-read and wait failures cannot be provoked without exhausting or corrupting the process's resources, so their mapping is pinned here while the real-child tests drive the exec, frame-write, signalled-child and reply paths.
-    const cases = [_]struct { err: PickerError, want: []const u8 }{
-        .{ .err = error.PickerPipeFailed, .want = "bash_history_autocomplete: could not create the pipes for the picker\n" },
-        .{ .err = error.PickerSignalBlockFailed, .want = "bash_history_autocomplete: could not block SIGCHLD before running the picker\n" },
-        .{ .err = error.PickerForkFailed, .want = "bash_history_autocomplete: could not fork to run the picker\n" },
-        .{ .err = error.PickerFrameWriteFailed, .want = "bash_history_autocomplete: the picker stopped before the history was sent\n" },
-        .{ .err = error.PickerReplyReadFailed, .want = "bash_history_autocomplete: could not read the picker's reply\n" },
-        .{ .err = error.PickerWaitFailed, .want = "bash_history_autocomplete: could not wait for the picker\n" },
-        .{ .err = error.PickerExecFailed, .want = "bash_history_autocomplete: could not start the picker\n" },
-        .{ .err = error.PickerNoReply, .want = "bash_history_autocomplete: the picker exited without a reply\n" },
-    };
-    for (cases) |case| {
-        try std.testing.expectEqualStrings(case.want, pickerFailureMessage(case.err));
-    }
-
-    // A child killed by a signal is no `PickerError` at all: its line names the signal number the wait status carried, so a signalled death never reads as a picker that exited without a reply.
-    var killed_buf: [96]u8 = undefined;
-    try std.testing.expectEqualStrings("bash_history_autocomplete: the picker was killed by signal 9\n", pickerKilledMessage(&killed_buf, 9));
-
-    // Every variant of `PickerError` appears in the table, iterated from the error set itself, so a variant added without a line fails here rather than reaching a user as silence.
-    inline for (@typeInfo(PickerError).error_set.error_names.?) |name| {
-        var listed = false;
-        for (cases) |case| {
-            if (std.mem.eql(u8, @errorName(case.err), name)) listed = true;
-        }
-        try std.testing.expect(listed);
-    }
-
-    // The lines are pairwise distinct, so no two failures read the same to a user trying to tell them apart.
-    for (cases, 0..) |case, i| {
-        for (cases[i + 1 ..]) |other| {
-            try std.testing.expect(!std.mem.eql(u8, pickerFailureMessage(case.err), pickerFailureMessage(other.err)));
-        }
-    }
 }
 
 test "an index past the history list reads no entry" {

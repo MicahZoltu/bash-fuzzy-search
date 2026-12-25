@@ -4,7 +4,7 @@
 //! It assumes Linux on LP64 with glibc 2.34 or newer, where `dlsym` lives in libc and needs no `libdl`, and bash 5.2 or newer with readline 8.2 or newer, whose LP64 C struct layouts it mirrors by hand in `src/bash/abi.zig`; only readline's version is checked at load, and only against the 8.2 lower bound, so the bash-side layouts and readline's internals are assumed and a newer readline loads with its layouts unverified.
 //! It also assumes `HISTTIMEFORMAT` is set, so bash marks each entry's boundary in the history file and a command spanning several lines reloads as one entry.
 //! A load under a readline older than 8.2, as `rl_readline_version` reports it, fails, naming the version it found, and a load also fails, naming the symbol, when the shell exports no address for any symbol in `Raw`: those include the readline history functions `clear_history`, `read_history`, `read_history_range`, `using_history`, `write_history`, `history_truncate_file`, `remove_history`, `free_history_entry`, `history_list`, `where_history` and `history_set_pos`, bash's `get_string_value` and `bind_variable`, and the counters `history_lines_in_file`, `history_lines_read_from_file` and `history_lines_this_session`, so a shell that exports no address for any one of them loses the hint as well. `history_lines_in_file` and `history_lines_this_session` are bash's alone, where libreadline 8.2 exports neither, while `history_lines_read_from_file` lives in readline and libreadline 8.2 exports it: the bash measured here links readline statically (`ldd /bin/bash` lists only libtinfo and libc), so `nm -D /bin/bash` lists all three counters and `RTLD_DEFAULT` resolves its own copies.
-//! `pick` allocates its frame buffer and the copies it hands to `bind_variable` and `deleteHistoryText` with the C allocator, the pointer array and entry string that carry the query to the picker in its environment are allocated in `buildPickerEnvp` and freed in `runPicker` unless that allocation fails, when the query entry goes into a small buffer in `runPicker`'s own frame, or is left out when it does not fit there, and nothing is owned, and every buffer the plugin owns is freed before it returns.
+//! `pick` allocates its frame buffer, the picker path and the query copy with the allocator the builtin hands it, the C allocator, and the copies it hands to `bind_variable` and `deleteHistoryText` with `strdup`, each freed once its call returns; the pointer array and entry string that carry the query to the picker in its environment are allocated in `buildPickerEnvp` and freed in `runPicker` unless that allocation fails, when the query entry goes into a small buffer in `runPicker`'s own frame, or is left out when it does not fit there, and nothing is owned, and every buffer the plugin owns is freed before it returns.
 //! `rl_point`, `rl_end`, `rl_key_sequence_length` and `history_length` are read from readline's live state and checked as far as those values allow: `currentLine` returns null when `point <= 0` or `end < point`, `wholeLine` returns null when readline reports a null buffer, whatever `end` is, or `end < 0`, and `""` when `end == 0` over a non-null buffer, `guards` clamps both non-negative, `keyFallback` reads the key sequence readline reports only when its length matches the binding's, and the history walk stops at the array's null entry as well as at `history_length`, so a desynced length cannot walk past the terminator.
 //! What stays taken on trust, none of which a check inside the process can verify:
 //! - That readline's history functions act on the list `history_list` reports and on the position readline keeps for it, and that calling them from a builtin, including from inside a `bind -x` widget while readline is mid-dispatch, is safe because bash's own `history -r`, `history -d`, `history -a` and `history -w` make the same calls.
@@ -17,22 +17,20 @@
 //! - That bash and readline keep the LP64 layouts mirrored above unchanged and readline only appends to its `RL_STATE_*` block, in every newer release the load accepts, so the offsets and the bit values taken from bash 5.2 and readline 8.2 stay valid.
 
 const std = @import("std");
-const wire = @import("wire.zig");
 const abi = @import("bash/abi.zig");
-const adapters = @import("bash/adapters.zig");
 const ports = @import("bash/ports.zig");
 const symbols = @import("bash/syms.zig");
 const policy = @import("hint/policy.zig");
 const render = @import("hint/render.zig");
-const outcome = @import("proc/outcome.zig");
-const spawn = @import("proc/spawn.zig");
+const readline = @import("plugin/session.zig");
+const pick = @import("plugin/pick.zig");
 const store = @import("history/store.zig");
 
-const Reply = wire.Reply;
+const Session = readline.Session;
 const Syms = symbols.Syms;
 
-// The libc entry points this file calls, each declared beside the code calling it: `src/bash/adapters.zig` declares the two the output port writes through, `src/proc/spawn.zig` the pipes, fork, execve and wait of the picker child, and the tests below the five their fixtures call themselves.
-// `writeStderr` reads `std.posix.errno`, and the tests reach `dup`, `fmemopen`, `fclose` and `FILE` through `std.c` and declare `ftell` beside the paint fixture; all of them consult libc only because `build.zig` links libc, so the plugin's dependence on libc outlives these declarations.
+// The libc entry points each file calls, declared beside the code calling them: this file declares the `dlsym` the load resolves through, `src/bash/adapters.zig` the two the output port writes through, `src/proc/spawn.zig` the pipes, fork, execve and wait of the picker child, `src/plugin/session.zig` `getenv`, `src/plugin/pick.zig` the stderr write and the two copies a reply is handed, and the tests of each file the ones their fixtures call themselves.
+// `writeStderr` reads `std.posix.errno`, and the tests reach `dup`, `fmemopen`, `fclose` and `FILE` through `std.c` and declare `ftell`, `pipe`, `dup2`, `close`, `read` and `waitpid` beside their fixtures; all of them consult libc only because `build.zig` links libc, so the plugin's dependence on libc outlives these declarations.
 
 /// `void *dlsym (void *handle, const char *name)`: resolves a readline symbol out of the shell that loaded the plugin, so the library links no readline symbol and every readline address arrives by name at load time.
 extern "c" fn dlsym(handle: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
@@ -52,545 +50,68 @@ const real_dlsym: ports.Dlsym = .{ .ctx = @ptrCast(&shell_handle), .f = dlsymInS
 /// The symbol-lookup port the load resolves through, which a test replaces with a fake that makes one symbol go missing.
 var shell_dlsym: ports.Dlsym = real_dlsym;
 
-extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
+/// The plugin's whole mutable state, which the `callconv(.c)` thunks below forward readline's calls to.
+var session: Session = .{ .entry_points = .{
+    .prep = &ourPrep,
+    .deprep = &ourDeprep,
+    .redisplay = &ourRedisplay,
+    .attempted_completion = &ourAttemptedCompletion,
+    .accept_forward_char = &acceptForwardChar,
+    .accept_end_of_line = &acceptEndOfLine,
+    .accept_complete = &acceptComplete,
+    .submit_line = &submitLine,
+} };
 
-/// `char *getenv (const char *)`, read on every redisplay so the hint follows a `TERM` the shell changed.
-extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
-
-/// `char *strdup (const char *)`: copies an entry's text and the decimal point for `bind_variable`, which copies the value again, so each copy is freed once the call returns.
-extern "c" fn strdup(text: [*:0]const u8) ?[*:0]u8;
-
-/// `void free (void *)`: releases a `strdup`ed copy.
-extern "c" fn free(ptr: ?*anyopaque) void;
-
-/// Walks `entries` as `history_list` stores them, oldest first, backwards so the newest entry that starts with `line` and is longer supplies the hint; a null entry ends the walk, and an entry readline holds without a line is skipped.
-/// A candidate is rejected on its length and prefix before `classifyLine` looks at a byte of it, so a keystroke that matches nothing classifies nothing, and the entry is read no further than `line.len + ghost_max_bytes + 1` bytes, the longest suffix a hint can draw plus its sentinel; an entry with no sentinel inside those bytes is passed over, so history holds no hint for it.
-/// The suffix keeps the entry's own sentinel, so a widget can hand it straight back to readline without copying it.
-fn findHistoryGhost(line: []const u8, entries: []const ?*abi.HistEntry) ?[:0]const u8 {
-    const limit = line.len + policy.ghost_max_bytes + 1;
-    var i = entries.len;
-    while (i > 0) {
-        i -= 1;
-        const entry = entries[i] orelse break;
-        const text = entry.line orelse continue;
-        const cand = store.boundedLine(text, limit) orelse continue;
-        const suffix = policy.ghostSuffix(line, cand) orelse continue;
-        if (!policy.classifyLine(cand)) continue;
-        return suffix;
-    }
-    return null;
+/// `rl_prep_term_function`: readline has just taken the terminal.
+fn ourPrep(meta_flag: c_int) callconv(.c) void {
+    session.prep(meta_flag);
 }
 
-/// The key sequences the widgets go on. Every sequence keeps the command it held before the plugin took it over while no hint is on the row, so binding them adds nothing but the accept.
-const bindings = [_]policy.Binding{
-    .{ .keyseq = "\x1b[C", .widget = &acceptForwardChar, .default = .forward_char }, // Right arrow.
-    .{ .keyseq = "\x1bOC", .widget = &acceptForwardChar, .default = .forward_char }, // Right arrow in application cursor mode.
-    .{ .keyseq = "\x1b[F", .widget = &acceptEndOfLine, .default = .end_of_line }, // End.
-    .{ .keyseq = "\x1bOF", .widget = &acceptEndOfLine, .default = .end_of_line }, // End in application cursor mode.
-    .{ .keyseq = "\t", .widget = &acceptComplete, .default = .complete }, // Tab (`\C-i`).
-    .{ .keyseq = "\r", .widget = &submitLine, .default = .newline }, // Enter (`\C-m`).
-    .{ .keyseq = "\n", .widget = &submitLine, .default = .newline }, // Line feed (`\C-j`).
-};
-
-/// One row per keymap the widgets go into, each holding the same table, so a lookup goes through the row of the map readline is executing in.
-const bindings_by_map: [policy.keymap_count][]const policy.Binding = @splat(&bindings);
-
-/// The emacs map for the default editing mode and vi's insertion map, so a vi-mode line accepts a hint the same way.
-fn bindingMaps(s: *const Syms) [policy.keymap_count]abi.Keymap {
-    return .{ s.emacs_standard_keymap, s.vi_insertion_keymap };
+/// `rl_deprep_term_function`: readline is giving the terminal back.
+fn ourDeprep() callconv(.c) void {
+    session.deprep();
 }
 
-// The plugin's mutable global state, each slot shared by at least two of load, prep, deprep, unload and accept, and every invariant below holding across all of them:
-// `syms` holds the table a successful load resolved until the process exits, so a second load installs nothing twice and the widgets still have a table to read after an unload; a load whose readline version check fails clears it again, so a refused shell keeps no table, and the test-only `resetHookState` clears it between fixtures.
-// `prep_depth` counts the readline sessions the prep wrapper is inside, so exactly one outermost prep installs the redisplay and completion hooks and the key bindings, and exactly one outermost deprep takes them out again.
-// `term_hooked` with `original_prep` and `original_deprep`, `saved_redisplay`, `saved_completion` with `completion_hooked`, and `saved_bindings` record only what the plugin itself displaced: each is set only while the plugin holds that slot and cleared only once the outermost deprep or the unload has put it back, so no prep can record the plugin's own widget as its predecessor.
-// A saved original slot that is null is a state these invariants forbid, and the wrappers read that slot before forwarding: with a null one they return early, so readline's own prep, deprep or redisplay is skipped rather than called through nothing.
-// `hook_written_over` records that a slot the plugin installed into holds another function now: the deprep path observes that but has no one to report it to, so the record outlives the saved pointers it was seen with and the unload warns on it as well.
-// `ghost_painted` is true while a hint of this plugin is on the row and false once it is erased, so a key that arrives with no hint leaves the line to readline.
-// `last_tab_command` holds the command the Tab widget ran on the previous key, or null when that key accepted a hint or no Tab has run, so a repeated Tab knows which completion command readline would have seen twice.
-// `ghost_buf` is scratch for one redisplay's escape sequence: it is zeroed when the hint leaves the row and when the session's hooks are restored, so no history text stays in the plugin's data once the hint is off screen.
-var syms: ?Syms = null;
-var prep_depth: usize = 0;
-var term_hooked: bool = false;
-var original_prep: ?abi.IntFn = null;
-var original_deprep: ?abi.VoidFn = null;
-var saved_redisplay: ?abi.VoidFn = null;
-var saved_completion: ?abi.AttemptedCompletionFn = null;
-var completion_hooked: bool = false;
-var saved_bindings: [policy.keymap_count][bindings.len]?abi.CommandFn = @splat(@splat(null));
-var hook_written_over: bool = false;
-var ghost_painted: bool = false;
-var last_tab_command: ?abi.CommandFn = null;
+/// `rl_redisplay_function` while the plugin owns the redisplay.
+fn ourRedisplay() callconv(.c) void {
+    session.redisplay();
+}
 
-var ghost_buf: [policy.ghost_max_bytes + render.ghost_open.len + render.ghost_close.len]u8 = undefined;
+/// `rl_attempted_completion_function` while the plugin owns the completion hook.
+fn ourAttemptedCompletion(text: [*:0]const u8, start: c_int, end: c_int) callconv(.c) ?*anyopaque {
+    return session.attemptedCompletion(text, start, end);
+}
 
-/// Writes `bytes` to the shell's stderr; when the diagnostic itself cannot be written there is nowhere left to report it.
-/// A `write` that reports no progress ends the attempt, so a descriptor that accepts nothing cannot spin this loop forever.
-fn writeStderr(bytes: []const u8) void {
-    var off: usize = 0;
-    while (off < bytes.len) {
-        const rc = write(std.posix.STDERR_FILENO, bytes.ptr + off, bytes.len - off);
-        switch (std.posix.errno(rc)) {
-            .SUCCESS => {
-                if (rc <= 0) return;
-                off += @intCast(rc);
-            },
-            .INTR => {},
-            else => return,
-        }
-    }
+/// Right arrow: the widget the plugin binds over the key.
+fn acceptForwardChar(count: c_int, key: c_int) callconv(.c) c_int {
+    return session.acceptForwardChar(count, key);
+}
+
+/// End: the widget the plugin binds over the key.
+fn acceptEndOfLine(count: c_int, key: c_int) callconv(.c) c_int {
+    return session.acceptEndOfLine(count, key);
+}
+
+/// Tab: the widget the plugin binds over the key.
+fn acceptComplete(count: c_int, key: c_int) callconv(.c) c_int {
+    return session.acceptComplete(count, key);
+}
+
+/// Enter: the widget the plugin binds over the key.
+fn submitLine(count: c_int, key: c_int) callconv(.c) c_int {
+    return session.submitLine(count, key);
 }
 
 /// Writes the one line naming the symbol the shell does not export, so a failed `enable -f` says which readline symbol the plugin could not resolve.
 fn reportMissing(symbol: []const u8) void {
     var buf: [symbols.missing_symbol_buf_bytes]u8 = undefined;
-    if (symbols.missingSymbolMessage(&buf, symbol)) |line| writeStderr(line);
+    if (symbols.missingSymbolMessage(&buf, symbol)) |line| pick.writeStderr(line);
 }
 
 /// Names the readline version the shell exports, so a failed `enable -f` says which readline the plugin cannot work with.
 fn reportUnsupportedVersion(found: c_int) void {
     var buf: [symbols.unsupported_version_buf_bytes]u8 = undefined;
-    if (symbols.unsupportedVersionMessage(&buf, found)) |line| writeStderr(line);
-}
-
-/// Whether the terminal is the one readline offers no cursor control for; an unset `TERM` counts as dumb, since nothing is known about what the escape sequences would do there.
-fn terminalDumb() bool {
-    const term = getenv("TERM") orelse return true;
-    return std.mem.eql(u8, std.mem.span(term), "dumb");
-}
-
-/// The text left of the point, read straight out of `rl_line_buffer`; null when readline reports a point outside the line, which no redisplay should, but the hook does not rely on it.
-fn currentLine(s: *const Syms) ?[]const u8 {
-    const point = s.point.*;
-    const end = s.end.*;
-    if (point <= 0 or end < point) return null;
-    const buffer = s.line_buffer.* orelse return null;
-    return buffer[0..@intCast(point)];
-}
-
-/// The whole prompt line, read straight out of `rl_line_buffer` to the `rl_end` bytes readline reports, regardless of where the point is. It is null when readline reports a null buffer, even when `end == 0`, or a negative end, and `""` when `end == 0` over a non-null buffer; the slice aliases readline's live line buffer, so it is valid only until readline next mutates that buffer, and no caller holds it across a readline call. `currentLine` deliberately stops at the point instead.
-fn wholeLine(s: *const Syms) ?[]const u8 {
-    const buffer = s.line_buffer.* orelse return null;
-    const end = s.end.*;
-    if (end < 0) return null;
-    if (end == 0) return "";
-    return buffer[0..@intCast(end)];
-}
-
-/// The key sequence readline is executing, or null when readline reports none or reports a negative length.
-fn executingKeyseq(s: *const Syms) ?[]const u8 {
-    const length = s.key_sequence_length.*;
-    if (length <= 0) return null;
-    const bytes = s.executing_keyseq.* orelse return null;
-    return bytes[0..@intCast(length)];
-}
-
-/// Copies the live readline state into the plain guard value `ghostAllowed` decides on. `term_dumb` and `depth` arrive from the caller, so the only state the function reads is the `Syms` it is given and a test can call it without touching the plugin's own globals.
-fn guards(s: *const Syms, line: []const u8, term_dumb: bool, depth: usize) policy.Guards {
-    const state = s.readline_state.*;
-    const point = s.point.*;
-    const end = s.end.*;
-    return .{
-        .done = s.done.* != 0,
-        .point = if (point > 0) @intCast(point) else 0,
-        .end = if (end > 0) @intCast(end) else 0,
-        .searching = state & (abi.rl_state_isearch | abi.rl_state_nsearch | abi.rl_state_search) != 0,
-        .completing = state & abi.rl_state_completing != 0,
-        .in_signal_handler = state & abi.rl_state_sighandler != 0,
-        .char_search = state & abi.rl_state_charsearch != 0,
-        .numeric_arg = state & abi.rl_state_numericarg != 0,
-        .vi_motion = state & abi.rl_state_vimotion != 0,
-        .vi_movement_keymap = s.keymap.* == s.vi_movement_keymap,
-        .prep_depth = depth,
-        .term_dumb = term_dumb,
-        .horizontal_scroll = s.horizontal_scroll_mode.* != 0,
-        .line_printable = policy.classifyLine(line),
-    };
-}
-
-/// The one line `pick` writes when the reload left nothing to pick, whether the shell handed back no history list at all or an empty one.
-const empty_history_message = "bash_history_autocomplete: history is empty\n";
-
-/// The most prompt-line bytes `pick` passes the picker in the `wire.query_env_name` environment entry, comfortably below Linux's 128 KiB `MAX_ARG_STRLEN` per-string limit, so an over-long prompt line still starts the picker instead of making `execve` fail with `E2BIG` over that one string. That limit is per string: `argv` and `envp` together are bounded by a quarter of `RLIMIT_STACK`, which the shell's own exported environment also consumes, so under a low stack limit `execve` can still fail with `E2BIG`, and `pick` then writes its start-failure line and leaves the prompt unchanged.
-const query_max_bytes: usize = 65536;
-
-/// The `pick` subcommand: reloads the history file, hands every entry to the picker over a NUL-framed stream, and applies the reply; every failure writes at most one diagnostic line naming no history text and returns 0, so a `bind -x` widget never errors the prompt.
-/// Accept puts the picked entry on the prompt through `READLINE_LINE` and `READLINE_POINT`, delete removes the picked entry and every byte-equal copy from the history list and rewrites the history file when it removed at least one, so a delete that matches nothing leaves the file untouched, and cancel leaves the prompt alone; every reply follows the reload `refreshHistory` does before the picker runs, which replaces the in-memory list with the history file's contents and so drops any command this shell had not yet appended with `history -a`. A delete of an entry whose stored text is empty writes a diagnostic instead of silently doing nothing, and cancel writes nothing. The prompt is unchanged on every failure except a `READLINE_POINT` that fails after `READLINE_LINE` took, whose message says the line has the picked command.
-/// The query is the prompt line, carried to the picker in its environment under `wire.query_env_name` when the prompt line is not empty and left out of that environment when it is empty or readline reports none, cut at `query_max_bytes` bytes, a cut at a byte boundary that can split a multibyte character; a cancel touches no variable and an accept still sets `READLINE_LINE` and `READLINE_POINT` exactly as before.
-fn pick(s: *const Syms) c_int {
-    const gpa = std.heap.c_allocator;
-    const histfile = s.get_string_value("HISTFILE") orelse {
-        writeStderr("bash_history_autocomplete: no HISTFILE is set, so there is no history file to read\n");
-        return 0;
-    };
-    store.refreshHistory(s, histfile);
-    const entries = if (s.history_list()) |list| store.historyEntries(list, s.history_length.*) else &[_]?*abi.HistEntry{};
-    if (entries.len == 0) {
-        writeStderr(empty_history_message);
-        return 0;
-    }
-    const frames = store.marshalHistoryEntries(gpa, entries) catch |err| {
-        const msg = switch (err) {
-            error.MissingEntryText => "bash_history_autocomplete: a history entry has no text\n",
-            error.OutOfMemory => "bash_history_autocomplete: out of memory\n",
-            error.HistoryTooLarge => "bash_history_autocomplete: the history is larger than the picker accepts\n",
-        };
-        writeStderr(msg);
-        return 0;
-    };
-    defer gpa.free(frames);
-    const picker = spawn.resolvePicker(gpa, if (s.get_string_value("PATH")) |value| std.mem.span(value) else null) catch |err| {
-        switch (err) {
-            error.OutOfMemory => writeStderr("bash_history_autocomplete: out of memory\n"),
-        }
-        return 0;
-    };
-    const picker_path = picker orelse {
-        writeStderr("bash_history_autocomplete: bash-fuzzy-history-search is not on PATH\n");
-        return 0;
-    };
-    defer gpa.free(picker_path);
-    const line = wholeLine(s) orelse "";
-    const query_line = line[0..@min(line.len, query_max_bytes)];
-    const owned_query: ?[:0]u8 = if (query_line.len == 0) null else gpa.dupeSentinel(u8, query_line, 0) catch {
-        writeStderr("bash_history_autocomplete: out of memory\n");
-        return 0;
-    };
-    defer if (owned_query) |text| gpa.free(text);
-    const reply: Reply = switch (spawn.runPicker(picker_path, frames, owned_query)) {
-        .reply => |parsed| parsed,
-        .failed => |err| {
-            writeStderr(outcome.pickerFailureMessage(err));
-            return 0;
-        },
-        .killed => |killed_signal| {
-            var line_buf: [96]u8 = undefined;
-            writeStderr(outcome.pickerKilledMessage(&line_buf, killed_signal));
-            return 0;
-        },
-    };
-    // The shell is blocked inside `pick`, so the history list cannot change between the marshal and this reply: an index past that list can only be one the picker was never sent, which only a foreign or wrapper `bash-fuzzy-history-search` on `PATH` answers with.
-    switch (reply) {
-        .accept => |index| {
-            const text = store.entryTextAt(s, index) orelse {
-                writeStderr("bash_history_autocomplete: the picker answered with an index outside the list it was sent\n");
-                return 0;
-            };
-            const line_copy = strdup(text.ptr) orelse {
-                writeStderr("bash_history_autocomplete: out of memory\n");
-                return 0;
-            };
-            defer free(line_copy);
-            if (s.bind_variable("READLINE_LINE", line_copy, 0) == null) {
-                writeStderr("bash_history_autocomplete: cannot set READLINE_LINE, so the prompt is unchanged\n");
-                return 0;
-            }
-            var point_buf: [32]u8 = undefined;
-            // A usize in decimal is at most 20 digits, which with the sentinel fits the 32-byte buffer, so the formatter cannot fail here.
-            const point_text = std.mem.printSentinel(&point_buf, "{d}", .{text.len}, 0) catch unreachable;
-            const point_copy = strdup(point_text.ptr) orelse {
-                writeStderr("bash_history_autocomplete: out of memory\n");
-                return 0;
-            };
-            defer free(point_copy);
-            if (s.bind_variable("READLINE_POINT", point_copy, 0) == null) {
-                writeStderr("bash_history_autocomplete: cannot set READLINE_POINT, so the prompt line has the picked command and the cursor keeps its old position\n");
-                return 0;
-            }
-        },
-        .delete => |index| {
-            const text = store.entryTextAt(s, index) orelse {
-                writeStderr("bash_history_autocomplete: the picker answered with an index outside the list it was sent\n");
-                return 0;
-            };
-            if (text.len == 0) {
-                writeStderr("bash_history_autocomplete: the picked entry is empty, so there is nothing to delete\n");
-                return 0;
-            }
-            const copy = strdup(text.ptr) orelse {
-                writeStderr("bash_history_autocomplete: out of memory\n");
-                return 0;
-            };
-            defer free(copy);
-            if (store.deleteHistoryText(s, std.mem.span(copy)) == 0) return 0;
-            store.persistHistory(s, histfile) catch |err| switch (err) {
-                error.HistoryWriteFailed => {
-                    writeStderr("bash_history_autocomplete: could not write the history file\n");
-                    return 0;
-                },
-            };
-        },
-        .cancel => {},
-    }
-    return 0;
-}
-
-/// The suffix of the newest history entry that starts with `line`, or null when history holds none; `history_length` bounds the walk, the array's own null entry ends it, and the list itself may be absent.
-fn historyGhost(s: *const Syms, line: []const u8) ?[:0]const u8 {
-    const list = s.history_list() orelse return null;
-    return findHistoryGhost(line, store.historyEntries(list, s.history_length.*));
-}
-
-/// Zeroes the buffer the last hint was drawn into; `std.crypto.secureZero` zeroes through a `volatile` slice, so no later redisplay can optimise the clear away.
-fn clearGhostBuf() void {
-    std.crypto.secureZero(u8, &ghost_buf);
-}
-
-/// Erases the hint the previous redisplay painted, from the cursor that `ghost_close` left at the start of the hint text to the end of the row, and clears the buffer the hint was drawn into. A nested readline session never owns the row the hint was painted on, so it leaves the record for the outermost session.
-fn eraseGhost(s: *const Syms) void {
-    if (!ghost_painted or prep_depth != 1) return;
-    ghost_painted = false;
-    clearGhostBuf();
-    adapters.out(s, render.seq_erase);
-}
-
-/// Paints the hint when the guards allow one, history has a match and the columns left on the row can hold part of it; the columns are counted from `_rl_last_c_pos`, the column readline has just left the cursor in.
-fn drawGhost(s: *const Syms, term_dumb: bool) void {
-    const line = currentLine(s) orelse return;
-    if (!policy.ghostAllowed(guards(s, line, term_dumb, prep_depth))) return;
-    const suffix = historyGhost(s, line) orelse return;
-    const cols = adapters.screenColumns(s);
-    const room = @as(i64, cols) - @as(i64, @max(s.last_c_pos.*, 0)) - 1;
-    if (room <= 0) return;
-    const seq = render.seqGhost(&ghost_buf, suffix, @intCast(room));
-    if (seq.len == 0) return;
-    adapters.out(s, seq);
-    ghost_painted = true;
-}
-
-/// The hint a widget accepts: the suffix the line as it stands now extends to, or null when no hint is on the row.
-/// It is recomputed from the buffer and the guard table rather than trusted from the bytes painted last, so a key that arrives while the row holds a hint still accepts only what history matches and the guards allow.
-fn visibleGhost(s: *const Syms, term_dumb: bool) ?[:0]const u8 {
-    if (!ghost_painted) return null;
-    const line = currentLine(s) orelse return null;
-    if (!policy.ghostAllowed(guards(s, line, term_dumb, prep_depth))) return null;
-    return historyGhost(s, line);
-}
-
-/// The command a key runs when no hint is on the row: the one `installKeyBindings` displaced for the key sequence readline executed, in the keymap readline is executing.
-/// The key sequence decides rather than the widget the two aliases of a key share, so a binding the user put on one of them alone survives the plugin, and a key the plugin captured no command for gets readline's own.
-/// The keymap is `_rl_keymap`, the base keymap readline dispatches a key sequence from; `rl_executing_keymap` would not do, since for a multi-key sequence such as `\x1b[F` it holds the last submap instead of the emacs map or vi insertion map the plugin bound the sequence in.
-/// With no executed key sequence, or one that matches no binding the plugin took over, the answer is readline's own default.
-fn keyFallback(s: *const Syms, default: policy.ReadlineDefault) abi.CommandFn {
-    if (executingKeyseq(s)) |executing| {
-        const map = s.keymap.*;
-        for (bindingMaps(s), 0..) |bound_map, map_index| {
-            if (map != bound_map) continue;
-            if (policy.bindingIndex(&bindings_by_map, map_index, executing)) |i| {
-                if (saved_bindings[map_index][i]) |displaced| return displaced;
-            }
-        }
-    }
-    return switch (default) {
-        .forward_char => s.forward_char,
-        .end_of_line => s.end_of_line,
-        .complete => s.complete,
-        .newline => s.newline,
-    };
-}
-
-/// What a widget did with its key: `accepted` is true when the hint on the row went into the line and `status` is what that insert returned, and false when no hint was on the row, where `status` is what the fallback command returned.
-const Outcome = struct {
-    accepted: bool,
-    status: c_int,
-};
-
-/// Accepts the hint on the row: the dim text comes off the row, the rest of the matched history entry goes into the line at the point, and the point ends at the end of the line, which is the whole entry because a hint is only drawn at the end of the line.
-/// With no hint on the row `fallback` runs, so the key keeps the command it held before the plugin took it over.
-fn acceptOr(s: *const Syms, fallback: abi.CommandFn, count: c_int, key: c_int, term_dumb: bool) Outcome {
-    const suffix = visibleGhost(s, term_dumb) orelse return .{ .accepted = false, .status = fallback(count, key) };
-    eraseGhost(s);
-    const status = s.insert_text(suffix);
-    s.point.* = s.end.*;
-    return .{ .accepted = true, .status = status };
-}
-
-/// Right arrow: the fallback moves the point one character right.
-fn acceptForwardChar(count: c_int, key: c_int) callconv(.c) c_int {
-    const s = if (syms) |*v| v else return 0;
-    return acceptOr(s, keyFallback(s, .forward_char), count, key, terminalDumb()).status;
-}
-
-/// End: the fallback moves the point to the end of the line.
-fn acceptEndOfLine(count: c_int, key: c_int) callconv(.c) c_int {
-    const s = if (syms) |*v| v else return 0;
-    return acceptOr(s, keyFallback(s, .end_of_line), count, key, terminalDumb()).status;
-}
-
-/// Tab: the fallback completes, so completion keeps working on a line with no hint.
-/// Readline recognises a second consecutive completion attempt by comparing `rl_last_func` with the completion command, and it records the command it dispatched in `rl_last_func` once that command returns, so a Tab that runs the completion command through this widget leaves the widget itself in the slot and never matches.
-/// A Tab whose predecessor was this same widget running the same fallback therefore puts that fallback back in `rl_last_func` before calling it, which is the value the completion command would have found had Tab stayed bound to it; a first Tab, a Tab after any other command and a Tab that accepted a hint all leave the slot alone, so the first attempt stays a first attempt.
-fn acceptComplete(count: c_int, key: c_int) callconv(.c) c_int {
-    const s = if (syms) |*v| v else return 0;
-    const fallback = keyFallback(s, .complete);
-    // The write lands before `acceptOr` runs, so a Tab that accepts a hint instead leaves a completion command in the slot; that reaches nothing, because readline writes the command it dispatches into `rl_last_func` on the next key and an accept clears `last_tab_command`, so no later Tab reads the value.
-    if (s.last_func.* == &acceptComplete and last_tab_command == fallback) s.last_func.* = fallback;
-    const result = acceptOr(s, fallback, count, key, terminalDumb());
-    last_tab_command = if (result.accepted) null else fallback;
-    return result.status;
-}
-
-/// Enter: clears the hint off the row before readline submits, so the dim text is not left behind on the command line, and never accepts: the line runs as typed.
-fn submitLine(count: c_int, key: c_int) callconv(.c) c_int {
-    const s = if (syms) |*v| v else return 0;
-    eraseGhost(s);
-    return keyFallback(s, .newline)(count, key);
-}
-
-/// Binds `binding.widget` over `binding.keyseq` in `map` and returns the command that was there.
-/// A key sequence readline holds as a macro or as another keymap has no command to fall back to, and one readline has not bound has nothing to restore, so both are left as readline has them.
-fn replaceBinding(s: *const Syms, map: abi.Keymap, binding: policy.Binding) ?abi.CommandFn {
-    var kind: c_int = abi.keymap_kind_unknown;
-    const previous = s.function_of_keyseq(binding.keyseq, map, &kind) orelse return null;
-    if (kind != abi.keymap_isfunc) return null;
-    if (s.bind_keyseq_in_map(binding.keyseq, binding.widget, map) != 0) return null;
-    return previous;
-}
-
-/// A binding the plugin already holds is left alone, so a prep that repeats cannot record the plugin's own widget as its predecessor.
-fn installKeyBindings(s: *const Syms) void {
-    for (bindingMaps(s), 0..) |map, map_index| {
-        for (bindings, 0..) |binding, i| {
-            if (saved_bindings[map_index][i] != null) continue;
-            saved_bindings[map_index][i] = replaceBinding(s, map, binding);
-        }
-    }
-}
-
-/// Puts back the command the plugin displaced for a key it still holds, and leaves alone a key that holds some other command now, such as a `bind` of the user's made while the plugin held the key.
-/// The record of what the plugin displaced is cleared either way, so the next prompt binds the widget over the key again and records the command the key holds then, the user's included, as the command the widget runs while no hint is on the row: that is what keeps a `bind 'TAB: menu-complete'` made while the plugin holds Tab cycling its matches.
-fn restoreKeyBindings(s: *const Syms) void {
-    for (bindingMaps(s), 0..) |map, map_index| {
-        for (bindings, 0..) |binding, i| {
-            const previous = saved_bindings[map_index][i] orelse continue;
-            saved_bindings[map_index][i] = null;
-            if (s.function_of_keyseq(binding.keyseq, map, null) != binding.widget) continue;
-            _ = s.bind_keyseq_in_map(binding.keyseq, previous, map);
-        }
-    }
-}
-
-/// `rl_redisplay_function` while the plugin owns the redisplay: erase the hint the previous redisplay painted, let readline draw the line and place the cursor, then paint the hint for the line as it now stands.
-/// Readline calls the hook from its own signal handler, such as SIGWINCH on a resize, with `RL_STATE_SIGHANDLER` set; the plugin writes nothing there and only readline's own redraw runs, since stdio is not async-signal-safe.
-fn ourRedisplay() callconv(.c) void {
-    const s = if (syms) |*v| v else return;
-    const original = saved_redisplay orelse return;
-    if (s.readline_state.* & abi.rl_state_sighandler != 0) {
-        original();
-        return;
-    }
-    eraseGhost(s);
-    original();
-    drawGhost(s, terminalDumb());
-}
-
-/// `rl_prep_term_function`: readline has just taken the terminal. The outermost prep installs the redisplay and completion hooks, binds the accept widgets and keeps the pointers it displaces; a nested prep only counts depth, so it cannot install over the outermost one.
-/// A hook the plugin already holds is left alone, exactly as `installKeyBindings` leaves a binding it already holds, so a prep that repeats cannot record the plugin's own widget as the pointer to call.
-fn ourPrep(meta_flag: c_int) callconv(.c) void {
-    const s = if (syms) |*v| v else return;
-    const original = original_prep orelse return;
-    prep_depth += 1;
-    original(meta_flag);
-    if (prep_depth != 1) return;
-    if (saved_redisplay == null) {
-        saved_redisplay = s.redisplay_function.*;
-        s.redisplay_function.* = &ourRedisplay;
-    }
-    if (!completion_hooked) {
-        saved_completion = s.attempted_completion_function.*;
-        s.attempted_completion_function.* = &ourAttemptedCompletion;
-        completion_hooked = true;
-    }
-    installKeyBindings(s);
-    ghost_painted = false;
-}
-
-/// `rl_deprep_term_function`: readline is giving the terminal back. The outermost deprep erases a hint that is still on the row while readline still owns the terminal and the cursor is where readline left it, which is the hint's own first column on the paths that end the session without a redisplay or a press of the plugin's Enter key, such as a SIGINT; then it puts back the key bindings and the pointers the outermost prep displaced and forgets the hint, since nothing of the redisplay that painted it runs again.
-fn ourDeprep() callconv(.c) void {
-    const s = if (syms) |*v| v else return;
-    const original = original_deprep orelse return;
-    if (prep_depth == 1) eraseGhost(s);
-    if (prep_depth > 0) prep_depth -= 1;
-    original();
-    if (prep_depth == 0) _ = restoreSessionHooks(s);
-}
-
-/// `rl_attempted_completion_function` while the plugin owns the completion hook: a completion listing is about to be written, so the hint row is cleared before the shell's own completion function runs. Returns what the shell's own completion function returns, or null when the shell installed none, which tells readline to use its own default filename completion.
-fn ourAttemptedCompletion(text: [*:0]const u8, start: c_int, end: c_int) callconv(.c) ?*anyopaque {
-    const s = if (syms) |*v| v else return null;
-    eraseGhost(s);
-    const original = saved_completion orelse return null;
-    return original(text, start, end);
-}
-
-/// Restores the redisplay and completion pointers and the key bindings the outermost prep replaced and forgets the hint, so readline's own redisplay, completion function and key commands are back in those slots; the prep and deprep wrappers stay installed here, and `restoreTermHooks` is what takes them out on unload.
-/// The hint record is cleared without erasing the row: the erase belongs to `ourDeprep`, which writes it before readline gives the terminal back, so this path writes nothing to a terminal the plugin no longer owns.
-/// Returns whether a slot the plugin wrote into holds some other function now: the plugin's own hook is then still reachable from that function, so unloading the library would leave it calling into freed code. `bash_history_autocomplete_builtin_unload` reports that, and `hook_written_over` keeps the case for it when the deprep path, which has no one to report it to, saw it first.
-fn restoreSessionHooks(s: *Syms) bool {
-    var stuck = false;
-    if (saved_redisplay) |original| {
-        if (s.redisplay_function.* == &ourRedisplay) {
-            s.redisplay_function.* = original;
-        } else {
-            stuck = true;
-        }
-        saved_redisplay = null;
-    }
-    if (completion_hooked) {
-        if (s.attempted_completion_function.*) |current| {
-            if (current == &ourAttemptedCompletion) {
-                s.attempted_completion_function.* = saved_completion;
-            } else {
-                stuck = true;
-            }
-        }
-        saved_completion = null;
-        completion_hooked = false;
-    }
-    restoreKeyBindings(s);
-    ghost_painted = false;
-    last_tab_command = null;
-    clearGhostBuf();
-    if (stuck) hook_written_over = true;
-    return stuck;
-}
-
-/// Installs the prep and deprep wrappers once; the pointers found in those two slots are the ones `restoreTermHooks` puts back.
-fn installTermHooks(s: *Syms) void {
-    if (term_hooked) return;
-    original_prep = s.prep_term_function.*;
-    original_deprep = s.deprep_term_function.*;
-    s.prep_term_function.* = &ourPrep;
-    s.deprep_term_function.* = &ourDeprep;
-    term_hooked = true;
-}
-
-/// Puts the prep and deprep wrappers back and, through `restoreSessionHooks`, any redisplay, completion or key binding the plugin displaced, so a disabled plugin leaves readline as it found it.
-/// The session depth is reset here as well: an unload while a readline session is live, such as `enable -d` from a `bind -x` widget, leaves no deprep coming, and a counter stuck at one would make the plugin inert from then on.
-/// Returns whether a slot the plugin wrote into holds some other function now, as `restoreSessionHooks` does for the slots it restores.
-fn restoreTermHooks(s: *Syms) bool {
-    var stuck = false;
-    if (term_hooked) {
-        if (original_prep) |original| {
-            if (s.prep_term_function.* == &ourPrep) {
-                s.prep_term_function.* = original;
-            } else {
-                stuck = true;
-            }
-        }
-        if (original_deprep) |original| {
-            if (s.deprep_term_function.* == &ourDeprep) {
-                s.deprep_term_function.* = original;
-            } else {
-                stuck = true;
-            }
-        }
-        original_prep = null;
-        original_deprep = null;
-        term_hooked = false;
-    }
-    prep_depth = 0;
-    return restoreSessionHooks(s) or stuck;
+    if (symbols.unsupportedVersionMessage(&buf, found)) |line| pick.writeStderr(line);
 }
 
 fn trapPanic(msg: []const u8, first_trace_addr: ?usize) noreturn {
@@ -608,7 +129,7 @@ const usage_message = "bash_history_autocomplete: usage: bash_history_autocomple
 
 /// Writes `usage_message` to stderr and returns the status for a usage error, 2.
 fn usageError() c_int {
-    writeStderr(usage_message);
+    pick.writeStderr(usage_message);
     return 2; // Bash's `EX_BADUSAGE`.
 }
 
@@ -621,9 +142,9 @@ fn builtinDispatch(list: ?*abi.WordList) callconv(.c) c_int {
     const subcommand = subcommand_desc.word orelse return usageError();
     if (!std.mem.eql(u8, std.mem.span(subcommand), "pick")) return usageError();
     if (subcommand_node.next != null) return usageError();
-    // Unreachable while the builtin is enabled: `bash_history_autocomplete_builtin_load` returns 0, so bash discards the builtin, when `syms` is null.
-    const s = if (syms) |*v| v else return 1; // Bash's `EXECUTION_FAILURE`.
-    return pick(s);
+    // Unreachable while the builtin is enabled: `bash_history_autocomplete_builtin_load` returns 0, so bash discards the builtin, when `session.syms` is null.
+    const s = if (session.syms) |*v| v else return 1; // Bash's `EXECUTION_FAILURE`.
+    return pick.pick(s, std.heap.c_allocator);
 }
 
 const bash_history_autocomplete_long_doc = [_]?[*:0]const u8{
@@ -644,23 +165,23 @@ export var bash_history_autocomplete_struct: abi.Builtin = .{
 /// Bash calls this after `dlopen`; a non-zero return means the builtin is ready to use, and zero makes `enable` report a load failure. A shell whose readline is older than 8.2 fails the load, naming the version it found, before the plugin has touched any readline state; otherwise the wrappers go in once, and the redisplay hook and the widget bindings are installed at the next prompt readline preps, so a second load finds them already in place.
 export fn bash_history_autocomplete_builtin_load(name: [*:0]u8) c_int {
     _ = name;
-    if (syms == null) {
+    if (session.syms == null) {
         switch (symbols.resolveSyms(shell_dlsym)) {
-            .ok => |table| syms = table,
+            .ok => |table| session.syms = table,
             .missing => |symbol| {
                 reportMissing(symbol);
                 return 0;
             },
         }
     }
-    const s = if (syms) |*v| v else return 0;
+    const s = if (session.syms) |*v| v else return 0;
     const version = s.readline_version.*;
     if (!symbols.versionSupported(version)) {
         reportUnsupportedVersion(version);
-        syms = null;
+        session.syms = null;
         return 0;
     }
-    installTermHooks(s);
+    session.installTermHooks(s);
     return 1;
 }
 
@@ -671,9 +192,9 @@ const unload_unsafe_note = "bash_history_autocomplete: a readline hook this plug
 /// A slot another party has written over since cannot be put back, and the shell's `dlclose` cannot be taken back once it runs, so the unload leaves that slot as it is and says so on stderr, whether the overwrite was seen now or recorded by an earlier deprep.
 export fn bash_history_autocomplete_builtin_unload(name: [*:0]u8) void {
     _ = name;
-    const s = if (syms) |*v| v else return;
-    const stuck = restoreTermHooks(s);
-    if (stuck or hook_written_over) writeStderr(unload_unsafe_note);
+    const s = if (session.syms) |*v| v else return;
+    const stuck = session.restoreTermHooks(s);
+    if (stuck or session.hook_written_over) pick.writeStderr(unload_unsafe_note);
 }
 
 /// A `Syms` whose bytes are all zero, so a test fixture that sets only the fields its path reads fails on a null pointer if the path starts reading one more field, instead of reading whatever the stack held.
@@ -694,47 +215,23 @@ test "the typed text stops at the point and nowhere past the end of the line" {
     s.point = &point;
     s.end = &end;
 
-    try std.testing.expectEqualStrings("ls -", currentLine(&s).?);
+    try std.testing.expectEqualStrings("ls -", readline.currentLine(&s).?);
 
     point = 6;
-    try std.testing.expectEqualStrings("ls -la", currentLine(&s).?);
+    try std.testing.expectEqualStrings("ls -la", readline.currentLine(&s).?);
 
     point = 0;
-    try std.testing.expect(currentLine(&s) == null);
+    try std.testing.expect(readline.currentLine(&s) == null);
 
     point = 7;
-    try std.testing.expect(currentLine(&s) == null);
+    try std.testing.expect(readline.currentLine(&s) == null);
     point = 4;
     end = 3;
-    try std.testing.expect(currentLine(&s) == null);
+    try std.testing.expect(readline.currentLine(&s) == null);
     end = 6;
 
     buffer = null;
-    try std.testing.expect(currentLine(&s) == null);
-}
-
-test "the whole prompt line is read from the buffer regardless of the point" {
-    var text = "ls -la".*;
-    var buffer: ?[*:0]u8 = &text;
-    var point: c_int = 4;
-    var end: c_int = 6;
-
-    var s = zeroedSyms();
-    s.line_buffer = &buffer;
-    s.point = &point;
-    s.end = &end;
-
-    // The cursor mid-line leaves the whole buffer as the query, where `currentLine` would stop at the point.
-    try std.testing.expectEqualStrings("ls -la", wholeLine(&s).?);
-
-    // An empty line is an empty line, while a negative end and a null buffer give no line at all and `pick` passes the picker no query for either.
-    end = 0;
-    try std.testing.expectEqualStrings("", wholeLine(&s).?);
-    end = -1;
-    try std.testing.expect(wholeLine(&s) == null);
-    end = 6;
-    buffer = null;
-    try std.testing.expect(wholeLine(&s) == null);
+    try std.testing.expect(readline.currentLine(&s) == null);
 }
 
 test "the guard table reads the readline state bits it is given" {
@@ -754,7 +251,7 @@ test "the guard table reads the readline state bits it is given" {
     s.vi_movement_keymap = @ptrFromInt(0x2000);
     s.horizontal_scroll_mode = &horizontal_scroll;
 
-    const idle = guards(&s, "git c", false, 1);
+    const idle = readline.guards(&s, "git c", false, 1);
     try std.testing.expectEqual(@as(usize, 1), idle.prep_depth);
     try std.testing.expect(!idle.done);
     try std.testing.expectEqual(@as(usize, 4), idle.point);
@@ -769,550 +266,50 @@ test "the guard table reads the readline state bits it is given" {
     try std.testing.expect(!idle.numeric_arg);
     try std.testing.expect(!idle.vi_motion);
     try std.testing.expect(!idle.term_dumb);
-    try std.testing.expect(guards(&s, "git c", true, 1).term_dumb);
-    try std.testing.expect(!guards(&s, "git \x7f", false, 1).line_printable);
+    try std.testing.expect(readline.guards(&s, "git c", true, 1).term_dumb);
+    try std.testing.expect(!readline.guards(&s, "git \x7f", false, 1).line_printable);
 
     state = abi.rl_state_isearch;
-    try std.testing.expect(guards(&s, "git c", false, 1).searching);
+    try std.testing.expect(readline.guards(&s, "git c", false, 1).searching);
     state = abi.rl_state_nsearch;
-    try std.testing.expect(guards(&s, "git c", false, 1).searching);
+    try std.testing.expect(readline.guards(&s, "git c", false, 1).searching);
     state = abi.rl_state_search;
-    try std.testing.expect(guards(&s, "git c", false, 1).searching);
+    try std.testing.expect(readline.guards(&s, "git c", false, 1).searching);
     state = abi.rl_state_numericarg;
-    try std.testing.expect(guards(&s, "git c", false, 1).numeric_arg);
+    try std.testing.expect(readline.guards(&s, "git c", false, 1).numeric_arg);
     state = abi.rl_state_completing;
-    const completing = guards(&s, "git c", false, 1);
+    const completing = readline.guards(&s, "git c", false, 1);
     try std.testing.expect(completing.completing);
     try std.testing.expect(!completing.searching);
     state = abi.rl_state_sighandler;
-    try std.testing.expect(guards(&s, "git c", false, 1).in_signal_handler);
+    try std.testing.expect(readline.guards(&s, "git c", false, 1).in_signal_handler);
     state = abi.rl_state_vimotion;
-    try std.testing.expect(guards(&s, "git c", false, 1).vi_motion);
+    try std.testing.expect(readline.guards(&s, "git c", false, 1).vi_motion);
     state = abi.rl_state_charsearch;
-    try std.testing.expect(guards(&s, "git c", false, 1).char_search);
+    try std.testing.expect(readline.guards(&s, "git c", false, 1).char_search);
     state = 0;
 
     done = 1;
-    try std.testing.expect(guards(&s, "git c", false, 1).done);
+    try std.testing.expect(readline.guards(&s, "git c", false, 1).done);
     done = 0;
 
     point = 2;
-    try std.testing.expectEqual(@as(usize, 2), guards(&s, "git c", false, 1).point);
+    try std.testing.expectEqual(@as(usize, 2), readline.guards(&s, "git c", false, 1).point);
     point = 4;
 
     end = 0;
-    try std.testing.expectEqual(@as(usize, 0), guards(&s, "git c", false, 1).end);
+    try std.testing.expectEqual(@as(usize, 0), readline.guards(&s, "git c", false, 1).end);
     end = 4;
 
     horizontal_scroll = 1;
-    try std.testing.expect(guards(&s, "git c", false, 1).horizontal_scroll);
+    try std.testing.expect(readline.guards(&s, "git c", false, 1).horizontal_scroll);
     horizontal_scroll = 0;
 
     keymap = @ptrFromInt(0x2000);
-    try std.testing.expect(guards(&s, "git c", false, 1).vi_movement_keymap);
+    try std.testing.expect(readline.guards(&s, "git c", false, 1).vi_movement_keymap);
 
     // The session depth is an argument of the table, not something it reads out of the plugin's own state.
-    try std.testing.expectEqual(@as(usize, 2), guards(&s, "git c", false, 2).prep_depth);
-}
-
-test "history entries are walked newest first and a null entry ends the walk" {
-    var older_text = "echo older".*;
-    var wide_text = "echo 命令".*;
-    var newest_text = "echo newest".*;
-    const older_line: [*:0]u8 = &older_text;
-    const wide_line: [*:0]u8 = &wide_text;
-    const newest_line: [*:0]u8 = &newest_text;
-
-    var without_line = abi.HistEntry{ .line = null, .timestamp = null, .data = null };
-    var older = abi.HistEntry{ .line = older_line, .timestamp = null, .data = null };
-    var wide = abi.HistEntry{ .line = wide_line, .timestamp = null, .data = null };
-    var newest = abi.HistEntry{ .line = newest_line, .timestamp = null, .data = null };
-
-    // Oldest first, the order `history_list` stores the entries in, with a null entry where the list has a hole.
-    const entries = [_]?*abi.HistEntry{ &without_line, &older, null, &wide, &newest };
-    try std.testing.expectEqualStrings("newest", findHistoryGhost("echo ", &entries).?);
-    try std.testing.expectEqualStrings("ewest", findHistoryGhost("echo n", &entries).?);
-    try std.testing.expect(findHistoryGhost("echo newest", &entries) == null);
-    try std.testing.expect(findHistoryGhost("zzz", &entries) == null);
-    try std.testing.expect(findHistoryGhost("echo old", &entries) == null);
-
-    var long_text = "echo abcdef".*;
-    var short_text = "echo abc".*;
-    const long_line: [*:0]u8 = &long_text;
-    const short_line: [*:0]u8 = &short_text;
-    var long = abi.HistEntry{ .line = long_line, .timestamp = null, .data = null };
-    var short = abi.HistEntry{ .line = short_line, .timestamp = null, .data = null };
-
-    // The newest entry that matches the line without being longer is passed over for the older one that adds something.
-    const nested = [_]?*abi.HistEntry{ &long, &short };
-    try std.testing.expectEqualStrings("def", findHistoryGhost("echo abc", &nested).?);
-
-    // A `history_length` past the array's terminator stops at the null entry instead of reading an entry stored past it.
-    var ghost_text = "echo ghost".*;
-    var stale_text = "echo stale".*;
-    var ghost = abi.HistEntry{ .line = &ghost_text, .timestamp = null, .data = null };
-    var stale = abi.HistEntry{ .line = &stale_text, .timestamp = null, .data = null };
-    const desynced = [_]?*abi.HistEntry{ &ghost, null, &stale };
-    try std.testing.expectEqual(@as(usize, 1), store.historyEntries(&desynced, 3).len);
-    try std.testing.expectEqualStrings("ghost", findHistoryGhost("echo ", store.historyEntries(&desynced, 3)).?);
-    try std.testing.expectEqual(@as(usize, 0), store.historyEntries(&desynced, -1).len);
-}
-
-test "a line an accepted hint extends can extend again from an older entry" {
-    var oldest_text = "ls -la /tmp".*;
-    var middle_text = "ls -la".*;
-    var newest_text = "ls".*;
-    var oldest = abi.HistEntry{ .line = &oldest_text, .timestamp = null, .data = null };
-    var middle = abi.HistEntry{ .line = &middle_text, .timestamp = null, .data = null };
-    var newest = abi.HistEntry{ .line = &newest_text, .timestamp = null, .data = null };
-    const entries = [_]?*abi.HistEntry{ &oldest, &middle, &newest };
-
-    // The newest entry that is longer than the typed line supplies the hint.
-    const first = findHistoryGhost("ls", &entries).?;
-    try std.testing.expectEqualStrings(" -la", first);
-
-    // The line the accept inserts into is the typed line plus that suffix, and an older entry extending it supplies a hint again, so an accept key that runs twice takes both hints rather than completing.
-    var extended: [16]u8 = undefined;
-    const typed = "ls";
-    @memcpy(extended[0..typed.len], typed);
-    @memcpy(extended[typed.len..][0..first.len], first);
-    try std.testing.expectEqualStrings("ls -la", extended[0 .. typed.len + first.len]);
-    try std.testing.expectEqualStrings(" /tmp", findHistoryGhost(extended[0 .. typed.len + first.len], &entries).?);
-
-    // The longest line of the three has nothing longer behind it, so the next accept key finds no hint and runs the command it displaced.
-    try std.testing.expect(findHistoryGhost("ls -la /tmp", &entries) == null);
-}
-
-test "a history entry is read no further than the bytes a hint can draw from" {
-    // A sentinel just past the bound is never reached, so the entry is passed over instead of scanned to its end: the suffix it holds is longer than a hint can draw.
-    var too_long: [policy.ghost_max_bytes + 3]u8 = @splat('a');
-    too_long[policy.ghost_max_bytes + 2] = 0;
-    var too_long_entry = abi.HistEntry{ .line = too_long[0 .. policy.ghost_max_bytes + 2 :0], .timestamp = null, .data = null };
-    const only_too_long = [_]?*abi.HistEntry{&too_long_entry};
-    try std.testing.expect(findHistoryGhost("a", &only_too_long) == null);
-
-    // One byte shorter puts the sentinel inside the bound and the suffix is the longest one a hint draws.
-    var fits: [policy.ghost_max_bytes + 2]u8 = @splat('a');
-    fits[policy.ghost_max_bytes + 1] = 0;
-    var fits_entry = abi.HistEntry{ .line = fits[0 .. policy.ghost_max_bytes + 1 :0], .timestamp = null, .data = null };
-    const only_fits = [_]?*abi.HistEntry{&fits_entry};
-    try std.testing.expectEqual(@as(usize, policy.ghost_max_bytes), findHistoryGhost("a", &only_fits).?.len);
-
-    // A candidate that starts with the typed line but is not printable ASCII is passed over for the older entry that is.
-    var wide_text = "echo 命令".*;
-    var plain_text = "echo w".*;
-    var wide = abi.HistEntry{ .line = &wide_text, .timestamp = null, .data = null };
-    var plain = abi.HistEntry{ .line = &plain_text, .timestamp = null, .data = null };
-    const non_printable_newest = [_]?*abi.HistEntry{ &plain, &wide };
-    try std.testing.expectEqualStrings("w", findHistoryGhost("echo ", &non_printable_newest).?);
-}
-
-/// A fake `bind_variable` call recorded in order, so a pick test can check the shell variables a reply set.
-const FakeBindCall = struct {
-    name: [32]u8 = undefined,
-    name_len: usize = 0,
-    value: [256]u8 = undefined,
-    value_len: usize = 0,
-};
-
-/// The `bind_variable` calls the last pick recorded, and how many.
-var fake_bind_calls: [4]FakeBindCall = undefined;
-var fake_bind_count: usize = 0;
-
-/// A non-null address `fakeBindVariable` returns so the binding reports success.
-var fake_bind_var: u8 = 0;
-
-fn fakeBindVariable(name: [*:0]const u8, value: [*:0]u8, flags: c_int) callconv(.c) ?*anyopaque {
-    _ = flags;
-    const n = std.mem.span(name);
-    const v = std.mem.span(value);
-    std.debug.assert(fake_bind_count < fake_bind_calls.len);
-    std.debug.assert(n.len <= fake_bind_calls[0].name.len);
-    std.debug.assert(v.len <= fake_bind_calls[0].value.len);
-    var call = FakeBindCall{};
-    @memcpy(call.name[0..n.len], n);
-    call.name_len = n.len;
-    @memcpy(call.value[0..v.len], v);
-    call.value_len = v.len;
-    fake_bind_calls[fake_bind_count] = call;
-    fake_bind_count += 1;
-    return &fake_bind_var;
-}
-
-fn fakeBindName(index: usize) []const u8 {
-    return fake_bind_calls[index].name[0..fake_bind_calls[index].name_len];
-}
-
-fn fakeBindValue(index: usize) []const u8 {
-    return fake_bind_calls[index].value[0..fake_bind_calls[index].value_len];
-}
-
-/// The `HISTFILE` and `PATH` the pick fixture's `get_string_value` reports, and the `HISTFILESIZE` it reports through the history file fixture.
-var fake_pick_histfile: [*:0]const u8 = "/tmp/pick-hist";
-var fake_pick_path: ?[*:0]const u8 = null;
-
-fn fakePickGetStringValue(name: [*:0]const u8) callconv(.c) ?[*:0]const u8 {
-    const key = std.mem.span(name);
-    if (std.mem.eql(u8, key, "HISTFILE")) return fake_pick_histfile;
-    if (std.mem.eql(u8, key, "PATH")) return fake_pick_path;
-    if (std.mem.eql(u8, key, "HISTFILESIZE")) return store.fake_histfilesize;
-    return null;
-}
-
-/// The prompt line `pickerSyms` reports through `rl_line_buffer` and `rl_end`, with the pointer variable readline's `rl_line_buffer` field points at; a pick test sets it with `setFakePromptLine` and `resetPickFixture` empties it.
-var fake_prompt_line_buf: [256:0]u8 = @splat(0);
-var fake_prompt_line_ptr: ?[*:0]u8 = &fake_prompt_line_buf;
-var fake_prompt_line_end: c_int = 0;
-
-/// Sets the prompt line `pickerSyms` reports to `line`, sentinel-terminated in the file-scope buffer.
-fn setFakePromptLine(line: []const u8) void {
-    std.debug.assert(line.len < fake_prompt_line_buf.len);
-    @memcpy(fake_prompt_line_buf[0..line.len], line);
-    fake_prompt_line_buf[line.len] = 0;
-    fake_prompt_line_ptr = &fake_prompt_line_buf;
-    fake_prompt_line_end = @intCast(line.len);
-}
-
-/// Empties the prompt line `pickerSyms` reports, so a pick test that sets no line leaves the picker with no query.
-fn resetFakePromptLine() void {
-    fake_prompt_line_buf[0] = 0;
-    fake_prompt_line_ptr = &fake_prompt_line_buf;
-    fake_prompt_line_end = 0;
-}
-
-/// Resets the deletion, history-file and binding fixtures so a pick test starts with no recorded calls, no prompt line and no picker path.
-fn resetPickFixture() void {
-    store.resetDeleteFixture();
-    store.resetHistoryFileFixture();
-    resetFakePromptLine();
-    fake_bind_count = 0;
-    fake_pick_path = null;
-}
-
-/// A `Syms` whose history fields and file functions are the deletion and history-file fixtures, whose `get_string_value` also answers `HISTFILE` and `PATH`, whose `bind_variable` records the shell variables a reply sets, and whose prompt line is the fake line fixture.
-fn pickerSyms() Syms {
-    var s = store.historyFileSyms();
-    s.get_string_value = &fakePickGetStringValue;
-    s.bind_variable = &fakeBindVariable;
-    s.line_buffer = &fake_prompt_line_ptr;
-    s.end = &fake_prompt_line_end;
-    return s;
-}
-
-/// Writes an executable `bash-fuzzy-history-search` script into an absolute directory under `tmp` and returns its absolute path as a `PATH` element.
-fn makePickerDir(gpa: std.mem.Allocator, tmp: *std.testing.TmpDir, dir_name: []const u8, script: []const u8) ![:0]u8 {
-    const io = std.testing.io;
-    const mode = std.Io.Dir.Permissions.fromMode(0o755);
-    try tmp.dir.createDir(io, dir_name, mode);
-    const sub_path = try std.fmt.allocPrint(gpa, "{s}/bash-fuzzy-history-search", .{dir_name});
-    defer gpa.free(sub_path);
-    try tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = script });
-    try tmp.dir.setFilePermissions(io, sub_path, mode, .{});
-    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const root_len = try tmp.dir.realPath(io, &root_buf);
-    return try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ root_buf[0..root_len], dir_name }, 0);
-}
-
-/// Writes a `#!/bin/sh` picker into `dir_name` under `tmp` that drains the history stream and records, under the same directory, its argument count in `count`, its first argument verbatim in `arg` and the query its environment carries verbatim in `query`, then replies with a cancel; returns the directory as a `PATH` element. The variable is spelled out in the script rather than taken from this module, so the test fails if the name the plugin sets ever stops being the one the picker reads.
-fn makeRecordingPickerDir(gpa: std.mem.Allocator, tmp: *std.testing.TmpDir, dir_name: []const u8) ![:0]u8 {
-    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
-    const root = root_buf[0..root_len];
-    const script = try std.fmt.allocPrint(gpa, "#!/bin/sh\ncat >/dev/null || exit 1\nprintf '%s\\n' \"$#\" > '{s}/{s}/count'\nprintf '%s' \"$1\" > '{s}/{s}/arg'\nprintf '%s' \"$BASH_HISTORY_AUTOCOMPLETE_QUERY\" > '{s}/{s}/query'\nprintf 'c\\n'\n", .{ root, dir_name, root, dir_name, root, dir_name });
-    defer gpa.free(script);
-    return makePickerDir(gpa, tmp, dir_name, script);
-}
-
-/// A `pick` call's status and the diagnostic bytes it wrote to stderr.
-const PickResult = struct {
-    status: c_int,
-    message: []const u8,
-};
-
-// The pipe, duplicate, close and read calls a pick test makes around one `pick` call.
-extern "c" fn pipe(fds: [*]c_int) c_int;
-extern "c" fn dup2(oldfd: c_int, newfd: c_int) c_int;
-extern "c" fn close(fd: c_int) c_int;
-extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
-
-/// Redirects stderr to a pipe around one `pick` call, restores it, and returns the status and the diagnostic bytes read into `buf`.
-fn pickCapturingStderr(s: *const Syms, buf: []u8) PickResult {
-    var fds: [2]c_int = undefined;
-    std.debug.assert(pipe(&fds) == 0);
-    const saved = std.c.dup(std.posix.STDERR_FILENO);
-    std.debug.assert(saved >= 0);
-    std.debug.assert(dup2(fds[1], std.posix.STDERR_FILENO) >= 0);
-    _ = close(fds[1]);
-    const status = pick(s);
-    _ = dup2(saved, std.posix.STDERR_FILENO);
-    _ = close(saved);
-    var len: usize = 0;
-    while (len < buf.len) {
-        const n = read(fds[0], buf[len..].ptr, buf.len - len);
-        if (n <= 0) break;
-        len += @intCast(n);
-    }
-    _ = close(fds[0]);
-    return .{ .status = status, .message = buf[0..len] };
-}
-
-extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
-
-/// Whether this test process has no child left to reap, so a `runPicker` path that forgot its `waitChild` fails the test.
-fn noChildrenLeft() bool {
-    var status: c_int = 0;
-    const rc = waitpid(-1, &status, 1); // `WNOHANG`.
-    return rc == -1 and std.posix.errno(rc) == .CHILD;
-}
-
-test "pick maps accept, delete and cancel replies from a real child" {
-    const gpa = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const accept_dir = try makePickerDir(gpa, &tmp, "accept", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'a1\\n'\n");
-    defer gpa.free(accept_dir);
-    const delete_dir = try makePickerDir(gpa, &tmp, "delete", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'd1\\n'\n");
-    defer gpa.free(delete_dir);
-    const cancel_dir = try makePickerDir(gpa, &tmp, "cancel", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'c\\n'\n");
-    defer gpa.free(cancel_dir);
-
-    var echo_one = "echo one".*;
-    var multi = "cat <<EOF\nhi\nEOF".*;
-    var echo_two = "echo two".*;
-    var out_buf: [256]u8 = undefined;
-
-    // Accept: index 1 is the multi-line entry, and its exact bytes go to READLINE_LINE while READLINE_POINT gets its byte length.
-    resetPickFixture();
-    defer resetPickFixture();
-    store.setFakeHistoryLines(&.{ &echo_one, &multi, &echo_two });
-    store.fake_lines_read_from_file = 4;
-    fake_pick_path = accept_dir.ptr;
-    var s = pickerSyms();
-    var result = pickCapturingStderr(&s, &out_buf);
-    try std.testing.expectEqual(@as(c_int, 0), result.status);
-    try std.testing.expectEqualStrings("", result.message);
-    try std.testing.expectEqual(@as(usize, 2), fake_bind_count);
-    try std.testing.expectEqualStrings("READLINE_LINE", fakeBindName(0));
-    try std.testing.expectEqualStrings("cat <<EOF\nhi\nEOF", fakeBindValue(0));
-    try std.testing.expectEqualStrings("READLINE_POINT", fakeBindName(1));
-    try std.testing.expectEqualStrings("16", fakeBindValue(1));
-    try std.testing.expectEqual(@as(usize, 0), store.fake_removed_count);
-    try std.testing.expectEqual(@as(c_int, 3), store.fake_delete_length);
-    try std.testing.expect(std.mem.indexOfScalar(store.FakeHistoryCall, store.fake_history_calls[0..store.fake_history_call_count], .write) == null);
-    try std.testing.expect(noChildrenLeft());
-
-    // Delete: index 1 goes, the list shrinks to two entries, and persistHistory writes the shortened list and sets the file offset to its two lines.
-    resetPickFixture();
-    store.setFakeHistoryLines(&.{ &echo_one, &multi, &echo_two });
-    store.fake_lines_read_from_file = 4;
-    fake_pick_path = delete_dir.ptr;
-    result = pickCapturingStderr(&s, &out_buf);
-    try std.testing.expectEqual(@as(c_int, 0), result.status);
-    try std.testing.expectEqualStrings("", result.message);
-    try std.testing.expectEqual(@as(usize, 0), fake_bind_count);
-    try std.testing.expectEqual(@as(usize, 1), store.fake_removed_count);
-    try std.testing.expectEqual(@as(c_int, 1), store.fake_removed_indices[0]);
-    try std.testing.expectEqual(@as(c_int, 2), store.fake_delete_length);
-    try std.testing.expectEqualStrings("echo one", std.mem.span(store.fake_delete_history[0].?.line.?));
-    try std.testing.expectEqualStrings("echo two", std.mem.span(store.fake_delete_history[1].?.line.?));
-    try std.testing.expectEqualSlices(store.FakeHistoryCall, &.{ .clear, .read, .using, .read_range, .using, .write, .using }, store.fake_history_calls[0..store.fake_history_call_count]);
-    try std.testing.expectEqual(@as(c_int, 2), store.fake_lines_in_file);
-    try std.testing.expect(noChildrenLeft());
-
-    // Cancel: no binding, no removal and no write, though the reload before the picker has already run.
-    resetPickFixture();
-    store.setFakeHistoryLines(&.{ &echo_one, &multi, &echo_two });
-    store.fake_lines_read_from_file = 4;
-    fake_pick_path = cancel_dir.ptr;
-    result = pickCapturingStderr(&s, &out_buf);
-    try std.testing.expectEqual(@as(c_int, 0), result.status);
-    try std.testing.expectEqualStrings("", result.message);
-    try std.testing.expectEqual(@as(usize, 0), fake_bind_count);
-    try std.testing.expectEqual(@as(usize, 0), store.fake_removed_count);
-    try std.testing.expectEqual(@as(c_int, 3), store.fake_delete_length);
-    try std.testing.expectEqualSlices(store.FakeHistoryCall, &.{ .clear, .read, .using }, store.fake_history_calls[0..store.fake_history_call_count]);
-    try std.testing.expectEqual(@as(c_int, 4), store.fake_lines_in_file);
-    try std.testing.expect(noChildrenLeft());
-}
-
-test "pick reports an out-of-range index, an empty entry delete and a picker that cannot execute" {
-    const gpa = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const accept_past_dir = try makePickerDir(gpa, &tmp, "accept_past", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'a99\\n'\n");
-    defer gpa.free(accept_past_dir);
-    const delete_past_dir = try makePickerDir(gpa, &tmp, "delete_past", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'd99\\n'\n");
-    defer gpa.free(delete_past_dir);
-    const delete_empty_dir = try makePickerDir(gpa, &tmp, "delete_empty", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'd0\\n'\n");
-    defer gpa.free(delete_empty_dir);
-    const broken_dir = try makePickerDir(gpa, &tmp, "broken", "not an executable image\n");
-    defer gpa.free(broken_dir);
-
-    var echo_one = "echo one".*;
-    var empty_text = "".*;
-    var echo_two = "echo two".*;
-    var out_buf: [256]u8 = undefined;
-
-    resetPickFixture();
-    defer resetPickFixture();
-    store.setFakeHistoryLines(&.{ &echo_one, &echo_two });
-    fake_pick_path = accept_past_dir.ptr;
-    var s = pickerSyms();
-
-    // An accept index past the list, which only a picker that was never sent that index can answer with, writes the out-of-range line and touches no variable.
-    var result = pickCapturingStderr(&s, &out_buf);
-    try std.testing.expectEqual(@as(c_int, 0), result.status);
-    try std.testing.expectEqualStrings("bash_history_autocomplete: the picker answered with an index outside the list it was sent\n", result.message);
-    try std.testing.expectEqual(@as(usize, 0), fake_bind_count);
-
-    // The delete branch writes the same line for an index past the list.
-    resetPickFixture();
-    store.setFakeHistoryLines(&.{ &echo_one, &echo_two });
-    fake_pick_path = delete_past_dir.ptr;
-    result = pickCapturingStderr(&s, &out_buf);
-    try std.testing.expectEqualStrings("bash_history_autocomplete: the picker answered with an index outside the list it was sent\n", result.message);
-    try std.testing.expectEqual(@as(usize, 0), store.fake_removed_count);
-
-    // Deleting an entry whose stored text is empty reports it and leaves the list and the file untouched, so no write_history call is made.
-    resetPickFixture();
-    store.setFakeHistoryLines(&.{ &empty_text, &echo_one });
-    fake_pick_path = delete_empty_dir.ptr;
-    result = pickCapturingStderr(&s, &out_buf);
-    try std.testing.expectEqualStrings("bash_history_autocomplete: the picked entry is empty, so there is nothing to delete\n", result.message);
-    try std.testing.expectEqual(@as(usize, 0), store.fake_removed_count);
-    try std.testing.expectEqual(@as(c_int, 2), store.fake_delete_length);
-    try std.testing.expectEqualSlices(store.FakeHistoryCall, &.{ .clear, .read, .using }, store.fake_history_calls[0..store.fake_history_call_count]);
-
-    // A picker resolvePicker accepted but execve cannot run exits 127, which pick reports as the exec-failure line rather than as a missing reply.
-    resetPickFixture();
-    store.setFakeHistoryLines(&.{ &echo_one, &echo_two });
-    fake_pick_path = broken_dir.ptr;
-    result = pickCapturingStderr(&s, &out_buf);
-    try std.testing.expectEqualStrings("bash_history_autocomplete: could not start the picker\n", result.message);
-    try std.testing.expectEqual(@as(usize, 0), fake_bind_count);
-    try std.testing.expectEqual(@as(usize, 0), store.fake_removed_count);
-    try std.testing.expect(noChildrenLeft());
-}
-
-test "pick hands the prompt line to a real child in its environment, not in its arguments" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    resetPickFixture();
-    defer resetPickFixture();
-    var echo_one = "echo one".*;
-    var echo_two = "echo two".*;
-    store.setFakeHistoryLines(&.{ &echo_one, &echo_two });
-    store.fake_lines_read_from_file = 2;
-
-    const argv_dir = try makeRecordingPickerDir(gpa, &tmp, "argv");
-    defer gpa.free(argv_dir);
-    fake_pick_path = argv_dir.ptr;
-
-    const line = "git\tsta\n\xff ";
-    setFakePromptLine(line);
-
-    var out_buf: [256]u8 = undefined;
-    var s = pickerSyms();
-    const result = pickCapturingStderr(&s, &out_buf);
-    try std.testing.expectEqual(@as(c_int, 0), result.status);
-    try std.testing.expectEqualStrings("", result.message);
-
-    // The picker receives the whole line byte for byte in the variable the plugin sets in its environment, with the newline, tab, trailing space and non-UTF-8 byte intact.
-    const query = try tmp.dir.readFileAlloc(io, "argv/query", gpa, .limited(1024));
-    defer gpa.free(query);
-    try std.testing.expectEqualStrings(line, query);
-    // Its argv carries no query at all, so the prompt line appears nowhere in its command line.
-    const count = try tmp.dir.readFileAlloc(io, "argv/count", gpa, .limited(16));
-    defer gpa.free(count);
-    try std.testing.expectEqualStrings("0\n", count);
-    const arg = try tmp.dir.readFileAlloc(io, "argv/arg", gpa, .limited(1024));
-    defer gpa.free(arg);
-    try std.testing.expectEqualStrings("", arg);
-    try std.testing.expect(noChildrenLeft());
-}
-
-test "pick cuts a prompt line longer than the bound to it and still starts the picker" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    resetPickFixture();
-    defer resetPickFixture();
-    var echo_one = "echo one".*;
-    store.setFakeHistoryLines(&.{&echo_one});
-    store.fake_lines_read_from_file = 1;
-
-    const over_dir = try makeRecordingPickerDir(gpa, &tmp, "over");
-    defer gpa.free(over_dir);
-    fake_pick_path = over_dir.ptr;
-
-    // A line twice the bound, cycling through the alphabet so a cut anywhere but the bound shows in the query the child reads.
-    const over_long = try gpa.allocSentinel(u8, query_max_bytes * 2, 0);
-    defer gpa.free(over_long);
-    for (over_long, 0..) |*byte, i| byte.* = 'a' + @as(u8, @intCast(i % 26));
-    fake_prompt_line_ptr = over_long.ptr;
-    fake_prompt_line_end = @intCast(over_long.len);
-
-    var out_buf: [256]u8 = undefined;
-    var s = pickerSyms();
-    const result = pickCapturingStderr(&s, &out_buf);
-    try std.testing.expectEqual(@as(c_int, 0), result.status);
-    try std.testing.expectEqualStrings("", result.message);
-
-    // The picker starts with no argument, the variable in its environment holds the first `query_max_bytes` bytes of the line, and `execve` does not fail with `E2BIG`.
-    const count = try tmp.dir.readFileAlloc(io, "over/count", gpa, .limited(16));
-    defer gpa.free(count);
-    try std.testing.expectEqualStrings("0\n", count);
-    const arg = try tmp.dir.readFileAlloc(io, "over/arg", gpa, .limited(16));
-    defer gpa.free(arg);
-    try std.testing.expectEqualStrings("", arg);
-    // The read is capped one byte above the bound, so a query carrying the whole line would be a read failure rather than a mismatch.
-    const query = try tmp.dir.readFileAlloc(io, "over/query", gpa, .limited(query_max_bytes + 1));
-    defer gpa.free(query);
-    try std.testing.expectEqualStrings(over_long[0..query_max_bytes], query);
-    try std.testing.expect(noChildrenLeft());
-}
-
-test "pick leaves the picker's environment without a query when the prompt line is empty" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    resetPickFixture();
-    defer resetPickFixture();
-    var echo_one = "echo one".*;
-    store.setFakeHistoryLines(&.{&echo_one});
-    store.fake_lines_read_from_file = 1;
-
-    const empty_dir = try makeRecordingPickerDir(gpa, &tmp, "empty");
-    defer gpa.free(empty_dir);
-    fake_pick_path = empty_dir.ptr;
-    setFakePromptLine("");
-
-    var out_buf: [256]u8 = undefined;
-    var s = pickerSyms();
-    const result = pickCapturingStderr(&s, &out_buf);
-    try std.testing.expectEqual(@as(c_int, 0), result.status);
-    try std.testing.expectEqualStrings("", result.message);
-
-    // The picker receives no argument and no query: `$#` is 0, `$1` expands to nothing and the variable is unset.
-    const count = try tmp.dir.readFileAlloc(io, "empty/count", gpa, .limited(16));
-    defer gpa.free(count);
-    try std.testing.expectEqualStrings("0\n", count);
-    const arg = try tmp.dir.readFileAlloc(io, "empty/arg", gpa, .limited(16));
-    defer gpa.free(arg);
-    try std.testing.expectEqualStrings("", arg);
-    const query = try tmp.dir.readFileAlloc(io, "empty/query", gpa, .limited(16));
-    defer gpa.free(query);
-    try std.testing.expectEqualStrings("", query);
-    try std.testing.expect(noChildrenLeft());
+    try std.testing.expectEqual(@as(usize, 2), readline.guards(&s, "git c", false, 2).prep_depth);
 }
 
 /// Builds the argument `WordList` chain bash hands a builtin over `words`, with the builtin name left out: node `i` holds word `i`, and the last node's `next` is null, so an empty `words` yields null as bash passes no node.
@@ -1331,7 +328,7 @@ test "bare bash_history_autocomplete succeeds and pick with extra arguments is a
     defer resetHookState();
     store.resetDeleteFixture();
     defer store.resetDeleteFixture();
-    syms = store.deletionSyms();
+    session.syms = store.deletionSyms();
 
     var pick_word = "pick".*;
     var extra = "extra".*;
@@ -1361,7 +358,7 @@ test "a node without a word takes the usage path" {
     defer resetHookState();
     store.resetDeleteFixture();
     defer store.resetDeleteFixture();
-    syms = store.deletionSyms();
+    session.syms = store.deletionSyms();
 
     // No node at all is a bare `bash_history_autocomplete`, which succeeds and does nothing.
     try std.testing.expectEqual(@as(c_int, 0), builtinDispatch(null));
@@ -1425,7 +422,7 @@ fn fakeGetScreenSize(rows: *c_int, cols: *c_int) callconv(.c) void {
 extern "c" fn ftell(stream: *anyopaque) c_long;
 
 /// The bytes the paint test's stream holds: the port writes through `fwrite`, so the fixture needs a real `FILE *`, and `fmemopen` keeps what it writes in memory instead of in a file the test would have to create somewhere writable.
-var fake_out_buf: [ghost_buf.len + render.seq_erase.len]u8 = undefined;
+var fake_out_buf: [readline.ghost_buf_bytes + render.seq_erase.len]u8 = undefined;
 
 /// The in-memory stream the paint test opens as the shell's `stdout`, which is what `rl_outstream` holds.
 var fake_out_stream: ?*std.c.FILE = null;
@@ -1475,30 +472,30 @@ test "a key with a hint inserts the rest of the history line and a key without o
     s.outstream = &outstream;
     s.insert_text = &fakeInsertText;
 
-    ghost_painted = false;
-    prep_depth = 1;
+    session.ghost_painted = false;
+    session.prep_depth = 1;
     defer {
-        ghost_painted = false;
-        prep_depth = 0;
+        session.ghost_painted = false;
+        session.prep_depth = 0;
     }
 
     // No hint on the row: the key runs readline's own command and the line is left alone.
-    const fellBack = acceptOr(&s, &fakeFallback, 1, 'C', false);
+    const fellBack = session.acceptOr(&s, &fakeFallback, 1, 'C', false);
     try std.testing.expect(!fellBack.accepted);
     try std.testing.expectEqual(@as(c_int, 42), fellBack.status);
     try std.testing.expectEqual(@as(usize, 1), fake_fallbacks);
     try std.testing.expectEqual(@as(usize, 0), fake_inserted_len);
 
     // A hint on the row: the line grows by the rest of the history entry, the point ends after it and the hint record is cleared.
-    ghost_painted = true;
-    const accepted = acceptOr(&s, &fakeFallback, 1, 'C', false);
+    session.ghost_painted = true;
+    const accepted = session.acceptOr(&s, &fakeFallback, 1, 'C', false);
     try std.testing.expect(accepted.accepted);
     try std.testing.expectEqual(@as(c_int, 0), accepted.status);
     try std.testing.expectEqual(@as(usize, 1), fake_fallbacks);
     try std.testing.expectEqualStrings("llo world", fake_inserted[0..fake_inserted_len]);
     try std.testing.expectEqual(@as(c_int, 16), fake_end);
     try std.testing.expectEqual(@as(c_int, 16), fake_point);
-    try std.testing.expect(!ghost_painted);
+    try std.testing.expect(!session.ghost_painted);
 }
 
 test "the hint is painted dimmed into the columns left on the row and nothing is painted without room" {
@@ -1536,44 +533,44 @@ test "the hint is painted dimmed into the columns left on the row and nothing is
     s.history_length = &history_length;
     s.outstream = &outstream;
 
-    ghost_painted = false;
-    prep_depth = 1;
+    session.ghost_painted = false;
+    session.prep_depth = 1;
     defer {
-        ghost_painted = false;
-        prep_depth = 0;
-        clearGhostBuf();
+        session.ghost_painted = false;
+        session.prep_depth = 0;
+        session.clearGhostBuf();
         _ = std.c.fclose(stream);
         fake_out_stream = null;
     }
 
     fake_out_drained = 0;
-    var written: [ghost_buf.len + 16]u8 = undefined;
+    var written: [readline.ghost_buf_bytes + 16]u8 = undefined;
 
     // Six columns are left after the cursor column, one short of the right edge: the seven byte suffix is cut to six, and the hint is dimmed between the cursor save and restore.
     fake_rows = 24;
     fake_cols = 14;
-    drawGhost(&s, false);
-    try std.testing.expect(ghost_painted);
+    session.drawGhost(&s, false);
+    try std.testing.expect(session.ghost_painted);
     try std.testing.expectEqualStrings("\x1b7\x1b[2mllo wo\x1b[0m\x1b8", fakeOutDrain(&written));
 
     // Erasing the hint takes it off the row, and the whole suffix fits when the row is wide enough.
-    eraseGhost(&s);
+    session.eraseGhost(&s);
     try std.testing.expectEqualStrings("\x1b[K", fakeOutDrain(&written));
     fake_cols = 80;
-    drawGhost(&s, false);
-    try std.testing.expect(ghost_painted);
+    session.drawGhost(&s, false);
+    try std.testing.expect(session.ghost_painted);
     try std.testing.expectEqualStrings("\x1b7\x1b[2mllo world\x1b[0m\x1b8", fakeOutDrain(&written));
 
     // The last column on the row is left for the cursor, so nothing is drawn there: the previous hint stays on the row and nothing reaches the stream.
     last_c_pos = 79;
-    drawGhost(&s, false);
-    try std.testing.expect(ghost_painted);
+    session.drawGhost(&s, false);
+    try std.testing.expect(session.ghost_painted);
     try std.testing.expectEqual(@as(usize, 0), fakeOutDrain(&written).len);
 
     // A dumb terminal draws nothing either, and the record of the hint on the row stays as it was.
     last_c_pos = 7;
-    drawGhost(&s, true);
-    try std.testing.expect(ghost_painted);
+    session.drawGhost(&s, true);
+    try std.testing.expect(session.ghost_painted);
     try std.testing.expectEqual(@as(usize, 0), fakeOutDrain(&written).len);
 }
 
@@ -1586,8 +583,8 @@ test "a process that exports no readline symbol fails the load instead of half-l
     shell_dlsym = .{ .ctx = @ptrCast(&fake), .f = fakeDlsym };
 
     try std.testing.expectEqual(@as(c_int, 0), bash_history_autocomplete_builtin_load(&name));
-    try std.testing.expect(syms == null);
-    try std.testing.expect(!term_hooked);
+    try std.testing.expect(session.syms == null);
+    try std.testing.expect(!session.term_hooked);
 }
 
 test "a shell whose readline is older than 8.2 fails the load and 8.2 or newer loads and installs the wrappers" {
@@ -1602,10 +599,10 @@ test "a shell whose readline is older than 8.2 fails the load and 8.2 or newer l
     // Readline 8.1 and older fail the load and leave the shell's hooks as it found them.
     for ([_]c_int{ 0x0801, 0x0800 }) |rejected| {
         version = rejected;
-        syms = fake;
+        session.syms = fake;
         try std.testing.expectEqual(@as(c_int, 0), bash_history_autocomplete_builtin_load(&name));
-        try std.testing.expect(syms == null);
-        try std.testing.expect(!term_hooked);
+        try std.testing.expect(session.syms == null);
+        try std.testing.expect(!session.term_hooked);
         try std.testing.expect(fake_prep_slot == &fakePrepOriginal);
         try std.testing.expect(fake_deprep_slot == &fakeDeprepOriginal);
     }
@@ -1614,9 +611,9 @@ test "a shell whose readline is older than 8.2 fails the load and 8.2 or newer l
     for ([_]c_int{ abi.readline_version_min, 0x0803, 0x0804, 0x0900, 0x0a00 }) |accepted| {
         resetHookState();
         version = accepted;
-        syms = fake;
+        session.syms = fake;
         try std.testing.expectEqual(@as(c_int, 1), bash_history_autocomplete_builtin_load(&name));
-        try std.testing.expect(term_hooked);
+        try std.testing.expect(session.term_hooked);
         try std.testing.expect(fake_prep_slot == &ourPrep);
         try std.testing.expect(fake_deprep_slot == &ourDeprep);
     }
@@ -1726,7 +723,7 @@ const FakeKey = struct {
     kind: c_int,
 };
 
-var fake_keys: [policy.keymap_count * bindings.len]FakeKey = undefined;
+var fake_keys: [policy.keymap_count * readline.binding_count]FakeKey = undefined;
 var fake_keys_len: usize = 0;
 
 /// Stands in for `rl_function_of_keyseq`: it reports the entry the key sequence and keymap name, with the type readline would report for it.
@@ -1761,8 +758,8 @@ fn fakeKey(keyseq: [*:0]const u8, map: abi.Keymap) *FakeKey {
 /// Fills the fake keymap with every key sequence the plugin binds, in every keymap it binds them in, each holding `fakeBoundWidget` as its command.
 fn fillFakeKeys(s: *const Syms) void {
     fake_keys_len = 0;
-    for (bindingMaps(s)) |map| {
-        for (bindings) |binding| {
+    for (readline.bindingMaps(s)) |map| {
+        for (readline.bindings(session.entry_points)) |binding| {
             fake_keys[fake_keys_len] = .{
                 .keyseq = binding.keyseq,
                 .map = map,
@@ -1792,19 +789,19 @@ fn fakeHookedSyms() Syms {
 
 /// Puts the plugin's hook state and the fake readline slots back to what a freshly loaded plugin finds, and forgets the resolved symbols, so no test inherits the last one's hooks, depth or bindings.
 fn resetHookState() void {
-    syms = null;
+    session.syms = null;
     shell_dlsym = real_dlsym;
-    prep_depth = 0;
-    term_hooked = false;
-    original_prep = null;
-    original_deprep = null;
-    saved_redisplay = null;
-    saved_completion = null;
-    completion_hooked = false;
-    saved_bindings = @splat(@splat(null));
-    hook_written_over = false;
-    ghost_painted = false;
-    last_tab_command = null;
+    session.prep_depth = 0;
+    session.term_hooked = false;
+    session.original_prep = null;
+    session.original_deprep = null;
+    session.saved_redisplay = null;
+    session.saved_completion = null;
+    session.completion_hooked = false;
+    session.saved_bindings = @splat(@splat(null));
+    session.hook_written_over = false;
+    session.ghost_painted = false;
+    session.last_tab_command = null;
     fake_prep_slot = &fakePrepOriginal;
     fake_deprep_slot = &fakeDeprepOriginal;
     fake_redisplay_slot = &fakeRedisplayOriginal;
@@ -1813,13 +810,13 @@ fn resetHookState() void {
     fake_last_func_slot = &fakeBoundWidget;
 }
 
-/// Installs the plugin's terminal hooks into a fake readline and points `syms` at it, standing for a shell that loaded the plugin and is about to reach its first prompt.
+/// Installs the plugin's terminal hooks into a fake readline and points `session.syms` at it, standing for a shell that loaded the plugin and is about to reach its first prompt.
 fn loadFakePlugin() *Syms {
     resetHookState();
-    syms = fakeHookedSyms();
-    const s = if (syms) |*v| v else unreachable;
+    session.syms = fakeHookedSyms();
+    const s = if (session.syms) |*v| v else unreachable;
     fillFakeKeys(s);
-    installTermHooks(s);
+    session.installTermHooks(s);
     return s;
 }
 
@@ -1830,41 +827,41 @@ test "a repeated prep keeps the pointers it saved and two depreps unwind the dep
 
     // The outermost prep displaces the pointers readline had, saves them and binds the widgets.
     fake_prep_slot(0);
-    try std.testing.expectEqual(@as(usize, 1), prep_depth);
+    try std.testing.expectEqual(@as(usize, 1), session.prep_depth);
     try std.testing.expect(fake_redisplay_slot == &ourRedisplay);
-    try std.testing.expect(saved_redisplay.? == &fakeRedisplayOriginal);
+    try std.testing.expect(session.saved_redisplay.? == &fakeRedisplayOriginal);
     try std.testing.expect(fake_completion_slot == &ourAttemptedCompletion);
-    try std.testing.expect(saved_completion.? == &fakeCompletionOriginal);
-    for (saved_bindings) |row| {
+    try std.testing.expect(session.saved_completion.? == &fakeCompletionOriginal);
+    for (session.saved_bindings) |row| {
         for (row) |cell| try std.testing.expect(cell.? == &fakeBoundWidget);
     }
 
     // A prep that repeats inside the outermost session only counts depth: the saved pointers stay the ones readline had rather than the plugin's own hooks, and the recorded bindings stay readline's commands.
     fake_prep_slot(0);
-    try std.testing.expectEqual(@as(usize, 2), prep_depth);
-    try std.testing.expect(saved_redisplay.? == &fakeRedisplayOriginal);
+    try std.testing.expectEqual(@as(usize, 2), session.prep_depth);
+    try std.testing.expect(session.saved_redisplay.? == &fakeRedisplayOriginal);
     try std.testing.expect(fake_redisplay_slot == &ourRedisplay);
-    try std.testing.expect(saved_completion.? == &fakeCompletionOriginal);
+    try std.testing.expect(session.saved_completion.? == &fakeCompletionOriginal);
     try std.testing.expect(fake_completion_slot == &ourAttemptedCompletion);
-    for (saved_bindings) |row| {
+    for (session.saved_bindings) |row| {
         for (row) |cell| try std.testing.expect(cell.? == &fakeBoundWidget);
     }
 
     // The inner deprep ends only the nested session: the outermost one is still live, so its hooks stay in place.
     fake_deprep_slot();
-    try std.testing.expectEqual(@as(usize, 1), prep_depth);
+    try std.testing.expectEqual(@as(usize, 1), session.prep_depth);
     try std.testing.expect(fake_redisplay_slot == &ourRedisplay);
     try std.testing.expect(fake_completion_slot == &ourAttemptedCompletion);
 
     // The outermost deprep puts every pointer and every binding back and forgets what it saved.
     fake_deprep_slot();
-    try std.testing.expectEqual(@as(usize, 0), prep_depth);
+    try std.testing.expectEqual(@as(usize, 0), session.prep_depth);
     try std.testing.expect(fake_redisplay_slot == &fakeRedisplayOriginal);
     try std.testing.expect(fake_completion_slot == &fakeCompletionOriginal);
-    try std.testing.expect(saved_redisplay == null);
-    try std.testing.expect(saved_completion == null);
+    try std.testing.expect(session.saved_redisplay == null);
+    try std.testing.expect(session.saved_completion == null);
     for (fake_keys[0..fake_keys_len]) |entry| try std.testing.expect(entry.widget == &fakeBoundWidget);
-    for (saved_bindings) |row| {
+    for (session.saved_bindings) |row| {
         for (row) |cell| try std.testing.expect(cell == null);
     }
 }
@@ -1875,20 +872,20 @@ test "an unload during a live session resets the depth and restores the redispla
     _ = loadFakePlugin();
 
     fake_prep_slot(0);
-    try std.testing.expectEqual(@as(usize, 1), prep_depth);
+    try std.testing.expectEqual(@as(usize, 1), session.prep_depth);
 
     // The live session reaches no deprep, so the unload itself has to leave the depth where the next load expects it and put back every slot the prep took.
     var name = "bash_history_autocomplete".*;
     bash_history_autocomplete_builtin_unload(&name);
 
-    try std.testing.expectEqual(@as(usize, 0), prep_depth);
-    try std.testing.expect(!term_hooked);
+    try std.testing.expectEqual(@as(usize, 0), session.prep_depth);
+    try std.testing.expect(!session.term_hooked);
     try std.testing.expect(fake_prep_slot == &fakePrepOriginal);
     try std.testing.expect(fake_deprep_slot == &fakeDeprepOriginal);
     try std.testing.expect(fake_redisplay_slot == &fakeRedisplayOriginal);
     try std.testing.expect(fake_completion_slot == &fakeCompletionOriginal);
     for (fake_keys[0..fake_keys_len]) |entry| try std.testing.expect(entry.widget == &fakeBoundWidget);
-    for (saved_bindings) |row| {
+    for (session.saved_bindings) |row| {
         for (row) |cell| try std.testing.expect(cell == null);
     }
 }
@@ -1901,7 +898,7 @@ test "a binding round trip puts the original commands back and leaves a macro or
     // Tab in the emacs map readline holds as a macro and Right arrow in the vi insertion map it holds as another keymap: neither is a command to put back, so the plugin skips both.
     var macro_binding: ?[*:0]const u8 = null;
     var keymap_binding: ?[*:0]const u8 = null;
-    for (bindings) |binding| {
+    for (readline.bindings(session.entry_points)) |binding| {
         if (std.mem.eql(u8, std.mem.span(binding.keyseq), "\t")) macro_binding = binding.keyseq;
         if (std.mem.eql(u8, std.mem.span(binding.keyseq), "\x1b[C")) keymap_binding = binding.keyseq;
     }
@@ -1911,26 +908,26 @@ test "a binding round trip puts the original commands back and leaves a macro or
     fakeKey(keymap_keyseq, fake_vi_map).kind = keymap_iskmap;
 
     // The second install stands for a prep that repeats: it leaves the recorded commands where the outermost install put them.
-    installKeyBindings(s);
-    installKeyBindings(s);
+    session.installKeyBindings(s);
+    session.installKeyBindings(s);
 
-    for (bindingMaps(s), 0..) |map, map_index| {
-        for (bindings, 0..) |binding, i| {
+    for (readline.bindingMaps(s), 0..) |map, map_index| {
+        for (readline.bindings(session.entry_points), 0..) |binding, i| {
             const entry = fakeKey(binding.keyseq, map);
             const skipped = (map == fake_emacs_map and binding.keyseq == macro_keyseq) or (map == fake_vi_map and binding.keyseq == keymap_keyseq);
             if (skipped) {
                 try std.testing.expect(entry.widget == &fakeBoundWidget);
-                try std.testing.expect(saved_bindings[map_index][i] == null);
+                try std.testing.expect(session.saved_bindings[map_index][i] == null);
                 continue;
             }
             try std.testing.expect(entry.widget == binding.widget);
-            try std.testing.expect(saved_bindings[map_index][i].? == &fakeBoundWidget);
+            try std.testing.expect(session.saved_bindings[map_index][i].? == &fakeBoundWidget);
         }
     }
 
-    restoreKeyBindings(s);
+    session.restoreKeyBindings(s);
     for (fake_keys[0..fake_keys_len]) |entry| try std.testing.expect(entry.widget == &fakeBoundWidget);
-    for (saved_bindings) |row| {
+    for (session.saved_bindings) |row| {
         for (row) |cell| try std.testing.expect(cell == null);
     }
 }
@@ -1950,9 +947,9 @@ test "a key with no hint runs the command the plugin displaced over readline's d
     s.complete = &fakeBoundWidget;
     s.newline = &fakeBoundWidget;
     fake_fallbacks = 0;
-    ghost_painted = false;
-    prep_depth = 1;
-    defer prep_depth = 0;
+    session.ghost_painted = false;
+    session.prep_depth = 1;
+    defer session.prep_depth = 0;
 
     // With nothing captured for Right arrow the key runs readline's own command, `fakeBoundWidget`, which returns 0.
     executing_keyseq = "\x1b[C";
@@ -1961,23 +958,23 @@ test "a key with no hint runs the command the plugin displaced over readline's d
     try std.testing.expectEqual(@as(usize, 0), fake_fallbacks);
 
     // A command the plugin displaced on Right arrow in the emacs map is the one the key runs instead.
-    saved_bindings[0][0] = &fakeFallback;
+    session.saved_bindings[0][0] = &fakeFallback;
     try std.testing.expectEqual(@as(c_int, 42), acceptForwardChar(1, 'C'));
     try std.testing.expectEqual(@as(usize, 1), fake_fallbacks);
 
     // The matching key in the vi insertion map carries its own displaced command, so a key readline is executing there runs that one rather than the emacs map's.
-    saved_bindings[1][0] = &fakeBoundWidget;
+    session.saved_bindings[1][0] = &fakeBoundWidget;
     keymap = fake_vi_map;
     try std.testing.expectEqual(@as(c_int, 0), acceptForwardChar(1, 'C'));
     try std.testing.expectEqual(@as(usize, 1), fake_fallbacks);
 
-    saved_bindings[1][0] = &fakeFallback;
+    session.saved_bindings[1][0] = &fakeFallback;
     try std.testing.expectEqual(@as(c_int, 42), acceptForwardChar(1, 'C'));
     try std.testing.expectEqual(@as(usize, 2), fake_fallbacks);
 
     // The alias the plugin captured nothing for keeps readline's own command for that key rather than the command saved for the alias the same widget holds, and the other alias keeps its own saved command.
     keymap = fake_emacs_map;
-    saved_bindings[0][0] = &fakeFallback;
+    session.saved_bindings[0][0] = &fakeFallback;
     executing_keyseq = "\x1bOC";
     try std.testing.expectEqual(@as(c_int, 0), acceptForwardChar(1, 'C'));
     try std.testing.expectEqual(@as(usize, 2), fake_fallbacks);
@@ -1986,8 +983,8 @@ test "a key with no hint runs the command the plugin displaced over readline's d
     try std.testing.expectEqual(@as(usize, 3), fake_fallbacks);
 
     // Two aliases that had different commands before the plugin took them each keep their own: End in application cursor mode runs the command the user put there, while `\x1b[F` runs the one it had.
-    saved_bindings[0][2] = &fakeBoundWidget;
-    saved_bindings[0][3] = &fakeFallback;
+    session.saved_bindings[0][2] = &fakeBoundWidget;
+    session.saved_bindings[0][3] = &fakeFallback;
     executing_keyseq = "\x1b[F";
     try std.testing.expectEqual(@as(c_int, 0), acceptEndOfLine(1, 'F'));
     try std.testing.expectEqual(@as(usize, 3), fake_fallbacks);
@@ -2010,8 +1007,8 @@ test "a key with no hint runs the command the plugin displaced over readline's d
     // Enter runs the command its own key displaced as well, so a binding of the user's on either newline sequence survives the plugin.
     executing_keyseq = "\r";
     key_sequence_length = 1;
-    saved_bindings[0][5] = &fakeFallback;
-    saved_bindings[0][6] = &fakeBoundWidget;
+    session.saved_bindings[0][5] = &fakeFallback;
+    session.saved_bindings[0][6] = &fakeBoundWidget;
     try std.testing.expectEqual(@as(c_int, 42), submitLine(1, 'm'));
     try std.testing.expectEqual(@as(usize, 5), fake_fallbacks);
     executing_keyseq = "\n";
@@ -2037,9 +1034,9 @@ test "a repeated Tab shows readline the completion command it runs as the last c
     s.executing_keyseq = &executing_keyseq;
     s.key_sequence_length = &key_sequence_length;
     s.complete = &fakeMenuComplete;
-    ghost_painted = false;
-    prep_depth = 1;
-    defer prep_depth = 0;
+    session.ghost_painted = false;
+    session.prep_depth = 1;
+    defer session.prep_depth = 0;
 
     // The first Tab follows another command, so it stays a first completion attempt and leaves the slot in place for readline itself to record the widget in once the widget returns.
     fake_last_func_slot = &fakeFallback;
@@ -2057,7 +1054,7 @@ test "a repeated Tab shows readline the completion command it runs as the last c
     try std.testing.expectEqual(@as(?abi.CommandFn, &fakeFallback), fake_last_func_slot);
 
     // A Tab whose predecessor ran a different command does not repeat it: the plugin compares the command it is about to run, so a fallback that changed between two Tabs starts a first attempt.
-    last_tab_command = &fakeFallback;
+    session.last_tab_command = &fakeFallback;
     fake_last_func_slot = &acceptComplete;
     try std.testing.expectEqual(@as(c_int, 0), acceptComplete(1, '\t'));
     try std.testing.expectEqual(@as(?abi.CommandFn, &acceptComplete), fake_last_func_slot);
@@ -2070,7 +1067,7 @@ test "a readline slot another party has written over is left alone and the resto
     // The normal path: the plugin's own hooks are still installed, so every slot goes back and the restore reports nothing.
     const s = loadFakePlugin();
     fake_prep_slot(0);
-    try std.testing.expect(!restoreTermHooks(s));
+    try std.testing.expect(!session.restoreTermHooks(s));
     try std.testing.expect(fake_prep_slot == &fakePrepOriginal);
     try std.testing.expect(fake_deprep_slot == &fakeDeprepOriginal);
     try std.testing.expect(fake_redisplay_slot == &fakeRedisplayOriginal);
@@ -2081,7 +1078,7 @@ test "a readline slot another party has written over is left alone and the resto
     const redisplay_syms = loadFakePlugin();
     fake_prep_slot(0);
     fake_redisplay_slot = &fakeRedisplayOther;
-    try std.testing.expect(restoreTermHooks(redisplay_syms));
+    try std.testing.expect(session.restoreTermHooks(redisplay_syms));
     try std.testing.expect(fake_redisplay_slot == &fakeRedisplayOther);
     try std.testing.expect(fake_prep_slot == &fakePrepOriginal);
 
@@ -2090,7 +1087,7 @@ test "a readline slot another party has written over is left alone and the resto
     const prep_syms = loadFakePlugin();
     fake_prep_slot(0);
     fake_prep_slot = &fakePrepOther;
-    try std.testing.expect(restoreTermHooks(prep_syms));
+    try std.testing.expect(session.restoreTermHooks(prep_syms));
     try std.testing.expect(fake_prep_slot == &fakePrepOther);
     try std.testing.expect(fake_deprep_slot == &fakeDeprepOriginal);
 
@@ -2099,7 +1096,7 @@ test "a readline slot another party has written over is left alone and the resto
     const completion_syms = loadFakePlugin();
     fake_prep_slot(0);
     fake_completion_slot = &fakeCompletionOther;
-    try std.testing.expect(restoreTermHooks(completion_syms));
+    try std.testing.expect(session.restoreTermHooks(completion_syms));
     try std.testing.expect(fake_completion_slot == &fakeCompletionOther);
 
     // The same overwrite seen by the deprep of a session that then ends: the deprep forgets the pointers it saved and has nobody to tell, so the record it leaves is what makes the later unload warn instead of unloading under a wrapper that still calls into the library.
@@ -2108,12 +1105,12 @@ test "a readline slot another party has written over is left alone and the resto
     fake_prep_slot(0);
     fake_redisplay_slot = &fakeRedisplayOther;
     fake_deprep_slot();
-    try std.testing.expectEqual(@as(usize, 0), prep_depth);
+    try std.testing.expectEqual(@as(usize, 0), session.prep_depth);
     try std.testing.expect(fake_redisplay_slot == &fakeRedisplayOther);
-    try std.testing.expect(saved_redisplay == null);
+    try std.testing.expect(session.saved_redisplay == null);
     var unload_name = "bash_history_autocomplete".*;
     bash_history_autocomplete_builtin_unload(&unload_name);
-    try std.testing.expect(hook_written_over);
+    try std.testing.expect(session.hook_written_over);
     try std.testing.expect(fake_redisplay_slot == &fakeRedisplayOther);
     try std.testing.expect(fake_prep_slot == &fakePrepOriginal);
     try std.testing.expect(fake_deprep_slot == &fakeDeprepOriginal);
@@ -2138,20 +1135,20 @@ test "the redisplay hook leaves the hint alone while readline runs it from a sig
     try std.testing.expect(fake_redisplay_slot == &ourRedisplay);
 
     // Readline calls the hook from its signal handler on a resize: only readline's own redraw runs, and the hint record and scratch buffer stay untouched.
-    @memset(&ghost_buf, 'a');
-    ghost_painted = true;
+    @memset(&session.ghost_buf, 'a');
+    session.ghost_painted = true;
     state = abi.rl_state_sighandler;
     fake_redisplay_slot();
     try std.testing.expectEqual(@as(usize, 1), fake_redisplay_calls);
-    try std.testing.expect(ghost_painted);
-    try std.testing.expectEqual(@as(u8, 'a'), ghost_buf[0]);
+    try std.testing.expect(session.ghost_painted);
+    try std.testing.expectEqual(@as(u8, 'a'), session.ghost_buf[0]);
 
     // The normal redisplay erases the hint and clears the scratch buffer before readline redraws.
     state = 0;
     fake_redisplay_slot();
     try std.testing.expectEqual(@as(usize, 2), fake_redisplay_calls);
-    try std.testing.expect(!ghost_painted);
-    try std.testing.expectEqual(@as(u8, 0), ghost_buf[0]);
+    try std.testing.expect(!session.ghost_painted);
+    try std.testing.expectEqual(@as(u8, 0), session.ghost_buf[0]);
 }
 
 test "the hint scratch buffer is all zeroes after an erase and after the session's hooks are restored" {
@@ -2161,24 +1158,24 @@ test "the hint scratch buffer is all zeroes after an erase and after the session
     var outstream: ?*anyopaque = null;
     s.outstream = &outstream;
 
-    const zeros: [ghost_buf.len]u8 = @splat(0);
+    const zeros: [readline.ghost_buf_bytes]u8 = @splat(0);
 
     // A session that ends while a hint is still on the row clears the buffer as it restores the hooks.
-    @memset(&ghost_buf, 'a');
-    ghost_painted = true;
-    prep_depth = 1;
-    try std.testing.expect(!restoreTermHooks(s));
-    try std.testing.expect(!ghost_painted);
-    try std.testing.expectEqualSlices(u8, &zeros, &ghost_buf);
+    @memset(&session.ghost_buf, 'a');
+    session.ghost_painted = true;
+    session.prep_depth = 1;
+    try std.testing.expect(!session.restoreTermHooks(s));
+    try std.testing.expect(!session.ghost_painted);
+    try std.testing.expectEqualSlices(u8, &zeros, &session.ghost_buf);
 
     // Erasing the hint off the row clears it as well.
-    @memset(&ghost_buf, 'a');
-    ghost_painted = true;
-    prep_depth = 1;
-    eraseGhost(s);
-    try std.testing.expect(!ghost_painted);
-    try std.testing.expectEqualSlices(u8, &zeros, &ghost_buf);
-    prep_depth = 0;
+    @memset(&session.ghost_buf, 'a');
+    session.ghost_painted = true;
+    session.prep_depth = 1;
+    session.eraseGhost(s);
+    try std.testing.expect(!session.ghost_painted);
+    try std.testing.expectEqualSlices(u8, &zeros, &session.ghost_buf);
+    session.prep_depth = 0;
 }
 
 test "the completion hook erases the hint before it runs the shell's completion function" {
@@ -2194,25 +1191,25 @@ test "the completion hook erases the hint before it runs the shell's completion 
     outstream = @ptrCast(stream);
     fake_out_stream = stream;
     defer {
-        ghost_painted = false;
-        prep_depth = 0;
-        clearGhostBuf();
+        session.ghost_painted = false;
+        session.prep_depth = 0;
+        session.clearGhostBuf();
         _ = std.c.fclose(stream);
         fake_out_stream = null;
     }
     fake_out_drained = 0;
-    var written: [ghost_buf.len + 16]u8 = undefined;
+    var written: [readline.ghost_buf_bytes + 16]u8 = undefined;
 
     // A completion attempt arrives while a hint is on the row: the erase is on the shell's stream by the time the shell's function looks for matches, that function gets the arguments readline gave the hook, and its answer goes back to readline untouched.
-    saved_completion = &fakeCompletionRecording;
-    @memset(&ghost_buf, 'a');
-    ghost_painted = true;
-    prep_depth = 1;
+    session.saved_completion = &fakeCompletionRecording;
+    @memset(&session.ghost_buf, 'a');
+    session.ghost_painted = true;
+    session.prep_depth = 1;
     const answer = ourAttemptedCompletion("ls fooba", 3, 8);
     try std.testing.expectEqual(@as(c_long, render.seq_erase.len), fake_completion_written);
     try std.testing.expectEqualStrings("\x1b[K", fakeOutDrain(&written));
-    try std.testing.expect(!ghost_painted);
-    try std.testing.expectEqual(@as(u8, 0), ghost_buf[0]);
+    try std.testing.expect(!session.ghost_painted);
+    try std.testing.expectEqual(@as(u8, 0), session.ghost_buf[0]);
     try std.testing.expectEqual(@as(usize, 1), fake_completion_calls);
     try std.testing.expectEqualStrings("ls fooba", std.mem.span(fake_completion_text));
     try std.testing.expectEqual(@as(c_int, 3), fake_completion_start);
@@ -2221,20 +1218,20 @@ test "the completion hook erases the hint before it runs the shell's completion 
     try std.testing.expectEqual(expected, answer);
 
     // No hint of this plugin is on the row: nothing goes to the stream and the scratch buffer is left alone, while the shell's function still runs.
-    ghost_painted = false;
-    @memset(&ghost_buf, 'a');
+    session.ghost_painted = false;
+    @memset(&session.ghost_buf, 'a');
     _ = ourAttemptedCompletion("ls fooba", 3, 8);
     try std.testing.expectEqual(@as(usize, 0), fakeOutDrain(&written).len);
     try std.testing.expectEqual(@as(usize, 2), fake_completion_calls);
-    try std.testing.expectEqual(@as(u8, 'a'), ghost_buf[0]);
+    try std.testing.expectEqual(@as(u8, 'a'), session.ghost_buf[0]);
 
     // The shell had no completion function of its own: readline is told so, which is what makes it fall back to its own filename completion, and the hint still went off the row first.
-    saved_completion = null;
-    ghost_painted = true;
-    @memset(&ghost_buf, 'a');
+    session.saved_completion = null;
+    session.ghost_painted = true;
+    @memset(&session.ghost_buf, 'a');
     try std.testing.expectEqual(@as(?*anyopaque, null), ourAttemptedCompletion("ls fooba", 3, 8));
     try std.testing.expectEqualStrings("\x1b[K", fakeOutDrain(&written));
-    try std.testing.expect(!ghost_painted);
-    try std.testing.expectEqual(@as(u8, 0), ghost_buf[0]);
+    try std.testing.expect(!session.ghost_painted);
+    try std.testing.expectEqual(@as(u8, 0), session.ghost_buf[0]);
     try std.testing.expectEqual(@as(usize, 2), fake_completion_calls);
 }

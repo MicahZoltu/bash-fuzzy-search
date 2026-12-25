@@ -1,13 +1,13 @@
-//! The wire contract both sides of one pick speak: the entry stream `parseEntries` and `marshalEntries` frame, and the reply `Reply` names, written by `src/main.zig`'s picker on stdout and parsed by `src/plugin.zig`'s `pick`.
+//! The wire contract both sides of one pick speak: the entry stream `parseEntries` and `marshalEntries` frame, and the reply `Reply` names, written by `src/main.zig`'s picker on stdout and parsed by `pick` in `src/plugin/pick.zig`.
 //! It holds both encoders and both decoders, the reply type, the two size caps and the name of the environment variable the query travels in, so one set of tests pins the contract on both sides: a change to the framing, to the reply grammar or to that name fails here instead of in a picker that no longer matches its plugin.
 //! Pure code: no I/O, no libc and no dependency beyond the standard library.
 
 const std = @import("std");
 
-/// The byte cap on the framed history stream the picker reads from stdin: `readAllBounded` in `src/picker/cli.zig` refuses a stream larger than this, and the plugin's `marshalHistoryEntries` measures the framed stream before it marshals and refuses a larger one there, so a stream the picker would reject never leaves the plugin either.
+/// The byte cap on the framed history stream the picker reads from stdin: `readAllBounded` in `src/picker/cli.zig` refuses a stream larger than this, and `marshalHistoryEntries` in `src/history/store.zig` measures the framed stream before it marshals and refuses a larger one there, so a stream the picker would reject never leaves the plugin either.
 pub const max_input_bytes: usize = 64 * 1024 * 1024;
 
-/// The byte cap on the picker's reply, the counterpart of `max_input_bytes`: `readReply` in `src/plugin.zig` cuts a child that writes more off at 32 bytes, and `parseReply`'s doc explains why a full buffer cannot satisfy the grammar.
+/// The byte cap on the picker's reply, the counterpart of `max_input_bytes`: `readReply` in `src/proc/spawn.zig` cuts a child that writes more off at 32 bytes, and `parseReply`'s doc explains why a full buffer cannot satisfy the grammar.
 pub const max_reply_bytes: usize = 32;
 
 /// The name of the environment variable the plugin sets in the picker child's environment and the picker reads as the query it starts with: the prompt line travels in the child's environment rather than in its arguments, because `/proc/<pid>/cmdline` is world-readable while `/proc/<pid>/environ` is readable only by processes with ptrace-read access to the picker (the same user, root or a process with `CAP_SYS_PTRACE`), and the picker runs with a filtered copy of libc's `environ`, the environment bash started with, for the pick's lifetime. Both sides name it here, so a plugin and an installed picker cannot disagree about the channel.

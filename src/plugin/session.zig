@@ -22,7 +22,7 @@ const picker_child = @import("../testing/picker_child.zig");
 /// `char *getenv (const char *)`, read on every redisplay so the hint follows a `TERM` the shell changed.
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 
-/// The `callconv(.c)` entry points the plugin root declares and readline calls: the four hook slots and the four key widgets, whose addresses a hook slot, a key binding and `rl_last_func` all hold rather than a method's.
+/// The `callconv(.c)` entry points the plugin root declares and readline calls.
 pub const EntryPoints = struct {
     prep: abi.IntFn,
     deprep: abi.VoidFn,
@@ -147,7 +147,8 @@ pub const Session = struct {
         self.ghost_painted = false;
     }
 
-    /// `rl_deprep_term_function`: readline is giving the terminal back. The outermost deprep erases a hint that is still on the row while readline still owns the terminal, which is the case on a session that ends without a redisplay or a press of the plugin's Enter key, such as a SIGINT; then it puts back the key bindings and the pointers the outermost prep displaced and forgets the hint, since nothing of the redisplay that painted it runs again.
+    /// `rl_deprep_term_function`: readline is giving the terminal back.
+    /// The outermost deprep erases a hint still on the row while readline still owns the terminal, which is what a session ending without a redisplay, such as a SIGINT, needs, and then puts back what the outermost prep displaced.
     pub fn deprep(self: *Session) void {
         const s = if (self.syms) |*v| v else return;
         const original = self.original_deprep orelse return;
@@ -157,8 +158,8 @@ pub const Session = struct {
         if (self.prep_depth == 0) _ = self.restoreSessionHooks(s);
     }
 
-    /// `rl_redisplay_function` while the plugin owns the redisplay: erase the hint the previous redisplay painted, let readline draw the line and place the cursor, then paint the hint for the line as it now stands.
-    /// Readline calls the hook from its own signal handler, such as SIGWINCH on a resize, with `RL_STATE_SIGHANDLER` set; the plugin writes nothing there and only readline's own redraw runs, since stdio is not async-signal-safe.
+    /// `rl_redisplay_function` while the plugin owns the redisplay.
+    /// Readline calls the hook from its own signal handler, such as SIGWINCH on a resize, with `RL_STATE_SIGHANDLER` set, and the plugin writes nothing there because stdio is not async-signal-safe.
     pub fn redisplay(self: *Session) void {
         const s = if (self.syms) |*v| v else return;
         const original = self.saved_redisplay orelse return;
@@ -171,7 +172,7 @@ pub const Session = struct {
         self.drawGhost(s, terminalDumb());
     }
 
-    /// `rl_attempted_completion_function` while the plugin owns the completion hook: a completion listing is about to be written, so the hint row is cleared before the shell's own completion function runs. Returns what the shell's own completion function returns, or null when the shell installed none, which tells readline to use its own default filename completion.
+    /// `rl_attempted_completion_function` while the plugin owns the completion hook: the hint row comes off before the shell's completion function writes its listing, and that function's answer, a null included, goes back to readline unchanged.
     pub fn attemptedCompletion(self: *Session, text: [*:0]const u8, start: c_int, end: c_int) ?*anyopaque {
         const s = if (self.syms) |*v| v else return null;
         self.eraseGhost(s);
@@ -211,7 +212,7 @@ pub const Session = struct {
         return self.keyFallback(s, .newline)(count, key);
     }
 
-    /// Accepts the hint on the row: the dim text comes off the row, the rest of the matched history entry goes into the line at the point, and the point ends at the end of the line, which is the whole entry because a hint is only drawn at the end of the line.
+    /// Accepts the hint on the row by inserting the suffix a source answers and ending the point at the end of the line, which is the whole candidate because a hint is only drawn at the end of the line.
     /// With no hint on the row `fallback` runs, so the key keeps the command it held before the plugin took it over.
     fn acceptOr(self: *Session, s: *const Syms, fallback: abi.CommandFn, count: c_int, key: c_int, term_dumb: bool) Outcome {
         const suffix = self.visibleGhost(s, term_dumb) orelse return .{ .accepted = false, .status = fallback(count, key) };
@@ -221,7 +222,8 @@ pub const Session = struct {
         return .{ .accepted = true, .status = status };
     }
 
-    /// Erases the hint the previous redisplay painted, from the cursor that `ghost_close` left at the start of the hint text to the end of the row, and clears the buffer the hint was drawn into. A nested readline session never owns the row the hint was painted on, so it leaves the record for the outermost session.
+    /// Erases the hint the previous redisplay painted and clears the buffer it was drawn into.
+    /// A nested readline session never owns the row the hint was painted on, so it leaves the record for the outermost session.
     fn eraseGhost(self: *Session, s: *const Syms) void {
         if (!self.ghost_painted or self.prep_depth != 1) return;
         self.ghost_painted = false;
@@ -229,8 +231,8 @@ pub const Session = struct {
         adapters.out(s, render.seq_erase);
     }
 
-    /// Paints the hint when the guards allow one, a source has a match and the columns left on the row can hold part of it; the columns are counted from `_rl_last_c_pos`, the column readline has just left the cursor in.
-    /// This is the one place a helper is harvested and started: `refreshDir` drains it without blocking, and a returned launch request starts one listing at most.
+    /// Paints the hint when the guards allow one, a source has a match and the columns left on the row, counted from `_rl_last_c_pos` where readline has just left the cursor, can hold part of it.
+    /// This is the only place a listing is harvested and started, so the accept path never sees a cache the row was not painted from.
     fn drawGhost(self: *Session, s: *const Syms, term_dumb: bool) void {
         const line = currentLine(s) orelse return;
         if (!policy.ghostAllowed(guards(s, line, term_dumb, self.prep_depth))) return;
@@ -278,9 +280,9 @@ pub const Session = struct {
         }
     }
 
-    /// Restores the redisplay and completion pointers and the key bindings the outermost prep replaced and forgets the hint, so readline's own redisplay, completion function and key commands are back in those slots; the prep and deprep wrappers stay installed here, and `restoreTermHooks` is what takes them out on unload.
-    /// The hint record is cleared without erasing the row: the erase belongs to `deprep`, which writes it before readline gives the terminal back, so this path writes nothing to a terminal the plugin no longer owns.
-    /// Returns whether a slot the plugin wrote into holds some other function now: the plugin's own hook is then still reachable from that function, so unloading the library would leave it calling into freed code.
+    /// Restores the redisplay and completion pointers and the key bindings the outermost prep replaced, leaving the prep and deprep wrappers installed for `restoreTermHooks` to take out on unload.
+    /// The hint record is cleared without erasing the row, since `deprep` has already erased it while readline still owns the terminal.
+    /// Returns whether a slot the plugin wrote into holds some other function now, which leaves the plugin's own hook reachable from it and the library unloadable.
     fn restoreSessionHooks(self: *Session, s: *Syms) bool {
         var stuck = false;
         if (self.saved_redisplay) |original| {
@@ -321,9 +323,9 @@ pub const Session = struct {
         self.term_hooked = true;
     }
 
-    /// Puts the prep and deprep wrappers back and, through `restoreSessionHooks`, any redisplay, completion or key binding the plugin displaced, so a disabled plugin leaves readline as it found it.
-    /// The session depth is reset here as well: an unload while a readline session is live, such as `enable -d` from a `bind -x` widget, leaves no deprep coming, and a counter stuck at one would make the plugin inert from then on.
-    /// Returns whether a slot the plugin wrote into holds some other function now, as `restoreSessionHooks` does for the slots it restores.
+    /// Puts the prep and deprep wrappers back and, through `restoreSessionHooks`, everything else the plugin displaced, so a disabled plugin leaves readline as it found it.
+    /// The session depth is reset here because an unload during a live session, such as `enable -d` from a `bind -x` widget, leaves no deprep coming and a depth stuck at one would make the plugin inert.
+    /// Returns whether a slot the plugin wrote into holds some other function now, as `restoreSessionHooks` does.
     pub fn restoreTermHooks(self: *Session, s: *Syms) bool {
         var stuck = false;
         if (self.term_hooked) {
@@ -349,9 +351,8 @@ pub const Session = struct {
         return self.restoreSessionHooks(s) or stuck;
     }
 
-    /// The hint a widget accepts: the suffix the line as it stands now extends to, or null when no hint is on the row.
-    /// It is recomputed from the buffer and the guard table rather than trusted from the bytes painted last, so a key that arrives while the row holds a hint still accepts only what a source answers and the guards allow.
-    /// The accept path reads the cache alone: it never drains a pipe, starts a helper or waits on anything.
+    /// The hint a widget accepts: what a source answers and the guards allow for the line as it stands now, or null when no hint is on the row.
+    /// It is recomputed from the buffer rather than trusted from the bytes painted last, and it reads the cache alone: the accept path never drains a pipe, starts a helper or waits on anything.
     fn visibleGhost(self: *Session, s: *const Syms, term_dumb: bool) ?[:0]const u8 {
         if (!self.ghost_painted) return null;
         const line = currentLine(s) orelse return null;
@@ -362,7 +363,7 @@ pub const Session = struct {
         };
     }
 
-    /// Drains the helper in flight into the listing slot without blocking: every byte the pipe holds is fed until it would block or the redraw's budget runs out, and end of stream closes the helper and marks the listing complete.
+    /// Drains the helper in flight into the listing slot without blocking, a read at a time until the pipe would block or the redraw's budget runs out, and closes the helper and marks the listing complete at end of stream.
     /// A helper that closed its stream but has not exited yet is reaped on a later redraw, so no zombie outlives the prompt.
     fn refreshDir(self: *Session) void {
         if (self.dir.pid > 0 and self.dir.state == .complete) {
@@ -1133,11 +1134,12 @@ fn expectNoChildren() !void {
     return error.TestChildrenLeft;
 }
 
-/// `int pipe (int pipefd[2])`, `pid_t fork (void)`, `int fcntl (int, int, ...)` and `int pause (void)`, declared for the blocked-helper fixture below.
+/// `int pipe (int pipefd[2])`, `pid_t fork (void)`, `int fcntl (int, int, ...)`, `int pause (void)` and `ssize_t write (int, const void *, size_t)`, declared for the fixtures below.
 extern "c" fn pipe(fds: [*]c_int) c_int;
 extern "c" fn fork() c_int;
 extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
 extern "c" fn pause() c_int;
+extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
 
 /// A helper stand-in that never answers: a forked child blocked in `pause`, writing nothing into a pipe whose read end is non-blocking and whose write end the test keeps open, so a listing stays in flight until the session abandons it.
 const BlockedHelper = struct {
@@ -1423,4 +1425,165 @@ test "a listing that ends completes the cache and paints the path hint" {
     session.clearDir();
     try waitReaped(helper_pid);
     try expectNoChildren();
+}
+
+test "a listing that arrives after a hint was painted changes nothing the accept inserts" {
+    var entry_text = "echo hello world".*;
+    var h: fake_history.FakeHistory = .{};
+    h.setLines(&.{&entry_text});
+    var r: fake_readline.FakeReadline = .{ .screen_cols = 80, .last_c_pos = 7 };
+    var s = r.syms();
+    h.install(&s);
+    try r.openOutStream();
+    defer r.closeOutStream();
+    var session: Session = .{ .entry_points = test_entry_points, .syms = s, .prep_depth = 1 };
+    const blocked = try startBlockedHelper();
+    defer {
+        _ = std.c.close(blocked.write_fd);
+        if (!spawn.reap(blocked.pid)) {
+            spawn.kill(blocked.pid);
+            _ = spawn.reap(blocked.pid);
+        }
+    }
+
+    // A listing still in flight for a directory the line no longer names, so the redraw harvests nothing from it.
+    seedDirInFlight(&session, "src/", blocked);
+    var written: [fake_readline.out_buf_bytes]u8 = undefined;
+
+    r.setLine("echo he");
+    session.drawGhost(&s, false);
+    try std.testing.expect(session.ghost_painted);
+    try std.testing.expectEqualStrings("\x1b7\x1b[2mllo world\x1b[0m\x1b8", r.drainOut(&written));
+    try std.testing.expectEqual(DirState.in_flight, session.dir.state);
+    try std.testing.expectEqual(@as(usize, 0), session.dir.listing.count);
+
+    // The helper's listing arrives in the pipe after that paint: the accept reads the cache without draining it, so what goes into the line is what the row shows, and no keystroke counts towards giving up.
+    const arrived = "apple/\x00";
+    try std.testing.expectEqual(@as(isize, arrived.len), write(blocked.write_fd, arrived.ptr, arrived.len));
+    const accepted = session.acceptOr(&s, &fake_readline.fallback, 1, 'C', false);
+    try std.testing.expect(accepted.accepted);
+    try std.testing.expectEqualStrings("llo world", r.inserted[0..r.inserted_len]);
+    try std.testing.expectEqual(DirState.in_flight, session.dir.state);
+    try std.testing.expectEqual(@as(usize, 0), session.dir.listing.count);
+    try std.testing.expectEqual(@as(usize, 0), session.dir.keystrokes);
+
+    // The next redraw is what harvests it into the cache.
+    r.setLine("echo he");
+    session.drawGhost(&s, false);
+    try std.testing.expectEqual(DirState.in_flight, session.dir.state);
+    try std.testing.expectEqual(@as(usize, 1), session.dir.listing.count);
+    try std.testing.expectEqualStrings("apple", session.dir.listing.bytes[0..session.dir.listing.ends[0]]);
+
+    session.clearDir();
+    try waitReaped(blocked.pid);
+    try expectNoChildren();
+}
+
+test "a cd or ls line waiting on its listing draws nothing even when history would answer" {
+    var cd_text = "cd /very/long/old/path".*;
+    var ls_text = "ls /very/long/old/path".*;
+    var h: fake_history.FakeHistory = .{};
+    h.setLines(&.{ &cd_text, &ls_text });
+    var r: fake_readline.FakeReadline = .{ .screen_cols = 80 };
+    var s = r.syms();
+    h.install(&s);
+    try r.openOutStream();
+    defer r.closeOutStream();
+    var session: Session = .{ .entry_points = test_entry_points, .syms = s, .prep_depth = 1 };
+    const blocked = try startBlockedHelper();
+    defer {
+        _ = std.c.close(blocked.write_fd);
+        if (!spawn.reap(blocked.pid)) {
+            spawn.kill(blocked.pid);
+            _ = spawn.reap(blocked.pid);
+        }
+    }
+    seedDirInFlight(&session, ".", blocked);
+    var written: [fake_readline.out_buf_bytes]u8 = undefined;
+
+    // Both lines wait on the same in-flight listing: the history entries that extend them are not drawn, the silent helper is not drained, and the wait is counted per redraw.
+    for ([_][]const u8{ "cd ", "ls " }) |line| {
+        r.setLine(line);
+        r.last_c_pos = 3;
+        session.drawGhost(&s, false);
+        try std.testing.expect(!session.ghost_painted);
+        try std.testing.expectEqual(@as(usize, 0), r.drainOut(&written).len);
+        try std.testing.expectEqual(DirState.in_flight, session.dir.state);
+        try std.testing.expectEqual(@as(c_int, blocked.pid), session.dir.pid);
+    }
+    try std.testing.expectEqual(@as(usize, 2), session.dir.keystrokes);
+
+    session.clearDir();
+    try waitReaped(blocked.pid);
+    try expectNoChildren();
+}
+
+test "a cd or ls line with no listing yet starts one and draws no history hint" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "apple", std.Io.Dir.Permissions.fromMode(0o755));
+    var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    var cd_buf: [200]u8 = undefined;
+    const cd_line = try std.fmt.bufPrint(&cd_buf, "cd {s}/", .{root_buf[0..root_len]});
+    var ls_buf: [200]u8 = undefined;
+    const ls_line = try std.fmt.bufPrint(&ls_buf, "ls {s}/", .{root_buf[0..root_len]});
+    var cd_entry_buf: [220]u8 = undefined;
+    const cd_entry = try std.fmt.bufPrintSentinel(&cd_entry_buf, "{s}old/path", .{cd_line}, 0);
+    var ls_entry_buf: [220]u8 = undefined;
+    const ls_entry = try std.fmt.bufPrintSentinel(&ls_entry_buf, "{s}old/path", .{ls_line}, 0);
+
+    var h: fake_history.FakeHistory = .{};
+    h.setLines(&.{ cd_entry.ptr, ls_entry.ptr });
+    var r: fake_readline.FakeReadline = .{ .screen_cols = 80 };
+    var s = r.syms();
+    h.install(&s);
+    try r.openOutStream();
+    defer r.closeOutStream();
+    var session: Session = .{ .entry_points = test_entry_points, .syms = s, .prep_depth = 1 };
+    var written: [fake_readline.out_buf_bytes]u8 = undefined;
+
+    // Neither line has a listing yet: each starts one and draws nothing, though a history entry extends it.
+    for ([_][]const u8{ cd_line, ls_line }) |line| {
+        try std.testing.expectEqual(DirState.idle, session.dir.state);
+        r.setLine(line);
+        r.last_c_pos = @intCast(line.len);
+        session.drawGhost(&s, false);
+        try std.testing.expectEqual(DirState.in_flight, session.dir.state);
+        try std.testing.expect(!session.ghost_painted);
+        try std.testing.expectEqual(@as(usize, 0), r.drainOut(&written).len);
+        const pid = session.dir.pid;
+        try std.testing.expect(pid > 0);
+        session.clearDir();
+        try waitReaped(pid);
+    }
+    try expectNoChildren();
+}
+
+test "a cd or ls line whose cached listing has no match draws no history hint" {
+    var cd_text = "cd zzzzz/old/path".*;
+    var ls_text = "ls zzzzz/old/path".*;
+    var h: fake_history.FakeHistory = .{};
+    h.setLines(&.{ &cd_text, &ls_text });
+    var r: fake_readline.FakeReadline = .{ .screen_cols = 80 };
+    var s = r.syms();
+    h.install(&s);
+    try r.openOutStream();
+    defer r.closeOutStream();
+    var session: Session = .{ .entry_points = test_entry_points, .syms = s, .prep_depth = 1 };
+    seedDirListing(&session, ".", &.{.{ .name = "apple", .is_dir = true }});
+    var written: [fake_readline.out_buf_bytes]u8 = undefined;
+
+    // Nothing in the cached listing starts with the typed word, so both lines draw nothing although a history entry extends them, and the directory already listed is not read again.
+    for ([_][]const u8{ "cd zzz", "ls zzz" }) |line| {
+        r.setLine(line);
+        r.last_c_pos = 6;
+        session.drawGhost(&s, false);
+        try std.testing.expect(!session.ghost_painted);
+        try std.testing.expectEqual(@as(usize, 0), r.drainOut(&written).len);
+        try std.testing.expectEqual(DirState.complete, session.dir.state);
+        try std.testing.expectEqual(@as(c_int, 0), session.dir.pid);
+    }
+    try std.testing.expect(picker_child.noChildrenLeft());
 }

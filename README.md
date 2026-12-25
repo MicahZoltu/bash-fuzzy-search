@@ -68,6 +68,6 @@ With no matches, Enter and Delete close bash-fuzzy-history-search the way Esc do
 
 ## Hint plugin in bash
 
-The plugin draws the rest of a past command that starts with what you typed, in dim text after the cursor.
+The plugin draws the rest of a past command that starts with what you typed, in dim text after the cursor. A `cd ` or `ls ` line instead completes the last word from the directory you are typing in, read in the background so a slow directory only delays the hint; names containing a space or a non-ASCII character are never offered, and nothing is suggested from history for those lines.
 
 Right, End, and Tab accept the hint; Enter clears any hint on screen and submits the line as typed, without accepting it. With no hint on screen, Right, End, and Tab run the command they had before, so Tab still completes file names if there is no autocomplete match present.

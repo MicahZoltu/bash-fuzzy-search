@@ -1,7 +1,7 @@
 //! The bash-history-autocomplete hint plugin, a bash loadable builtin that draws the rest of the newest matching history line in dim text at the prompt and provides the `pick` subcommand, which reloads the history file, runs `bash-fuzzy-history-search` over a NUL-framed entry stream, and applies its reply inside the shell.
 //!
 //! The contract this file rests on: a load verifies readline's version and the symbols `Raw` resolves, and every other property of bash and readline named below is taken on trust.
-//! It assumes Linux on LP64 with glibc 2.34 or newer, where `dlsym` lives in libc and needs no `libdl`, and bash 5.2 or newer with readline 8.2 or newer, whose LP64 C struct layouts it mirrors by hand in `WordDesc`, `WordList`, `Builtin` and `HistEntry`; only readline's version is checked at load, and only against the 8.2 lower bound, so the bash-side layouts and readline's internals are assumed and a newer readline loads with its layouts unverified.
+//! It assumes Linux on LP64 with glibc 2.34 or newer, where `dlsym` lives in libc and needs no `libdl`, and bash 5.2 or newer with readline 8.2 or newer, whose LP64 C struct layouts it mirrors by hand in `src/bash/abi.zig`; only readline's version is checked at load, and only against the 8.2 lower bound, so the bash-side layouts and readline's internals are assumed and a newer readline loads with its layouts unverified.
 //! It also assumes `HISTTIMEFORMAT` is set, so bash marks each entry's boundary in the history file and a command spanning several lines reloads as one entry.
 //! A load under a readline older than 8.2, as `rl_readline_version` reports it, fails, naming the version it found, and a load also fails, naming the symbol, when the shell exports no address for any symbol in `Raw`: those include the readline history functions `clear_history`, `read_history`, `read_history_range`, `using_history`, `write_history`, `history_truncate_file`, `remove_history`, `free_history_entry`, `history_list`, `where_history` and `history_set_pos`, bash's `get_string_value` and `bind_variable`, and the counters `history_lines_in_file`, `history_lines_read_from_file` and `history_lines_this_session`, so a shell that exports no address for any one of them loses the hint as well. `history_lines_in_file` and `history_lines_this_session` are bash's alone, where libreadline 8.2 exports neither, while `history_lines_read_from_file` lives in readline and libreadline 8.2 exports it: the bash measured here links readline statically (`ldd /bin/bash` lists only libtinfo and libc), so `nm -D /bin/bash` lists all three counters and `RTLD_DEFAULT` resolves its own copies.
 //! `pick` allocates its frame buffer and the copies it hands to `bind_variable` and `deleteHistoryText` with the C allocator, the pointer array and entry string that carry the query to the picker in its environment are allocated in `buildPickerEnvp` and freed in `runPicker` unless that allocation fails, when the query entry goes into a small buffer in `runPicker`'s own frame, or is left out when it does not fit there, and nothing is owned, and every buffer the plugin owns is freed before it returns.
@@ -18,14 +18,11 @@
 
 const std = @import("std");
 const wire = @import("wire.zig");
+const abi = @import("bash/abi.zig");
+const policy = @import("hint/policy.zig");
+const render = @import("hint/render.zig");
 
-/// The reply type comes from the shared wire module, which holds both sides of the wire contract.
 const Reply = wire.Reply;
-
-comptime {
-    if (@import("builtin").os.tag != .linux) @compileError("bash_history_autocomplete only builds for Linux: it mirrors the Linux bash and readline LP64 ABI and loads as a Linux shared object");
-    if (@sizeOf(usize) != 8) @compileError("bash_history_autocomplete only builds for 64-bit targets: it mirrors the LP64 Linux bash and readline ABI");
-}
 
 // The plugin's own libc surface, so an auditor reads every libc entry point the plugin calls in one place; the tests reach four more through `std.c` (`chdir`, `dup`, `fmemopen` and `fclose`) and declare `ftell` beside the paint fixture that uses it.
 // `writeStderr`, `writeFrames`, `readReply` and `waitChild` read `std.posix.errno`, and the signal guards call `std.posix.sigaction`, `std.posix.sigemptyset` and `std.posix.sigaddset`, the libc calls std mediates so the kernel's `Sigaction` and glibc's `sigset_t` layouts stay std's; all of them consult libc only because `build.zig` links libc, so the plugin's dependence on libc outlives these declarations.
@@ -86,101 +83,6 @@ extern "c" fn sigprocmask(how: c_int, set: ?*const std.posix.sigset_t, oldset: ?
 /// `void _exit (int status)`: ends the forked child without running an allocator's or atexit's cleanup when the exec fails.
 extern "c" fn _exit(status: c_int) noreturn;
 
-/// A word the bash parser hands to a builtin: the text plus the parser's `W_*` flags.
-/// The text is mirrored as an optional pointer, the same size and layout as bash's `char *word`: bash's parser never hands over a null one, and the guard in `builtinDispatch` keeps a node that did from crashing the user's shell.
-const WordDesc = extern struct {
-    word: ?[*:0]u8,
-    flags: c_int,
-};
-
-/// One node of the argument chain bash hands a builtin; `word` is optional for the same reason `WordDesc.word` is.
-const WordList = extern struct {
-    next: ?*WordList,
-    word: ?*WordDesc,
-};
-
-/// The descriptor bash looks up as `bash_history_autocomplete_struct` after `dlopen`. Bash rewrites `flags` and `handle` as it enables and disables the builtin, so the exported instance must stay in writable data.
-const Builtin = extern struct {
-    name: [*:0]const u8,
-    function: *const fn (?*WordList) callconv(.c) c_int,
-    flags: c_int,
-    long_doc: ?[*]const ?[*:0]const u8,
-    short_doc: ?[*:0]const u8,
-    handle: ?*anyopaque,
-};
-
-/// `HIST_ENTRY` from `readline/history.h`; `line` and `timestamp` are null in an entry the shell stored without one.
-const HistEntry = extern struct {
-    line: ?[*:0]u8,
-    timestamp: ?[*:0]u8,
-    data: ?*anyopaque,
-};
-
-/// `RTLD_DEFAULT` as glibc defines it: the null handle makes `dlsym` search the symbols the shell and its dependencies already have.
-const rtld_default: ?*anyopaque = null;
-
-const VoidFn = *const fn () callconv(.c) void;
-
-const IntFn = *const fn (c_int) callconv(.c) void;
-
-/// `rl_command_func_t`, the shape of every readline widget the plugin binds or calls.
-const CommandFn = *const fn (c_int, c_int) callconv(.c) c_int;
-
-/// A readline keymap. The plugin only compares one keymap with another and hands one back to readline, so the address is all it keeps.
-/// `emacs_standard_keymap`, `vi_insertion_keymap` and `vi_movement_keymap` are `KEYMAP_ENTRY_ARRAY` objects, so the address `dlsym` returns for each is the keymap itself, while `_rl_keymap` is a `Keymap` pointer variable, so its address is dereferenced.
-const Keymap = *const anyopaque;
-
-const ScreenSizeFn = *const fn (*c_int, *c_int) callconv(.c) void;
-
-/// `history_list ()`, which returns a null-terminated array of entries, or null when the history list is empty.
-const HistoryListFn = *const fn () callconv(.c) ?[*]?*HistEntry;
-
-/// `remove_history (int which)`: removes one entry by index, shifts the later entries down by one, decrements `history_length` and hands the removed entry back unfreed.
-const RemoveHistoryFn = *const fn (c_int) callconv(.c) ?*HistEntry;
-
-/// `histdata_t free_history_entry (HIST_ENTRY *)`: frees an entry `remove_history` handed back, as bash's own `history -d` does with the entry it removes. Readline declares the result as `histdata_t`, which is `void *` rather than an entry pointer, and the plugin discards it.
-const FreeHistoryEntryFn = *const fn (*HistEntry) callconv(.c) ?*anyopaque;
-
-/// `int where_history (void)`: readline's current position in the history list, which equals `history_length` at a prompt that is not browsing history.
-const WhereHistoryFn = *const fn () callconv(.c) c_int;
-
-/// `int history_set_pos (int pos)`: moves readline's position in the history list, and returns 0 without moving it when the position lies outside the list.
-const HistorySetPosFn = *const fn (c_int) callconv(.c) c_int;
-
-/// `void clear_history (void)`: empties the in-memory history list so `refreshHistory` can reload the history file.
-const ClearHistoryFn = *const fn () callconv(.c) void;
-
-/// `int read_history (const char *filename)`: reads `filename` into the in-memory history list, returning non-zero on a missing file or a read error.
-const ReadHistoryFn = *const fn ([*:0]const u8) callconv(.c) c_int;
-
-/// `int read_history_range (const char *filename, int from, int to)`: reads the history file from line `from` through line `to`, where `-1` means the end of the file, returning non-zero on a read error.
-const ReadHistoryRangeFn = *const fn ([*:0]const u8, c_int, c_int) callconv(.c) c_int;
-
-/// `void using_history (void)`: resets the history list's position after a reload or a range read, so the next submitted line appends instead of blanking an entry.
-const UsingHistoryFn = *const fn () callconv(.c) void;
-
-/// `int write_history (const char *filename)`: writes the whole in-memory history list to `filename`, returning non-zero on a write error.
-const WriteHistoryFn = *const fn ([*:0]const u8) callconv(.c) c_int;
-
-/// `int history_truncate_file (const char *filename, int nlines)`: keeps the last `nlines` lines of `filename`, returning non-zero on an error.
-const HistoryTruncateFileFn = *const fn ([*:0]const u8, c_int) callconv(.c) c_int;
-
-/// `char *get_string_value (const char *name)`: the value of the shell variable `name`, or null when it is unset.
-const GetStringValueFn = *const fn ([*:0]const u8) callconv(.c) ?[*:0]const u8;
-
-/// `SHELL_VAR *bind_variable (const char *name, char *value, int flags)`: binds shell variable `name` to a copy of `value`, returning the variable, or null when the binding fails.
-const BindVariableFn = *const fn ([*:0]const u8, [*:0]u8, c_int) callconv(.c) ?*anyopaque;
-
-const BindKeyseqFn = *const fn ([*:0]const u8, CommandFn, Keymap) callconv(.c) c_int;
-
-/// `rl_function_of_keyseq (const char *keyseq, Keymap map, int *type)`: the command a key sequence runs, and through `type` whether the entry holds a command at all.
-const FunctionOfKeyseqFn = *const fn ([*:0]const u8, Keymap, ?*c_int) callconv(.c) ?CommandFn;
-
-const InsertTextFn = *const fn ([*:0]const u8) callconv(.c) c_int;
-
-/// `char **(*)(const char *, int, int)`, the shape `rl_attempted_completion_function` declares; the match array it returns is forwarded to readline untouched, so only the pointer itself matters here.
-const AttemptedCompletionFn = *const fn ([*:0]const u8, c_int, c_int) callconv(.c) ?*anyopaque;
-
 /// Every readline, history and bash symbol the plugin uses, named exactly as `dlsym` is asked for it and holding only an address that resolved: `resolveSyms` resolves each field in one inline pass and fails the load naming the first symbol that came back null, so the names, the resolution and the missing-symbol report share one list that cannot fall out of step.
 const Raw = struct {
     rl_redisplay_function: *anyopaque,
@@ -232,26 +134,26 @@ const Raw = struct {
 
 /// The same symbols once they carry their declared types: a field named after a readline or bash variable points at that variable, so the plugin reads and writes the live value, and a field named after a function holds a callable address. The three keymap fields hold the keymap itself rather than a pointer to it, as `Keymap` describes.
 const Syms = struct {
-    redisplay_function: *VoidFn,
-    prep_term_function: *IntFn,
-    deprep_term_function: *VoidFn,
+    redisplay_function: *abi.VoidFn,
+    prep_term_function: *abi.IntFn,
+    deprep_term_function: *abi.VoidFn,
     readline_state: *c_ulong,
     last_c_pos: *c_int,
-    get_screen_size: ScreenSizeFn,
-    history_list: HistoryListFn,
+    get_screen_size: abi.ScreenSizeFn,
+    history_list: abi.HistoryListFn,
     history_length: *c_int,
-    remove_history: RemoveHistoryFn,
-    free_history_entry: FreeHistoryEntryFn,
-    where_history: WhereHistoryFn,
-    history_set_pos: HistorySetPosFn,
-    clear_history: ClearHistoryFn,
-    read_history: ReadHistoryFn,
-    read_history_range: ReadHistoryRangeFn,
-    using_history: UsingHistoryFn,
-    write_history: WriteHistoryFn,
-    history_truncate_file: HistoryTruncateFileFn,
-    get_string_value: GetStringValueFn,
-    bind_variable: BindVariableFn,
+    remove_history: abi.RemoveHistoryFn,
+    free_history_entry: abi.FreeHistoryEntryFn,
+    where_history: abi.WhereHistoryFn,
+    history_set_pos: abi.HistorySetPosFn,
+    clear_history: abi.ClearHistoryFn,
+    read_history: abi.ReadHistoryFn,
+    read_history_range: abi.ReadHistoryRangeFn,
+    using_history: abi.UsingHistoryFn,
+    write_history: abi.WriteHistoryFn,
+    history_truncate_file: abi.HistoryTruncateFileFn,
+    get_string_value: abi.GetStringValueFn,
+    bind_variable: abi.BindVariableFn,
     history_lines_in_file: *c_int,
     history_lines_read_from_file: *c_int,
     history_lines_this_session: *c_int,
@@ -260,105 +162,24 @@ const Syms = struct {
     point: *c_int,
     end: *c_int,
     done: *c_int,
-    bind_keyseq_in_map: BindKeyseqFn,
-    function_of_keyseq: FunctionOfKeyseqFn,
-    insert_text: InsertTextFn,
-    forward_char: CommandFn,
-    end_of_line: CommandFn,
-    newline: CommandFn,
-    complete: CommandFn,
-    last_func: *?CommandFn,
-    keymap: *Keymap,
+    bind_keyseq_in_map: abi.BindKeyseqFn,
+    function_of_keyseq: abi.FunctionOfKeyseqFn,
+    insert_text: abi.InsertTextFn,
+    forward_char: abi.CommandFn,
+    end_of_line: abi.CommandFn,
+    newline: abi.CommandFn,
+    complete: abi.CommandFn,
+    last_func: *?abi.CommandFn,
+    keymap: *abi.Keymap,
     executing_keyseq: *?[*]const u8,
     key_sequence_length: *c_int,
-    attempted_completion_function: *?AttemptedCompletionFn,
+    attempted_completion_function: *?abi.AttemptedCompletionFn,
     horizontal_scroll_mode: *c_int,
-    emacs_standard_keymap: Keymap,
-    vi_insertion_keymap: Keymap,
-    vi_movement_keymap: Keymap,
+    emacs_standard_keymap: abi.Keymap,
+    vi_insertion_keymap: abi.Keymap,
+    vi_movement_keymap: abi.Keymap,
     readline_version: *c_int,
 };
-
-/// The oldest readline this file mirrors, as `rl_readline_version` reports it: readline encodes 8.2 as `0x0802`. A load refuses any readline below it, naming the version it found, and accepts 8.2 or newer; the layouts above were copied from bash 5.2 and the `RL_STATE_*` bits that follow from readline 8.2, and the gate covers readline alone, so the bash-side layouts are assumed independently of it.
-const readline_version_min: c_int = 0x0802;
-
-/// `RL_STATE_*` bits from the `RL_STATE_*` block of readline 8.2's `readline.h`, which is where readline defines them (there is no `rlstate.h`), for the states in which the cursor is not at the end of the visible line, so the hint cannot tell where a suffix would land. `RL_STATE_TERMPREPPED` needs no bit of its own: the redisplay hook is only installed between prep and deprep.
-/// The bit values readline 8.2 defines are taken on trust to stay valid in newer releases, per the trust list's assumption that readline only appends to that block.
-/// The bit positions are macros rather than symbols, so a load cannot compare them directly and gates on `rl_readline_version` instead.
-const rl_state_isearch: c_ulong = 0x0000080;
-const rl_state_nsearch: c_ulong = 0x0000100;
-const rl_state_search: c_ulong = 0x0000200;
-const rl_state_numericarg: c_ulong = 0x0000400;
-const rl_state_completing: c_ulong = 0x0004000;
-const rl_state_sighandler: c_ulong = 0x0008000;
-const rl_state_vimotion: c_ulong = 0x0100000;
-const rl_state_charsearch: c_ulong = 0x0800000;
-
-/// Only printable ASCII is hinted: a control byte or a multi-byte character would need display-width accounting the hint does not do, so it is left out of both the typed line and the candidates.
-/// This is deliberately stricter than `src/main.zig`'s `sanitize`/`displayWidth` policy, which neutralises control bytes and measures wide characters so the picker can show them: the hint paints inside the shell's own line, where it can afford neither, so the two files keep one policy each and share no module.
-fn classifyLine(s: []const u8) bool {
-    for (s) |c| {
-        if (c < 0x20 or c > 0x7e) return false;
-    }
-    return true;
-}
-
-/// The tail `cand` adds to `line`, or null unless `cand` is strictly longer than `line` and starts with it.
-fn ghostSuffix(line: []const u8, cand: [:0]const u8) ?[:0]const u8 {
-    if (cand.len <= line.len) return null;
-    if (!std.mem.startsWith(u8, cand, line)) return null;
-    return cand[line.len..];
-}
-
-/// The escape vocabulary the hint draws with: `ghost_open` saves the cursor and dims, `ghost_close` restores the attribute and returns the cursor to the start of the hint, and `seq_erase` erases a hint the previous redisplay left from the cursor to the end of the row.
-const ghost_open = "\x1b7\x1b[2m";
-const ghost_close = "\x1b[0m\x1b8";
-const seq_erase = "\x1b[K";
-
-/// Builds the bytes that draw `suffix` dimmed from the cursor: `ghost_open`, the longest prefix that fits `avail` columns and `buf`, then `ghost_close`.
-/// Every byte reaching here is printable ASCII, so one byte is one column.
-/// Returns an empty slice when no byte of `suffix` fits or `buf` cannot hold the surrounding sequences, so the caller has nothing to draw.
-fn seqGhost(buf: []u8, suffix: []const u8, avail: usize) []const u8 {
-    const overhead = ghost_open.len + ghost_close.len;
-    if (buf.len < overhead) return buf[0..0];
-    const text = suffix[0..@min(@min(suffix.len, avail), buf.len - overhead)];
-    if (text.len == 0) return buf[0..0];
-    @memcpy(buf[0..ghost_open.len], ghost_open);
-    @memcpy(buf[ghost_open.len..][0..text.len], text);
-    @memcpy(buf[ghost_open.len + text.len ..][0..ghost_close.len], ghost_close);
-    return buf[0 .. ghost_open.len + text.len + ghost_close.len];
-}
-
-/// The readline state that decides whether a hint may be drawn, copied into a plain value so the guard table is testable without readline.
-/// `prep_depth` counts nested `read -e` readline sessions, `horizontal_scroll` means readline has scrolled the line so the cursor column no longer matches what the prompt shows, and `line_printable` is `classifyLine` over the typed line.
-const Guards = struct {
-    done: bool,
-    point: usize,
-    end: usize,
-    searching: bool,
-    completing: bool,
-    in_signal_handler: bool,
-    char_search: bool,
-    numeric_arg: bool,
-    vi_motion: bool,
-    vi_movement_keymap: bool,
-    prep_depth: usize,
-    term_dumb: bool,
-    horizontal_scroll: bool,
-    line_printable: bool,
-};
-
-/// Whether the prompt is in a state a hint can be drawn in: the point sits at the end of a non-empty printable line, readline is idle, the outermost readline session is the one asking, and the terminal is one the hint measures correctly.
-fn ghostAllowed(g: Guards) bool {
-    if (g.done) return false;
-    if (g.end == 0 or g.point != g.end) return false;
-    if (!g.line_printable) return false;
-    if (g.searching or g.completing or g.in_signal_handler or g.char_search or g.numeric_arg) return false;
-    if (g.vi_motion or g.vi_movement_keymap) return false;
-    if (g.prep_depth != 1) return false;
-    if (g.term_dumb or g.horizontal_scroll) return false;
-    return true;
-}
 
 /// The line of a history entry over the first `limit` bytes of it, or null when no sentinel lies inside those bytes, so a hint never reads further into an entry than the bytes it could draw from and a matcher never reads further than the byte that decides its comparison.
 fn boundedLine(text: [*:0]const u8, limit: usize) ?[:0]const u8 {
@@ -371,37 +192,23 @@ fn boundedLine(text: [*:0]const u8, limit: usize) ?[:0]const u8 {
 /// Walks `entries` as `history_list` stores them, oldest first, backwards so the newest entry that starts with `line` and is longer supplies the hint; a null entry ends the walk, and an entry readline holds without a line is skipped.
 /// A candidate is rejected on its length and prefix before `classifyLine` looks at a byte of it, so a keystroke that matches nothing classifies nothing, and the entry is read no further than `line.len + ghost_max_bytes + 1` bytes, the longest suffix a hint can draw plus its sentinel; an entry with no sentinel inside those bytes is passed over, so history holds no hint for it.
 /// The suffix keeps the entry's own sentinel, so a widget can hand it straight back to readline without copying it.
-fn findHistoryGhost(line: []const u8, entries: []const ?*HistEntry) ?[:0]const u8 {
-    const limit = line.len + ghost_max_bytes + 1;
+fn findHistoryGhost(line: []const u8, entries: []const ?*abi.HistEntry) ?[:0]const u8 {
+    const limit = line.len + policy.ghost_max_bytes + 1;
     var i = entries.len;
     while (i > 0) {
         i -= 1;
         const entry = entries[i] orelse break;
         const text = entry.line orelse continue;
         const cand = boundedLine(text, limit) orelse continue;
-        const suffix = ghostSuffix(line, cand) orelse continue;
-        if (!classifyLine(cand)) continue;
+        const suffix = policy.ghostSuffix(line, cand) orelse continue;
+        if (!policy.classifyLine(cand)) continue;
         return suffix;
     }
     return null;
 }
 
-/// The readline command a widget runs when no hint is on the row and the plugin captured no command for the key it took over, named rather than addressed so the binding table holds no readline address.
-const ReadlineDefault = enum {
-    forward_char,
-    end_of_line,
-    complete,
-    newline,
-};
-
-const Binding = struct {
-    keyseq: [*:0]const u8,
-    widget: CommandFn,
-    default: ReadlineDefault,
-};
-
 /// The key sequences the widgets go on. Every sequence keeps the command it held before the plugin took it over while no hint is on the row, so binding them adds nothing but the accept.
-const bindings = [_]Binding{
+const bindings = [_]policy.Binding{
     .{ .keyseq = "\x1b[C", .widget = &acceptForwardChar, .default = .forward_char }, // Right arrow.
     .{ .keyseq = "\x1bOC", .widget = &acceptForwardChar, .default = .forward_char }, // Right arrow in application cursor mode.
     .{ .keyseq = "\x1b[F", .widget = &acceptEndOfLine, .default = .end_of_line }, // End.
@@ -411,19 +218,13 @@ const bindings = [_]Binding{
     .{ .keyseq = "\n", .widget = &submitLine, .default = .newline }, // Line feed (`\C-j`).
 };
 
-/// The number of keymaps the widgets go into: `bindingMaps` returns exactly this many, and `saved_bindings` holds one row per map, so a keymap added to either without the other does not compile.
-const keymap_count = 2;
+/// One row per keymap the widgets go into, each holding the same table, so a lookup goes through the row of the map readline is executing in.
+const bindings_by_map: [policy.keymap_count][]const policy.Binding = @splat(&bindings);
 
 /// The emacs map for the default editing mode and vi's insertion map, so a vi-mode line accepts a hint the same way.
-fn bindingMaps(s: *const Syms) [keymap_count]Keymap {
+fn bindingMaps(s: *const Syms) [policy.keymap_count]abi.Keymap {
     return .{ s.emacs_standard_keymap, s.vi_insertion_keymap };
 }
-
-/// `ISFUNC` from `keymaps.h`: the keymap entry holds a command function rather than a macro or a keymap of its own.
-const keymap_isfunc: c_int = 0;
-
-/// The fail-closed initialiser `replaceBinding` hands `rl_function_of_keyseq` as its `type` argument: whatever readline does or does not write through it, a value left here is neither `ISFUNC` nor anything else the plugin may bind over, so the key is skipped rather than bound over an entry of unknown kind.
-const keymap_kind_unknown: c_int = -1;
 
 // The plugin's mutable global state, each slot shared by at least two of load, prep, deprep, unload and accept, and every invariant below holding across all of them:
 // `syms` holds the table a successful load resolved until the process exits, so a second load installs nothing twice and the widgets still have a table to read after an unload; a load whose readline version check fails clears it again, so a refused shell keeps no table, and the test-only `resetHookState` clears it between fixtures.
@@ -437,19 +238,17 @@ const keymap_kind_unknown: c_int = -1;
 var syms: ?Syms = null;
 var prep_depth: usize = 0;
 var term_hooked: bool = false;
-var original_prep: ?IntFn = null;
-var original_deprep: ?VoidFn = null;
-var saved_redisplay: ?VoidFn = null;
-var saved_completion: ?AttemptedCompletionFn = null;
+var original_prep: ?abi.IntFn = null;
+var original_deprep: ?abi.VoidFn = null;
+var saved_redisplay: ?abi.VoidFn = null;
+var saved_completion: ?abi.AttemptedCompletionFn = null;
 var completion_hooked: bool = false;
-var saved_bindings: [keymap_count][bindings.len]?CommandFn = @splat(@splat(null));
+var saved_bindings: [policy.keymap_count][bindings.len]?abi.CommandFn = @splat(@splat(null));
 var hook_written_over: bool = false;
 var ghost_painted: bool = false;
-var last_tab_command: ?CommandFn = null;
+var last_tab_command: ?abi.CommandFn = null;
 
-/// The longest suffix one redisplay draws, in bytes; only printable ASCII is hinted, so one byte is one column.
-const ghost_max_bytes: usize = 512;
-var ghost_buf: [ghost_max_bytes + ghost_open.len + ghost_close.len]u8 = undefined;
+var ghost_buf: [policy.ghost_max_bytes + render.ghost_open.len + render.ghost_close.len]u8 = undefined;
 
 /// Writes `bytes` to the shell's stderr; when the diagnostic itself cannot be written there is nowhere left to report it.
 /// A `write` that reports no progress ends the attempt, so a descriptor that accepts nothing cannot spin this loop forever.
@@ -480,7 +279,7 @@ const unsupported_version_buf_bytes: usize = 128;
 
 /// The one diagnostic line for a shell whose `rl_readline_version` is `found`, or null when `buf` cannot hold the whole line, so a buffer too short writes nothing rather than a truncated message.
 fn unsupportedVersionMessage(buf: []u8, found: c_int) ?[]const u8 {
-    const low: u32 = @intCast(readline_version_min);
+    const low: u32 = @intCast(abi.readline_version_min);
     return std.fmt.bufPrint(buf, "bash_history_autocomplete: shell readline is 0x{x:0>4}, but this plugin needs readline {d}.{d} or newer (0x{x:0>4})\n", .{ @as(u32, @bitCast(found)), low >> 8, low & 0xff, low }) catch null;
 }
 
@@ -499,33 +298,33 @@ fn resolved(comptime T: type, address: *anyopaque) T {
 fn resolveSyms() ?Syms {
     var raw: Raw = undefined;
     inline for (@typeInfo(Raw).@"struct".field_names) |name| {
-        @field(raw, name) = dlsym(rtld_default, name.ptr) orelse {
+        @field(raw, name) = dlsym(abi.rtld_default, name.ptr) orelse {
             reportMissing(name);
             return null;
         };
     }
 
     return .{
-        .redisplay_function = resolved(*VoidFn, raw.rl_redisplay_function),
-        .prep_term_function = resolved(*IntFn, raw.rl_prep_term_function),
-        .deprep_term_function = resolved(*VoidFn, raw.rl_deprep_term_function),
+        .redisplay_function = resolved(*abi.VoidFn, raw.rl_redisplay_function),
+        .prep_term_function = resolved(*abi.IntFn, raw.rl_prep_term_function),
+        .deprep_term_function = resolved(*abi.VoidFn, raw.rl_deprep_term_function),
         .readline_state = resolved(*c_ulong, raw.rl_readline_state),
         .last_c_pos = resolved(*c_int, raw._rl_last_c_pos),
-        .get_screen_size = resolved(ScreenSizeFn, raw.rl_get_screen_size),
-        .history_list = resolved(HistoryListFn, raw.history_list),
+        .get_screen_size = resolved(abi.ScreenSizeFn, raw.rl_get_screen_size),
+        .history_list = resolved(abi.HistoryListFn, raw.history_list),
         .history_length = resolved(*c_int, raw.history_length),
-        .remove_history = resolved(RemoveHistoryFn, raw.remove_history),
-        .free_history_entry = resolved(FreeHistoryEntryFn, raw.free_history_entry),
-        .where_history = resolved(WhereHistoryFn, raw.where_history),
-        .history_set_pos = resolved(HistorySetPosFn, raw.history_set_pos),
-        .clear_history = resolved(ClearHistoryFn, raw.clear_history),
-        .read_history = resolved(ReadHistoryFn, raw.read_history),
-        .read_history_range = resolved(ReadHistoryRangeFn, raw.read_history_range),
-        .using_history = resolved(UsingHistoryFn, raw.using_history),
-        .write_history = resolved(WriteHistoryFn, raw.write_history),
-        .history_truncate_file = resolved(HistoryTruncateFileFn, raw.history_truncate_file),
-        .get_string_value = resolved(GetStringValueFn, raw.get_string_value),
-        .bind_variable = resolved(BindVariableFn, raw.bind_variable),
+        .remove_history = resolved(abi.RemoveHistoryFn, raw.remove_history),
+        .free_history_entry = resolved(abi.FreeHistoryEntryFn, raw.free_history_entry),
+        .where_history = resolved(abi.WhereHistoryFn, raw.where_history),
+        .history_set_pos = resolved(abi.HistorySetPosFn, raw.history_set_pos),
+        .clear_history = resolved(abi.ClearHistoryFn, raw.clear_history),
+        .read_history = resolved(abi.ReadHistoryFn, raw.read_history),
+        .read_history_range = resolved(abi.ReadHistoryRangeFn, raw.read_history_range),
+        .using_history = resolved(abi.UsingHistoryFn, raw.using_history),
+        .write_history = resolved(abi.WriteHistoryFn, raw.write_history),
+        .history_truncate_file = resolved(abi.HistoryTruncateFileFn, raw.history_truncate_file),
+        .get_string_value = resolved(abi.GetStringValueFn, raw.get_string_value),
+        .bind_variable = resolved(abi.BindVariableFn, raw.bind_variable),
         .history_lines_in_file = resolved(*c_int, raw.history_lines_in_file),
         .history_lines_read_from_file = resolved(*c_int, raw.history_lines_read_from_file),
         .history_lines_this_session = resolved(*c_int, raw.history_lines_this_session),
@@ -534,22 +333,22 @@ fn resolveSyms() ?Syms {
         .point = resolved(*c_int, raw.rl_point),
         .end = resolved(*c_int, raw.rl_end),
         .done = resolved(*c_int, raw.rl_done),
-        .bind_keyseq_in_map = resolved(BindKeyseqFn, raw.rl_bind_keyseq_in_map),
-        .function_of_keyseq = resolved(FunctionOfKeyseqFn, raw.rl_function_of_keyseq),
-        .insert_text = resolved(InsertTextFn, raw.rl_insert_text),
-        .forward_char = resolved(CommandFn, raw.rl_forward_char),
-        .end_of_line = resolved(CommandFn, raw.rl_end_of_line),
-        .newline = resolved(CommandFn, raw.rl_newline),
-        .complete = resolved(CommandFn, raw.rl_complete),
-        .last_func = resolved(*?CommandFn, raw.rl_last_func),
-        .keymap = resolved(*Keymap, raw._rl_keymap),
+        .bind_keyseq_in_map = resolved(abi.BindKeyseqFn, raw.rl_bind_keyseq_in_map),
+        .function_of_keyseq = resolved(abi.FunctionOfKeyseqFn, raw.rl_function_of_keyseq),
+        .insert_text = resolved(abi.InsertTextFn, raw.rl_insert_text),
+        .forward_char = resolved(abi.CommandFn, raw.rl_forward_char),
+        .end_of_line = resolved(abi.CommandFn, raw.rl_end_of_line),
+        .newline = resolved(abi.CommandFn, raw.rl_newline),
+        .complete = resolved(abi.CommandFn, raw.rl_complete),
+        .last_func = resolved(*?abi.CommandFn, raw.rl_last_func),
+        .keymap = resolved(*abi.Keymap, raw._rl_keymap),
         .executing_keyseq = resolved(*?[*]const u8, raw.rl_executing_keyseq),
         .key_sequence_length = resolved(*c_int, raw.rl_key_sequence_length),
-        .attempted_completion_function = resolved(*?AttemptedCompletionFn, raw.rl_attempted_completion_function),
+        .attempted_completion_function = resolved(*?abi.AttemptedCompletionFn, raw.rl_attempted_completion_function),
         .horizontal_scroll_mode = resolved(*c_int, raw._rl_horizontal_scroll_mode),
-        .emacs_standard_keymap = resolved(Keymap, raw.emacs_standard_keymap),
-        .vi_insertion_keymap = resolved(Keymap, raw.vi_insertion_keymap),
-        .vi_movement_keymap = resolved(Keymap, raw.vi_movement_keymap),
+        .emacs_standard_keymap = resolved(abi.Keymap, raw.emacs_standard_keymap),
+        .vi_insertion_keymap = resolved(abi.Keymap, raw.vi_insertion_keymap),
+        .vi_movement_keymap = resolved(abi.Keymap, raw.vi_movement_keymap),
         .readline_version = resolved(*c_int, raw.rl_readline_version),
     };
 }
@@ -587,7 +386,7 @@ fn executingKeyseq(s: *const Syms) ?[]const u8 {
 }
 
 /// Copies the live readline state into the plain guard value `ghostAllowed` decides on. `term_dumb` and `depth` arrive from the caller, so the only state the function reads is the `Syms` it is given and a test can call it without touching the plugin's own globals.
-fn guards(s: *const Syms, line: []const u8, term_dumb: bool, depth: usize) Guards {
+fn guards(s: *const Syms, line: []const u8, term_dumb: bool, depth: usize) policy.Guards {
     const state = s.readline_state.*;
     const point = s.point.*;
     const end = s.end.*;
@@ -595,22 +394,22 @@ fn guards(s: *const Syms, line: []const u8, term_dumb: bool, depth: usize) Guard
         .done = s.done.* != 0,
         .point = if (point > 0) @intCast(point) else 0,
         .end = if (end > 0) @intCast(end) else 0,
-        .searching = state & (rl_state_isearch | rl_state_nsearch | rl_state_search) != 0,
-        .completing = state & rl_state_completing != 0,
-        .in_signal_handler = state & rl_state_sighandler != 0,
-        .char_search = state & rl_state_charsearch != 0,
-        .numeric_arg = state & rl_state_numericarg != 0,
-        .vi_motion = state & rl_state_vimotion != 0,
+        .searching = state & (abi.rl_state_isearch | abi.rl_state_nsearch | abi.rl_state_search) != 0,
+        .completing = state & abi.rl_state_completing != 0,
+        .in_signal_handler = state & abi.rl_state_sighandler != 0,
+        .char_search = state & abi.rl_state_charsearch != 0,
+        .numeric_arg = state & abi.rl_state_numericarg != 0,
+        .vi_motion = state & abi.rl_state_vimotion != 0,
         .vi_movement_keymap = s.keymap.* == s.vi_movement_keymap,
         .prep_depth = depth,
         .term_dumb = term_dumb,
         .horizontal_scroll = s.horizontal_scroll_mode.* != 0,
-        .line_printable = classifyLine(line),
+        .line_printable = policy.classifyLine(line),
     };
 }
 
 /// The entries `history_list` stores up to `length`, stopping at the first null entry as well, so a `history_length` that does not match the array cannot walk past its terminator.
-fn historyEntries(list: [*]const ?*HistEntry, length: c_int) []const ?*HistEntry {
+fn historyEntries(list: [*]const ?*abi.HistEntry, length: c_int) []const ?*abi.HistEntry {
     if (length <= 0) return list[0..0];
     const max: usize = @intCast(length);
     var count: usize = 0;
@@ -620,7 +419,7 @@ fn historyEntries(list: [*]const ?*HistEntry, length: c_int) []const ?*HistEntry
 
 /// The highest index in `entries` whose entry text matches `text` byte for byte, or null when none does; an entry whose `line` is null is skipped, and a null entry ends the walk as in `historyEntries`. The comparison is case-sensitive with no trimming and no pattern matching, so an entry differing in any byte stays. `text` must be non-empty, a precondition `deleteHistoryText` meets by returning before it calls this function, since an empty `text` would match an entry whose stored text is empty.
 /// Each entry is read at most `text.len + 1` bytes: `boundedLine` looks for the sentinel inside those bytes, so an entry longer than `text` is passed over without reading on and an entry shorter than it yields a shorter slice that cannot compare equal.
-fn lastMatchingIndex(entries: []const ?*HistEntry, text: []const u8) ?usize {
+fn lastMatchingIndex(entries: []const ?*abi.HistEntry, text: []const u8) ?usize {
     var i = entries.len;
     while (i > 0) {
         i -= 1;
@@ -663,7 +462,7 @@ const HistoryMarshalError = error{ MissingEntryText, OutOfMemory, HistoryTooLarg
 /// Builds the picker's stdin from `entries` in list order, framed as `wire.parseEntries` reads it, so frame `i` is history index `i`.
 /// A null entry ends the list, and an entry with no text is `error.MissingEntryText` rather than a skipped frame, because skipping it would shift every later index; an entry whose text is empty is a zero-length frame, which `parseEntries` keeps as an empty entry, so one blank entry in the history does not break the pick.
 /// The whole framed stream is measured before anything is marshalled, NUL terminators included, so a stream larger than `wire.max_input_bytes` is `error.HistoryTooLarge` here: the plugin neither allocates nor writes a stream the picker is documented to refuse, and `pick` names the size rather than leaving a picker that exited without a reply to explain it.
-fn marshalHistoryEntries(gpa: std.mem.Allocator, entries: []const ?*HistEntry) HistoryMarshalError![]u8 {
+fn marshalHistoryEntries(gpa: std.mem.Allocator, entries: []const ?*abi.HistEntry) HistoryMarshalError![]u8 {
     var texts = std.ArrayList(wire.Entry).empty;
     defer texts.deinit(gpa);
     var framed: usize = 0;
@@ -706,7 +505,7 @@ fn refreshHistory(s: *const Syms, histfile: [*:0]const u8) void {
 
 /// The line count `history_lines_in_file` has to hold after a rewrite: `countLines` over each entry's text, and nothing for an entry with no text, which `write_history` writes nothing for.
 /// `marshalHistoryEntries` fails the whole pick on such an entry, so the skip only covers an entry that loses its line after the marshal, and the `#<epoch>` lines a timestamped write adds count as none because readline counts none of them: on readline 8.2 under bash 5.2.37 a file of 7 timestamped entries, six one-line and one three lines long, reports 9, and a `read_history_range` from 9 reads nothing there while a `from` of 6 reads the three-line entry whole.
-fn historyLineCount(entries: []const ?*HistEntry) usize {
+fn historyLineCount(entries: []const ?*abi.HistEntry) usize {
     var lines: usize = 0;
     for (entries) |maybe| {
         const entry = maybe orelse break;
@@ -732,7 +531,7 @@ fn persistHistory(s: *const Syms, histfile: [*:0]const u8) HistoryPersistError!v
         if (pulled) s.history_lines_in_file.* = s.history_lines_read_from_file.*;
         return error.HistoryWriteFailed;
     }
-    const entries = if (s.history_list()) |list| historyEntries(list, s.history_length.*) else &[_]?*HistEntry{};
+    const entries = if (s.history_list()) |list| historyEntries(list, s.history_length.*) else &[_]?*abi.HistEntry{};
     var lines = historyLineCount(entries);
     if (s.get_string_value("HISTFILESIZE")) |value| {
         if (std.fmt.parseInt(c_int, std.mem.span(value), 10)) |limit| {
@@ -1079,7 +878,7 @@ fn pick(s: *const Syms) c_int {
         return 0;
     };
     refreshHistory(s, histfile);
-    const entries = if (s.history_list()) |list| historyEntries(list, s.history_length.*) else &[_]?*HistEntry{};
+    const entries = if (s.history_list()) |list| historyEntries(list, s.history_length.*) else &[_]?*abi.HistEntry{};
     if (entries.len == 0) {
         writeStderr(empty_history_message);
         return 0;
@@ -1205,20 +1004,20 @@ fn eraseGhost(s: *const Syms) void {
     if (!ghost_painted or prep_depth != 1) return;
     ghost_painted = false;
     clearGhostBuf();
-    writeOut(s, seq_erase);
+    writeOut(s, render.seq_erase);
 }
 
 /// Paints the hint when the guards allow one, history has a match and the columns left on the row can hold part of it; the columns are counted from `_rl_last_c_pos`, the column readline has just left the cursor in.
 fn drawGhost(s: *const Syms, term_dumb: bool) void {
     const line = currentLine(s) orelse return;
-    if (!ghostAllowed(guards(s, line, term_dumb, prep_depth))) return;
+    if (!policy.ghostAllowed(guards(s, line, term_dumb, prep_depth))) return;
     const suffix = historyGhost(s, line) orelse return;
     var rows: c_int = 0;
     var cols: c_int = 0;
     s.get_screen_size(&rows, &cols);
     const room = @as(i64, cols) - @as(i64, @max(s.last_c_pos.*, 0)) - 1;
     if (room <= 0) return;
-    const seq = seqGhost(&ghost_buf, suffix, @intCast(room));
+    const seq = render.seqGhost(&ghost_buf, suffix, @intCast(room));
     if (seq.len == 0) return;
     writeOut(s, seq);
     ghost_painted = true;
@@ -1229,7 +1028,7 @@ fn drawGhost(s: *const Syms, term_dumb: bool) void {
 fn visibleGhost(s: *const Syms, term_dumb: bool) ?[:0]const u8 {
     if (!ghost_painted) return null;
     const line = currentLine(s) orelse return null;
-    if (!ghostAllowed(guards(s, line, term_dumb, prep_depth))) return null;
+    if (!policy.ghostAllowed(guards(s, line, term_dumb, prep_depth))) return null;
     return historyGhost(s, line);
 }
 
@@ -1237,13 +1036,12 @@ fn visibleGhost(s: *const Syms, term_dumb: bool) ?[:0]const u8 {
 /// The key sequence decides rather than the widget the two aliases of a key share, so a binding the user put on one of them alone survives the plugin, and a key the plugin captured no command for gets readline's own.
 /// The keymap is `_rl_keymap`, the base keymap readline dispatches a key sequence from; `rl_executing_keymap` would not do, since for a multi-key sequence such as `\x1b[F` it holds the last submap instead of the emacs map or vi insertion map the plugin bound the sequence in.
 /// With no executed key sequence, or one that matches no binding the plugin took over, the answer is readline's own default.
-fn keyFallback(s: *const Syms, default: ReadlineDefault) CommandFn {
+fn keyFallback(s: *const Syms, default: policy.ReadlineDefault) abi.CommandFn {
     if (executingKeyseq(s)) |executing| {
         const map = s.keymap.*;
         for (bindingMaps(s), 0..) |bound_map, map_index| {
             if (map != bound_map) continue;
-            for (bindings, 0..) |binding, i| {
-                if (!std.mem.eql(u8, executing, std.mem.span(binding.keyseq))) continue;
+            if (policy.bindingIndex(&bindings_by_map, map_index, executing)) |i| {
                 if (saved_bindings[map_index][i]) |displaced| return displaced;
             }
         }
@@ -1264,7 +1062,7 @@ const Outcome = struct {
 
 /// Accepts the hint on the row: the dim text comes off the row, the rest of the matched history entry goes into the line at the point, and the point ends at the end of the line, which is the whole entry because a hint is only drawn at the end of the line.
 /// With no hint on the row `fallback` runs, so the key keeps the command it held before the plugin took it over.
-fn acceptOr(s: *const Syms, fallback: CommandFn, count: c_int, key: c_int, term_dumb: bool) Outcome {
+fn acceptOr(s: *const Syms, fallback: abi.CommandFn, count: c_int, key: c_int, term_dumb: bool) Outcome {
     const suffix = visibleGhost(s, term_dumb) orelse return .{ .accepted = false, .status = fallback(count, key) };
     eraseGhost(s);
     const status = s.insert_text(suffix);
@@ -1306,10 +1104,10 @@ fn submitLine(count: c_int, key: c_int) callconv(.c) c_int {
 
 /// Binds `binding.widget` over `binding.keyseq` in `map` and returns the command that was there.
 /// A key sequence readline holds as a macro or as another keymap has no command to fall back to, and one readline has not bound has nothing to restore, so both are left as readline has them.
-fn replaceBinding(s: *const Syms, map: Keymap, binding: Binding) ?CommandFn {
-    var kind: c_int = keymap_kind_unknown;
+fn replaceBinding(s: *const Syms, map: abi.Keymap, binding: policy.Binding) ?abi.CommandFn {
+    var kind: c_int = abi.keymap_kind_unknown;
     const previous = s.function_of_keyseq(binding.keyseq, map, &kind) orelse return null;
-    if (kind != keymap_isfunc) return null;
+    if (kind != abi.keymap_isfunc) return null;
     if (s.bind_keyseq_in_map(binding.keyseq, binding.widget, map) != 0) return null;
     return previous;
 }
@@ -1342,7 +1140,7 @@ fn restoreKeyBindings(s: *const Syms) void {
 fn ourRedisplay() callconv(.c) void {
     const s = if (syms) |*v| v else return;
     const original = saved_redisplay orelse return;
-    if (s.readline_state.* & rl_state_sighandler != 0) {
+    if (s.readline_state.* & abi.rl_state_sighandler != 0) {
         original();
         return;
     }
@@ -1482,7 +1280,7 @@ fn usageError() c_int {
 /// The `bash_history_autocomplete` builtin: with no arguments it succeeds and does nothing, since the hint is drawn by the redisplay hook; `pick` reloads the history file, runs the picker and applies its reply; anything else prints the usage message and fails.
 /// Bash hands a builtin only its argument words, with the builtin name left out of the `WordList`, so the first word is the subcommand; `enable -f` under bash 5.2.37 was observed to pass no list at all for a bare `bash_history_autocomplete` and `pick` as the first word for `bash_history_autocomplete pick`.
 /// A node whose word is missing, which bash's parser never builds, takes the usage path rather than being dereferenced, so a malformed chain can neither crash the shell nor report a `pick` as successful.
-fn builtinDispatch(list: ?*WordList) callconv(.c) c_int {
+fn builtinDispatch(list: ?*abi.WordList) callconv(.c) c_int {
     const subcommand_node = list orelse return 0; // Bash's `EXECUTION_SUCCESS`.
     const subcommand_desc = subcommand_node.word orelse return usageError();
     const subcommand = subcommand_desc.word orelse return usageError();
@@ -1499,7 +1297,7 @@ const bash_history_autocomplete_long_doc = [_]?[*:0]const u8{
     null,
 };
 
-export var bash_history_autocomplete_struct: Builtin = .{
+export var bash_history_autocomplete_struct: abi.Builtin = .{
     .name = "bash_history_autocomplete",
     .function = builtinDispatch,
     .flags = 0x01, // `BUILTIN_ENABLED`.
@@ -1514,7 +1312,7 @@ export fn bash_history_autocomplete_builtin_load(name: [*:0]u8) c_int {
     if (syms == null) syms = resolveSyms() orelse return 0;
     const s = if (syms) |*v| v else return 0;
     const version = s.readline_version.*;
-    if (version < readline_version_min) {
+    if (version < abi.readline_version_min) {
         reportUnsupportedVersion(version);
         syms = null;
         return 0;
@@ -1540,133 +1338,6 @@ fn zeroedSyms() Syms {
     var s: Syms = undefined;
     @memset(std.mem.asBytes(&s), 0);
     return s;
-}
-
-test "only printable ASCII is hintable" {
-    try std.testing.expect(classifyLine("ls -la"));
-    try std.testing.expect(classifyLine(""));
-    try std.testing.expect(!classifyLine("ls\t-l"));
-    try std.testing.expect(!classifyLine("ls\n"));
-    try std.testing.expect(!classifyLine("ls\x7f"));
-    try std.testing.expect(!classifyLine("echo \x1b[0m"));
-    try std.testing.expect(!classifyLine("echo 命令"));
-}
-
-test "the suffix is the tail of a longer candidate that starts with the line" {
-    try std.testing.expectEqualStrings(" -la", ghostSuffix("ls", "ls -la").?);
-    try std.testing.expectEqualStrings("abc", ghostSuffix("", "abc").?);
-    try std.testing.expect(ghostSuffix("ls", "ls") == null);
-    try std.testing.expect(ghostSuffix("ls", "l") == null);
-    try std.testing.expect(ghostSuffix("ls -la", "ls") == null);
-    try std.testing.expect(ghostSuffix("-la", "ls -la") == null);
-    try std.testing.expect(ghostSuffix("ls", "") == null);
-    try std.testing.expect(ghostSuffix("ls -l", "ls -la") != null);
-    try std.testing.expect(ghostSuffix("LS", "ls -la") == null);
-}
-
-test "the hint sequence dims the clipped suffix between a cursor save and restore" {
-    var buf: [32]u8 = undefined;
-
-    try std.testing.expectEqualStrings("\x1b7\x1b[2m -la\x1b[0m\x1b8", seqGhost(&buf, " -la", 10));
-    try std.testing.expectEqualStrings("\x1b7\x1b[2m -l\x1b[0m\x1b8", seqGhost(&buf, " -la", 3));
-    try std.testing.expectEqualStrings("\x1b7\x1b[2m -\x1b[0m\x1b8", seqGhost(&buf, " -la", 2));
-    try std.testing.expectEqualStrings("\x1b7\x1b[2m -la \x1b[0m\x1b8", seqGhost(&buf, " -la ", 10));
-
-    // No room for a single byte draws nothing rather than an empty dim run.
-    try std.testing.expectEqual(@as(usize, 0), seqGhost(&buf, " -la", 0).len);
-    try std.testing.expectEqual(@as(usize, 0), seqGhost(&buf, "", 10).len);
-
-    // A buffer with room for the sequences and two bytes clips the text instead of overrunning it.
-    var tight: [14]u8 = undefined;
-    try std.testing.expectEqualStrings("\x1b7\x1b[2m -\x1b[0m\x1b8", seqGhost(&tight, " -la", 10));
-
-    var too_short: [12]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 0), seqGhost(&too_short, " -la", 10).len);
-}
-
-/// The readline state that allows a hint, with one input changed by each denial case below.
-fn allowAll() Guards {
-    return .{
-        .done = false,
-        .point = 3,
-        .end = 3,
-        .searching = false,
-        .completing = false,
-        .in_signal_handler = false,
-        .char_search = false,
-        .numeric_arg = false,
-        .vi_motion = false,
-        .vi_movement_keymap = false,
-        .prep_depth = 1,
-        .term_dumb = false,
-        .horizontal_scroll = false,
-        .line_printable = true,
-    };
-}
-
-test "a hint needs the point at the end of a printable line and an idle prompt" {
-    try std.testing.expect(ghostAllowed(allowAll()));
-
-    var g = allowAll();
-    g.done = true;
-    try std.testing.expect(!ghostAllowed(g));
-
-    g = allowAll();
-    g.point = 2;
-    try std.testing.expect(!ghostAllowed(g));
-
-    g = allowAll();
-    g.end = 0;
-    g.point = 0;
-    try std.testing.expect(!ghostAllowed(g));
-
-    g = allowAll();
-    g.line_printable = false;
-    try std.testing.expect(!ghostAllowed(g));
-
-    g = allowAll();
-    g.searching = true;
-    try std.testing.expect(!ghostAllowed(g));
-
-    g = allowAll();
-    g.completing = true;
-    try std.testing.expect(!ghostAllowed(g));
-
-    g = allowAll();
-    g.in_signal_handler = true;
-    try std.testing.expect(!ghostAllowed(g));
-
-    g = allowAll();
-    g.char_search = true;
-    try std.testing.expect(!ghostAllowed(g));
-
-    g = allowAll();
-    g.numeric_arg = true;
-    try std.testing.expect(!ghostAllowed(g));
-
-    g = allowAll();
-    g.vi_motion = true;
-    try std.testing.expect(!ghostAllowed(g));
-
-    g = allowAll();
-    g.vi_movement_keymap = true;
-    try std.testing.expect(!ghostAllowed(g));
-
-    g = allowAll();
-    g.prep_depth = 2;
-    try std.testing.expect(!ghostAllowed(g));
-
-    g = allowAll();
-    g.prep_depth = 0;
-    try std.testing.expect(!ghostAllowed(g));
-
-    g = allowAll();
-    g.term_dumb = true;
-    try std.testing.expect(!ghostAllowed(g));
-
-    g = allowAll();
-    g.horizontal_scroll = true;
-    try std.testing.expect(!ghostAllowed(g));
 }
 
 test "the typed text stops at the point and nowhere past the end of the line" {
@@ -1729,7 +1400,7 @@ test "the guard table reads the readline state bits it is given" {
     var end: c_int = 4;
     var done: c_int = 0;
     var horizontal_scroll: c_int = 0;
-    var keymap: Keymap = @ptrFromInt(0x1000);
+    var keymap: abi.Keymap = @ptrFromInt(0x1000);
 
     var s = zeroedSyms();
     s.readline_state = &state;
@@ -1758,23 +1429,23 @@ test "the guard table reads the readline state bits it is given" {
     try std.testing.expect(guards(&s, "git c", true, 1).term_dumb);
     try std.testing.expect(!guards(&s, "git \x7f", false, 1).line_printable);
 
-    state = rl_state_isearch;
+    state = abi.rl_state_isearch;
     try std.testing.expect(guards(&s, "git c", false, 1).searching);
-    state = rl_state_nsearch;
+    state = abi.rl_state_nsearch;
     try std.testing.expect(guards(&s, "git c", false, 1).searching);
-    state = rl_state_search;
+    state = abi.rl_state_search;
     try std.testing.expect(guards(&s, "git c", false, 1).searching);
-    state = rl_state_numericarg;
+    state = abi.rl_state_numericarg;
     try std.testing.expect(guards(&s, "git c", false, 1).numeric_arg);
-    state = rl_state_completing;
+    state = abi.rl_state_completing;
     const completing = guards(&s, "git c", false, 1);
     try std.testing.expect(completing.completing);
     try std.testing.expect(!completing.searching);
-    state = rl_state_sighandler;
+    state = abi.rl_state_sighandler;
     try std.testing.expect(guards(&s, "git c", false, 1).in_signal_handler);
-    state = rl_state_vimotion;
+    state = abi.rl_state_vimotion;
     try std.testing.expect(guards(&s, "git c", false, 1).vi_motion);
-    state = rl_state_charsearch;
+    state = abi.rl_state_charsearch;
     try std.testing.expect(guards(&s, "git c", false, 1).char_search);
     state = 0;
 
@@ -1809,13 +1480,13 @@ test "history entries are walked newest first and a null entry ends the walk" {
     const wide_line: [*:0]u8 = &wide_text;
     const newest_line: [*:0]u8 = &newest_text;
 
-    var without_line = HistEntry{ .line = null, .timestamp = null, .data = null };
-    var older = HistEntry{ .line = older_line, .timestamp = null, .data = null };
-    var wide = HistEntry{ .line = wide_line, .timestamp = null, .data = null };
-    var newest = HistEntry{ .line = newest_line, .timestamp = null, .data = null };
+    var without_line = abi.HistEntry{ .line = null, .timestamp = null, .data = null };
+    var older = abi.HistEntry{ .line = older_line, .timestamp = null, .data = null };
+    var wide = abi.HistEntry{ .line = wide_line, .timestamp = null, .data = null };
+    var newest = abi.HistEntry{ .line = newest_line, .timestamp = null, .data = null };
 
     // Oldest first, the order `history_list` stores the entries in, with a null entry where the list has a hole.
-    const entries = [_]?*HistEntry{ &without_line, &older, null, &wide, &newest };
+    const entries = [_]?*abi.HistEntry{ &without_line, &older, null, &wide, &newest };
     try std.testing.expectEqualStrings("newest", findHistoryGhost("echo ", &entries).?);
     try std.testing.expectEqualStrings("ewest", findHistoryGhost("echo n", &entries).?);
     try std.testing.expect(findHistoryGhost("echo newest", &entries) == null);
@@ -1826,19 +1497,19 @@ test "history entries are walked newest first and a null entry ends the walk" {
     var short_text = "echo abc".*;
     const long_line: [*:0]u8 = &long_text;
     const short_line: [*:0]u8 = &short_text;
-    var long = HistEntry{ .line = long_line, .timestamp = null, .data = null };
-    var short = HistEntry{ .line = short_line, .timestamp = null, .data = null };
+    var long = abi.HistEntry{ .line = long_line, .timestamp = null, .data = null };
+    var short = abi.HistEntry{ .line = short_line, .timestamp = null, .data = null };
 
     // The newest entry that matches the line without being longer is passed over for the older one that adds something.
-    const nested = [_]?*HistEntry{ &long, &short };
+    const nested = [_]?*abi.HistEntry{ &long, &short };
     try std.testing.expectEqualStrings("def", findHistoryGhost("echo abc", &nested).?);
 
     // A `history_length` past the array's terminator stops at the null entry instead of reading an entry stored past it.
     var ghost_text = "echo ghost".*;
     var stale_text = "echo stale".*;
-    var ghost = HistEntry{ .line = &ghost_text, .timestamp = null, .data = null };
-    var stale = HistEntry{ .line = &stale_text, .timestamp = null, .data = null };
-    const desynced = [_]?*HistEntry{ &ghost, null, &stale };
+    var ghost = abi.HistEntry{ .line = &ghost_text, .timestamp = null, .data = null };
+    var stale = abi.HistEntry{ .line = &stale_text, .timestamp = null, .data = null };
+    const desynced = [_]?*abi.HistEntry{ &ghost, null, &stale };
     try std.testing.expectEqual(@as(usize, 1), historyEntries(&desynced, 3).len);
     try std.testing.expectEqualStrings("ghost", findHistoryGhost("echo ", historyEntries(&desynced, 3)).?);
     try std.testing.expectEqual(@as(usize, 0), historyEntries(&desynced, -1).len);
@@ -1848,10 +1519,10 @@ test "a line an accepted hint extends can extend again from an older entry" {
     var oldest_text = "ls -la /tmp".*;
     var middle_text = "ls -la".*;
     var newest_text = "ls".*;
-    var oldest = HistEntry{ .line = &oldest_text, .timestamp = null, .data = null };
-    var middle = HistEntry{ .line = &middle_text, .timestamp = null, .data = null };
-    var newest = HistEntry{ .line = &newest_text, .timestamp = null, .data = null };
-    const entries = [_]?*HistEntry{ &oldest, &middle, &newest };
+    var oldest = abi.HistEntry{ .line = &oldest_text, .timestamp = null, .data = null };
+    var middle = abi.HistEntry{ .line = &middle_text, .timestamp = null, .data = null };
+    var newest = abi.HistEntry{ .line = &newest_text, .timestamp = null, .data = null };
+    const entries = [_]?*abi.HistEntry{ &oldest, &middle, &newest };
 
     // The newest entry that is longer than the typed line supplies the hint.
     const first = findHistoryGhost("ls", &entries).?;
@@ -1871,41 +1542,41 @@ test "a line an accepted hint extends can extend again from an older entry" {
 
 test "a history entry is read no further than the bytes a hint can draw from" {
     // A sentinel just past the bound is never reached, so the entry is passed over instead of scanned to its end: the suffix it holds is longer than a hint can draw.
-    var too_long: [ghost_max_bytes + 3]u8 = @splat('a');
-    too_long[ghost_max_bytes + 2] = 0;
-    var too_long_entry = HistEntry{ .line = too_long[0 .. ghost_max_bytes + 2 :0], .timestamp = null, .data = null };
-    const only_too_long = [_]?*HistEntry{&too_long_entry};
+    var too_long: [policy.ghost_max_bytes + 3]u8 = @splat('a');
+    too_long[policy.ghost_max_bytes + 2] = 0;
+    var too_long_entry = abi.HistEntry{ .line = too_long[0 .. policy.ghost_max_bytes + 2 :0], .timestamp = null, .data = null };
+    const only_too_long = [_]?*abi.HistEntry{&too_long_entry};
     try std.testing.expect(findHistoryGhost("a", &only_too_long) == null);
 
     // One byte shorter puts the sentinel inside the bound and the suffix is the longest one a hint draws.
-    var fits: [ghost_max_bytes + 2]u8 = @splat('a');
-    fits[ghost_max_bytes + 1] = 0;
-    var fits_entry = HistEntry{ .line = fits[0 .. ghost_max_bytes + 1 :0], .timestamp = null, .data = null };
-    const only_fits = [_]?*HistEntry{&fits_entry};
-    try std.testing.expectEqual(@as(usize, ghost_max_bytes), findHistoryGhost("a", &only_fits).?.len);
+    var fits: [policy.ghost_max_bytes + 2]u8 = @splat('a');
+    fits[policy.ghost_max_bytes + 1] = 0;
+    var fits_entry = abi.HistEntry{ .line = fits[0 .. policy.ghost_max_bytes + 1 :0], .timestamp = null, .data = null };
+    const only_fits = [_]?*abi.HistEntry{&fits_entry};
+    try std.testing.expectEqual(@as(usize, policy.ghost_max_bytes), findHistoryGhost("a", &only_fits).?.len);
 
     // A candidate that starts with the typed line but is not printable ASCII is passed over for the older entry that is.
     var wide_text = "echo 命令".*;
     var plain_text = "echo w".*;
-    var wide = HistEntry{ .line = &wide_text, .timestamp = null, .data = null };
-    var plain = HistEntry{ .line = &plain_text, .timestamp = null, .data = null };
-    const non_printable_newest = [_]?*HistEntry{ &plain, &wide };
+    var wide = abi.HistEntry{ .line = &wide_text, .timestamp = null, .data = null };
+    var plain = abi.HistEntry{ .line = &plain_text, .timestamp = null, .data = null };
+    const non_printable_newest = [_]?*abi.HistEntry{ &plain, &wide };
     try std.testing.expectEqualStrings("w", findHistoryGhost("echo ", &non_printable_newest).?);
 }
 
 /// The history array the deletion tests walk, oldest first with a null terminator, as `history_list` hands it back.
-var fake_delete_history: [8]?*HistEntry = @splat(null);
+var fake_delete_history: [8]?*abi.HistEntry = @splat(null);
 
 /// The fake `history_length` the deletion tests' `Syms` points at; the fake `remove_history` updates it as readline updates the real one.
 var fake_delete_length: c_int = 0;
 
 /// Stands in for `history_list` in the deletion tests.
-fn fakeDeleteHistoryList() callconv(.c) ?[*]?*HistEntry {
+fn fakeDeleteHistoryList() callconv(.c) ?[*]?*abi.HistEntry {
     return &fake_delete_history;
 }
 
 /// Stands in for a `history_list` that hands back no array at all, as a shell with no history list does.
-fn fakeAbsentHistoryList() callconv(.c) ?[*]?*HistEntry {
+fn fakeAbsentHistoryList() callconv(.c) ?[*]?*abi.HistEntry {
     return null;
 }
 
@@ -1916,7 +1587,7 @@ var fake_removed_indices: [8]c_int = undefined;
 var fake_removed_count: usize = 0;
 
 /// Stands in for `remove_history`: it records the index, shifts the entries after it down by one, decrements the fake `history_length`, null-terminates the shortened array and returns the removed entry unfreed, as readline does.
-fn fakeRemoveHistory(which: c_int) callconv(.c) ?*HistEntry {
+fn fakeRemoveHistory(which: c_int) callconv(.c) ?*abi.HistEntry {
     if (which < 0 or which >= fake_delete_length) return null;
     fake_removed_indices[fake_removed_count] = which;
     fake_removed_count += 1;
@@ -1934,14 +1605,14 @@ fn fakeRemoveHistory(which: c_int) callconv(.c) ?*HistEntry {
 var fake_remove_null_calls: usize = 0;
 
 /// Stands in for a `remove_history` that removes nothing: it counts its calls and returns null, so a deletion loop it feeds ends on the first call.
-fn fakeRemoveHistoryNull(which: c_int) callconv(.c) ?*HistEntry {
+fn fakeRemoveHistoryNull(which: c_int) callconv(.c) ?*abi.HistEntry {
     _ = which;
     fake_remove_null_calls += 1;
     return null;
 }
 
 /// Stands in for a `remove_history` that shortens the list but returns no entry: it removes and counts the entry as readline does, then hands back null, so a deletion loop that stopped on a null return would end without counting the removal that pass made.
-fn fakeRemoveHistoryNullAfterShorten(which: c_int) callconv(.c) ?*HistEntry {
+fn fakeRemoveHistoryNullAfterShorten(which: c_int) callconv(.c) ?*abi.HistEntry {
     _ = fakeRemoveHistory(which);
     return null;
 }
@@ -1950,10 +1621,10 @@ fn fakeRemoveHistoryNullAfterShorten(which: c_int) callconv(.c) ?*HistEntry {
 var fake_remove_stuck_calls: usize = 0;
 
 /// The entry the stuck `remove_history` fixture hands back on every call, which a test sets to an entry its list still holds so a free of it would show in `fake_freed_count`.
-var fake_remove_stuck_entry: ?*HistEntry = null;
+var fake_remove_stuck_entry: ?*abi.HistEntry = null;
 
 /// Stands in for a `remove_history` that hands an entry back without shortening the list: it counts its calls and returns the same entry every time, so a deletion loop that rested on `remove_history` alone would run forever and free that entry on every pass.
-fn fakeRemoveHistoryStuck(which: c_int) callconv(.c) ?*HistEntry {
+fn fakeRemoveHistoryStuck(which: c_int) callconv(.c) ?*abi.HistEntry {
     _ = which;
     fake_remove_stuck_calls += 1;
     return fake_remove_stuck_entry;
@@ -1963,7 +1634,7 @@ fn fakeRemoveHistoryStuck(which: c_int) callconv(.c) ?*HistEntry {
 var fake_freed_count: usize = 0;
 
 /// Stands in for `free_history_entry`: it counts the entry and returns null, since the plugin discards the `histdata_t` readline hands back.
-fn fakeFreeHistoryEntry(entry: *HistEntry) callconv(.c) ?*anyopaque {
+fn fakeFreeHistoryEntry(entry: *abi.HistEntry) callconv(.c) ?*anyopaque {
     _ = entry;
     fake_freed_count += 1;
     return null;
@@ -1988,13 +1659,13 @@ fn fakeHistorySetPos(pos: c_int) callconv(.c) c_int {
 }
 
 /// The first of the two arrays the reallocating fake `history_list` hands out in turn, so consecutive calls return different addresses.
-var fake_alt_array_a: [8]?*HistEntry = @splat(null);
+var fake_alt_array_a: [8]?*abi.HistEntry = @splat(null);
 
 /// The second of the two arrays the reallocating fake `history_list` hands out in turn, so a deletion loop that kept the pointer from the first call would read a list the next pass never handed it.
-var fake_alt_array_b: [8]?*HistEntry = @splat(null);
+var fake_alt_array_b: [8]?*abi.HistEntry = @splat(null);
 
 /// The entries the reallocating fixture currently holds; its `remove_history` shifts this list, so an array handed out on an earlier pass keeps the entry a later removal took.
-var fake_alt_entries: [8]?*HistEntry = @splat(null);
+var fake_alt_entries: [8]?*abi.HistEntry = @splat(null);
 
 /// The fake `history_length` the reallocating fixture's `Syms` points at; the fake `remove_history` decrements it as readline decrements the real one.
 var fake_alt_length: c_int = 0;
@@ -2006,7 +1677,7 @@ var fake_alt_next: usize = 0;
 var fake_alt_list_calls: usize = 0;
 
 /// Stands in for `history_list` in the reallocating test: it fills the next of two arrays from the current entries, terminates it at the current length and hands that array back, so every pass sees a different address and a fresh copy of the list.
-fn fakeAltHistoryList() callconv(.c) ?[*]?*HistEntry {
+fn fakeAltHistoryList() callconv(.c) ?[*]?*abi.HistEntry {
     const out = if (fake_alt_next == 0) &fake_alt_array_a else &fake_alt_array_b;
     fake_alt_next = 1 - fake_alt_next;
     fake_alt_list_calls += 1;
@@ -2018,7 +1689,7 @@ fn fakeAltHistoryList() callconv(.c) ?[*]?*HistEntry {
 }
 
 /// Stands in for `remove_history` in the reallocating test: it records the index, shifts the current entries down by one, decrements the fake `history_length`, null-terminates the shortened backing list and returns the removed entry unfreed, as readline does.
-fn fakeAltRemoveHistory(which: c_int) callconv(.c) ?*HistEntry {
+fn fakeAltRemoveHistory(which: c_int) callconv(.c) ?*abi.HistEntry {
     if (which < 0 or which >= fake_alt_length) return null;
     fake_removed_indices[fake_removed_count] = which;
     fake_removed_count += 1;
@@ -2037,7 +1708,7 @@ var fake_reset_line_a = "echo one".*;
 var fake_reset_line_b = "echo one".*;
 
 /// The two identical entries `resetDeleteFixture` installs in `fake_delete_history`, oldest first, so a deletion-loop test starts with two copies of one command.
-var fake_reset_entries: [2]HistEntry = undefined;
+var fake_reset_entries: [2]abi.HistEntry = undefined;
 
 /// Resets the deletion fixture to two identical copies of `echo one` and clears its call records, so a deletion-loop test starts with a list that has two matching entries.
 fn resetDeleteFixture() void {
@@ -2093,24 +1764,24 @@ test "the newest entry with exactly the requested text supplies the index" {
     var longer_text = "echo one more".*;
     var shorter_text = "echo on".*;
     var other_text = "echo two".*;
-    var blank = HistEntry{ .line = null, .timestamp = null, .data = null };
-    var one = HistEntry{ .line = &one_text, .timestamp = null, .data = null };
-    var again = HistEntry{ .line = &again_text, .timestamp = null, .data = null };
-    var upper = HistEntry{ .line = &upper_text, .timestamp = null, .data = null };
-    var longer = HistEntry{ .line = &longer_text, .timestamp = null, .data = null };
-    var shorter = HistEntry{ .line = &shorter_text, .timestamp = null, .data = null };
-    var other = HistEntry{ .line = &other_text, .timestamp = null, .data = null };
+    var blank = abi.HistEntry{ .line = null, .timestamp = null, .data = null };
+    var one = abi.HistEntry{ .line = &one_text, .timestamp = null, .data = null };
+    var again = abi.HistEntry{ .line = &again_text, .timestamp = null, .data = null };
+    var upper = abi.HistEntry{ .line = &upper_text, .timestamp = null, .data = null };
+    var longer = abi.HistEntry{ .line = &longer_text, .timestamp = null, .data = null };
+    var shorter = abi.HistEntry{ .line = &shorter_text, .timestamp = null, .data = null };
+    var other = abi.HistEntry{ .line = &other_text, .timestamp = null, .data = null };
 
     // The newest identical entry wins over the older copy.
-    const copies = [_]?*HistEntry{ &one, &again };
+    const copies = [_]?*abi.HistEntry{ &one, &again };
     try std.testing.expectEqual(@as(?usize, 1), lastMatchingIndex(&copies, "echo one"));
 
     // A null line is skipped, so an older exact match is still found.
-    const with_null = [_]?*HistEntry{ &one, &blank };
+    const with_null = [_]?*abi.HistEntry{ &one, &blank };
     try std.testing.expectEqual(@as(?usize, 0), lastMatchingIndex(&with_null, "echo one"));
 
     // Case, length and content all have to match exactly.
-    const near = [_]?*HistEntry{ &upper, &longer, &shorter, &other };
+    const near = [_]?*abi.HistEntry{ &upper, &longer, &shorter, &other };
     try std.testing.expectEqual(@as(?usize, null), lastMatchingIndex(&near, "echo one"));
 
     // Absent text finds nothing.
@@ -2125,10 +1796,10 @@ test "delete removes every exact copy newest first and frees each removed entry"
     var one_again_text = "echo one".*;
     var ls_text = "ls ".*;
     var two_text = "echo two".*;
-    var one = HistEntry{ .line = &one_text, .timestamp = null, .data = null };
-    var one_again = HistEntry{ .line = &one_again_text, .timestamp = null, .data = null };
-    var ls = HistEntry{ .line = &ls_text, .timestamp = null, .data = null };
-    var two = HistEntry{ .line = &two_text, .timestamp = null, .data = null };
+    var one = abi.HistEntry{ .line = &one_text, .timestamp = null, .data = null };
+    var one_again = abi.HistEntry{ .line = &one_again_text, .timestamp = null, .data = null };
+    var ls = abi.HistEntry{ .line = &ls_text, .timestamp = null, .data = null };
+    var two = abi.HistEntry{ .line = &two_text, .timestamp = null, .data = null };
     fake_delete_history[0] = &one;
     fake_delete_history[1] = &ls;
     fake_delete_history[2] = &one_again;
@@ -2164,9 +1835,9 @@ test "delete moves readline's history position back inside the shortened list" {
     var one_text = "echo one".*;
     var one_again_text = "echo one".*;
     var ls_text = "ls ".*;
-    var one = HistEntry{ .line = &one_text, .timestamp = null, .data = null };
-    var one_again = HistEntry{ .line = &one_again_text, .timestamp = null, .data = null };
-    var ls = HistEntry{ .line = &ls_text, .timestamp = null, .data = null };
+    var one = abi.HistEntry{ .line = &one_text, .timestamp = null, .data = null };
+    var one_again = abi.HistEntry{ .line = &one_again_text, .timestamp = null, .data = null };
+    var ls = abi.HistEntry{ .line = &ls_text, .timestamp = null, .data = null };
     fake_delete_history[0] = &one;
     fake_delete_history[1] = &ls;
     fake_delete_history[2] = &one_again;
@@ -2200,10 +1871,10 @@ test "delete removes every copy across a reallocated history list" {
     var one_again_text = "echo one".*;
     var ls_text = "ls ".*;
     var two_text = "echo two".*;
-    var one = HistEntry{ .line = &one_text, .timestamp = null, .data = null };
-    var one_again = HistEntry{ .line = &one_again_text, .timestamp = null, .data = null };
-    var ls = HistEntry{ .line = &ls_text, .timestamp = null, .data = null };
-    var two = HistEntry{ .line = &two_text, .timestamp = null, .data = null };
+    var one = abi.HistEntry{ .line = &one_text, .timestamp = null, .data = null };
+    var one_again = abi.HistEntry{ .line = &one_again_text, .timestamp = null, .data = null };
+    var ls = abi.HistEntry{ .line = &ls_text, .timestamp = null, .data = null };
+    var two = abi.HistEntry{ .line = &two_text, .timestamp = null, .data = null };
     fake_alt_entries[0] = &one;
     fake_alt_entries[1] = &ls;
     fake_alt_entries[2] = &one_again;
@@ -2230,8 +1901,8 @@ test "an entry stored with leading whitespace stays unless the text carries it" 
 
     var padded_text = "  echo one".*;
     var exact_text = "echo one".*;
-    var padded = HistEntry{ .line = &padded_text, .timestamp = null, .data = null };
-    var exact = HistEntry{ .line = &exact_text, .timestamp = null, .data = null };
+    var padded = abi.HistEntry{ .line = &padded_text, .timestamp = null, .data = null };
+    var exact = abi.HistEntry{ .line = &exact_text, .timestamp = null, .data = null };
     fake_delete_history[0] = &padded;
     fake_delete_history[1] = &exact;
     fake_delete_length = 2;
@@ -2296,7 +1967,7 @@ test "an empty search text deletes nothing even when an entry stores no text" {
     defer resetDeleteFixture();
 
     var blank_text = "".*;
-    var blank = HistEntry{ .line = &blank_text, .timestamp = null, .data = null };
+    var blank = abi.HistEntry{ .line = &blank_text, .timestamp = null, .data = null };
     fake_delete_history[0] = &blank;
     fake_delete_length = 1;
     var s = deletionSyms();
@@ -2312,7 +1983,7 @@ test "an absent or empty history list deletes nothing and attempts no removal" {
     defer resetDeleteFixture();
 
     var one_text = "echo one".*;
-    var one = HistEntry{ .line = &one_text, .timestamp = null, .data = null };
+    var one = abi.HistEntry{ .line = &one_text, .timestamp = null, .data = null };
     fake_delete_history[0] = &one;
     fake_delete_length = 1;
 
@@ -2338,10 +2009,10 @@ test "entries are framed NUL-terminated oldest first" {
     var first_text = "echo one".*;
     var second_text = "cat <<EOF\nhi\nEOF\n".*;
     var third_text = "pwd".*;
-    var first = HistEntry{ .line = &first_text, .timestamp = null, .data = null };
-    var second = HistEntry{ .line = &second_text, .timestamp = null, .data = null };
-    var third = HistEntry{ .line = &third_text, .timestamp = null, .data = null };
-    const entries = [_]?*HistEntry{ &first, &second, &third };
+    var first = abi.HistEntry{ .line = &first_text, .timestamp = null, .data = null };
+    var second = abi.HistEntry{ .line = &second_text, .timestamp = null, .data = null };
+    var third = abi.HistEntry{ .line = &third_text, .timestamp = null, .data = null };
+    const entries = [_]?*abi.HistEntry{ &first, &second, &third };
 
     const frames = try marshalHistoryEntries(gpa, &entries);
     defer gpa.free(frames);
@@ -2355,10 +2026,10 @@ test "an empty entry is a zero-length frame in its own place" {
     var one_text = "echo one".*;
     var empty_text = "".*;
     var two_text = "echo two".*;
-    var one = HistEntry{ .line = &one_text, .timestamp = null, .data = null };
-    var empty = HistEntry{ .line = &empty_text, .timestamp = null, .data = null };
-    var two = HistEntry{ .line = &two_text, .timestamp = null, .data = null };
-    const entries = [_]?*HistEntry{ &one, &empty, &two };
+    var one = abi.HistEntry{ .line = &one_text, .timestamp = null, .data = null };
+    var empty = abi.HistEntry{ .line = &empty_text, .timestamp = null, .data = null };
+    var two = abi.HistEntry{ .line = &two_text, .timestamp = null, .data = null };
+    const entries = [_]?*abi.HistEntry{ &one, &empty, &two };
 
     const frames = try marshalHistoryEntries(gpa, &entries);
     defer gpa.free(frames);
@@ -2370,9 +2041,9 @@ test "an empty entry is a zero-length frame in its own place" {
 test "an entry with no text fails the marshal instead of shifting indices" {
     const gpa = std.testing.allocator;
     var one_text = "echo one".*;
-    var one = HistEntry{ .line = &one_text, .timestamp = null, .data = null };
-    var missing = HistEntry{ .line = null, .timestamp = null, .data = null };
-    const entries = [_]?*HistEntry{ &one, &missing };
+    var one = abi.HistEntry{ .line = &one_text, .timestamp = null, .data = null };
+    var missing = abi.HistEntry{ .line = null, .timestamp = null, .data = null };
+    const entries = [_]?*abi.HistEntry{ &one, &missing };
 
     // Skipping the entry would make the next one frame 1, so the whole marshal fails instead.
     try std.testing.expectError(error.MissingEntryText, marshalHistoryEntries(gpa, &entries));
@@ -2386,8 +2057,8 @@ test "a history larger than the picker's input cap is refused before it is marsh
         const at_cap = try gpa.allocSentinel(u8, wire.max_input_bytes - 1, 0);
         defer gpa.free(at_cap);
         @memset(at_cap, 'x');
-        var fits = HistEntry{ .line = at_cap.ptr, .timestamp = null, .data = null };
-        const fitting = [_]?*HistEntry{&fits};
+        var fits = abi.HistEntry{ .line = at_cap.ptr, .timestamp = null, .data = null };
+        const fitting = [_]?*abi.HistEntry{&fits};
         const frames = try marshalHistoryEntries(gpa, &fitting);
         defer gpa.free(frames);
         try std.testing.expectEqual(@as(usize, wire.max_input_bytes), frames.len);
@@ -2398,8 +2069,8 @@ test "a history larger than the picker's input cap is refused before it is marsh
         const over_cap = try gpa.allocSentinel(u8, wire.max_input_bytes, 0);
         defer gpa.free(over_cap);
         @memset(over_cap, 'y');
-        var overflows = HistEntry{ .line = over_cap.ptr, .timestamp = null, .data = null };
-        const overflowing = [_]?*HistEntry{&overflows};
+        var overflows = abi.HistEntry{ .line = over_cap.ptr, .timestamp = null, .data = null };
+        const overflowing = [_]?*abi.HistEntry{&overflows};
         try std.testing.expectError(error.HistoryTooLarge, marshalHistoryEntries(gpa, &overflowing));
     }
 
@@ -2408,9 +2079,9 @@ test "a history larger than the picker's input cap is refused before it is marsh
         const half = try gpa.allocSentinel(u8, wire.max_input_bytes / 2, 0);
         defer gpa.free(half);
         @memset(half, 'z');
-        var first = HistEntry{ .line = half.ptr, .timestamp = null, .data = null };
-        var second = HistEntry{ .line = half.ptr, .timestamp = null, .data = null };
-        const split = [_]?*HistEntry{ &first, &second };
+        var first = abi.HistEntry{ .line = half.ptr, .timestamp = null, .data = null };
+        var second = abi.HistEntry{ .line = half.ptr, .timestamp = null, .data = null };
+        const split = [_]?*abi.HistEntry{ &first, &second };
         try std.testing.expectError(error.HistoryTooLarge, marshalHistoryEntries(gpa, &split));
     }
 }
@@ -2687,7 +2358,7 @@ fn setFakeHistoryLines(lines: []const [*:0]u8) void {
 }
 
 /// The entries `setFakeHistoryLines` installs, kept at file scope so their addresses outlive one test.
-var fake_history_entry_storage: [8]HistEntry = undefined;
+var fake_history_entry_storage: [8]abi.HistEntry = undefined;
 
 test "a reload reads the file, takes the lines just read as the file offset and resets the session count" {
     resetDeleteFixture();
@@ -2877,9 +2548,9 @@ test "an entry with no text adds no line to the count" {
     var first = "a".*;
     var last = "b\nb2".*;
     // The middle entry holds no text, which the count skips rather than counting a line write_history never writes; marshalHistoryEntries would fail this list before persistHistory counted it, so the two never see the same list in one pick.
-    var first_entry = HistEntry{ .line = &first, .timestamp = null, .data = null };
-    var blank_entry = HistEntry{ .line = null, .timestamp = null, .data = null };
-    var last_entry = HistEntry{ .line = &last, .timestamp = null, .data = null };
+    var first_entry = abi.HistEntry{ .line = &first, .timestamp = null, .data = null };
+    var blank_entry = abi.HistEntry{ .line = null, .timestamp = null, .data = null };
+    var last_entry = abi.HistEntry{ .line = &last, .timestamp = null, .data = null };
     fake_delete_history = @splat(null);
     fake_delete_history[0] = &first_entry;
     fake_delete_history[1] = &blank_entry;
@@ -3771,7 +3442,7 @@ test "an index past the history list reads no entry" {
 
 /// Builds the argument `WordList` chain bash hands a builtin over `words`, with the builtin name left out: node `i` holds word `i`, and the last node's `next` is null, so an empty `words` yields null as bash passes no node.
 /// This chain is the shape `builtinDispatch`'s doc states `enable -f` under bash 5.2.37 was observed to pass.
-fn argList(words: []const [*:0]u8, nodes: []WordList, descs: []WordDesc) ?*WordList {
+fn argList(words: []const [*:0]u8, nodes: []abi.WordList, descs: []abi.WordDesc) ?*abi.WordList {
     if (words.len == 0) return null;
     for (words, 0..) |word, i| {
         descs[i] = .{ .word = word, .flags = 0 };
@@ -3790,8 +3461,8 @@ test "bare bash_history_autocomplete succeeds and pick with extra arguments is a
     var pick_word = "pick".*;
     var extra = "extra".*;
     var bogus_word = "bogus".*;
-    var nodes: [2]WordList = undefined;
-    var descs: [2]WordDesc = undefined;
+    var nodes: [2]abi.WordList = undefined;
+    var descs: [2]abi.WordDesc = undefined;
 
     // No node at all is a bare `bash_history_autocomplete`, which succeeds and does nothing.
     try std.testing.expectEqual(@as(c_int, 0), builtinDispatch(null));
@@ -3821,11 +3492,11 @@ test "a node without a word takes the usage path" {
     try std.testing.expectEqual(@as(c_int, 0), builtinDispatch(null));
 
     // A subcommand node whose word is missing cannot be `pick`, so it fails with the usage status instead of dereferencing nothing.
-    var wordless_subcommand = WordList{ .next = null, .word = null };
+    var wordless_subcommand = abi.WordList{ .next = null, .word = null };
     try std.testing.expectEqual(@as(c_int, 2), builtinDispatch(&wordless_subcommand));
 
-    var wordless_desc = WordDesc{ .word = null, .flags = 0 };
-    var desc_without_word = WordList{ .next = null, .word = &wordless_desc };
+    var wordless_desc = abi.WordDesc{ .word = null, .flags = 0 };
+    var desc_without_word = abi.WordList{ .next = null, .word = &wordless_desc };
     try std.testing.expectEqual(@as(c_int, 2), builtinDispatch(&desc_without_word));
 
     // None of the malformed chains touched the history list.
@@ -3860,9 +3531,9 @@ fn fakeFallback(count: c_int, key: c_int) callconv(.c) c_int {
 }
 
 /// Stands in for `history_list`, handing out the single entry the accept and paint tests match against.
-var fake_history = [_]?*HistEntry{null};
+var fake_history = [_]?*abi.HistEntry{null};
 
-fn fakeHistoryList() callconv(.c) ?[*]?*HistEntry {
+fn fakeHistoryList() callconv(.c) ?[*]?*abi.HistEntry {
     return &fake_history;
 }
 
@@ -3879,7 +3550,7 @@ fn fakeGetScreenSize(rows: *c_int, cols: *c_int) callconv(.c) void {
 extern "c" fn ftell(stream: *anyopaque) c_long;
 
 /// The bytes the paint test's stream holds: `writeOut` goes through `fwrite`, so the fixture needs a real `FILE *`, and `fmemopen` keeps what it writes in memory instead of in a file the test would have to create somewhere writable.
-var fake_out_buf: [ghost_buf.len + seq_erase.len]u8 = undefined;
+var fake_out_buf: [ghost_buf.len + render.seq_erase.len]u8 = undefined;
 
 /// The in-memory stream the paint test opens as the shell's `stdout`, which is what `rl_outstream` holds.
 var fake_out_stream: ?*std.c.FILE = null;
@@ -3902,12 +3573,12 @@ test "a key with a hint inserts the rest of the history line and a key without o
     var line = "echo he".*;
     var buffer: ?[*:0]u8 = &line;
     var entry_text = "echo hello world".*;
-    var entry = HistEntry{ .line = &entry_text, .timestamp = null, .data = null };
+    var entry = abi.HistEntry{ .line = &entry_text, .timestamp = null, .data = null };
     var history_length: c_int = 1;
     var state: c_ulong = 0;
     var done: c_int = 0;
     var horizontal_scroll: c_int = 0;
-    var keymap: Keymap = @ptrFromInt(0x1000);
+    var keymap: abi.Keymap = @ptrFromInt(0x1000);
     var outstream: ?*anyopaque = null;
     fake_history[0] = &entry;
     fake_inserted_len = 0;
@@ -3959,12 +3630,12 @@ test "the hint is painted dimmed into the columns left on the row and nothing is
     var line = "echo he".*;
     var buffer: ?[*:0]u8 = &line;
     var entry_text = "echo hello world".*;
-    var entry = HistEntry{ .line = &entry_text, .timestamp = null, .data = null };
+    var entry = abi.HistEntry{ .line = &entry_text, .timestamp = null, .data = null };
     var history_length: c_int = 1;
     var state: c_ulong = 0;
     var done: c_int = 0;
     var horizontal_scroll: c_int = 0;
-    var keymap: Keymap = @ptrFromInt(0x1000);
+    var keymap: abi.Keymap = @ptrFromInt(0x1000);
     var last_c_pos: c_int = 7;
     var outstream: ?*anyopaque = null;
     fake_history[0] = &entry;
@@ -4060,7 +3731,7 @@ test "a shell whose readline is older than 8.2 fails the load and 8.2 or newer l
     }
 
     // Readline 8.2, later 8.x releases and a higher major all load and install the wrappers, since only the lower bound is checked.
-    for ([_]c_int{ readline_version_min, 0x0803, 0x0804, 0x0900, 0x0a00 }) |accepted| {
+    for ([_]c_int{ abi.readline_version_min, 0x0803, 0x0804, 0x0900, 0x0a00 }) |accepted| {
         resetHookState();
         version = accepted;
         syms = fake;
@@ -4152,18 +3823,18 @@ fn fakeCompletionOther(text: [*:0]const u8, start: c_int, end: c_int) callconv(.
 }
 
 /// The readline slots the fake `Syms` points at: the plugin writes its hooks into these, and a test reads back what the shell would call.
-var fake_redisplay_slot: VoidFn = &fakeRedisplayOriginal;
-var fake_completion_slot: ?AttemptedCompletionFn = &fakeCompletionOriginal;
-var fake_prep_slot: IntFn = &fakePrepOriginal;
-var fake_deprep_slot: VoidFn = &fakeDeprepOriginal;
+var fake_redisplay_slot: abi.VoidFn = &fakeRedisplayOriginal;
+var fake_completion_slot: ?abi.AttemptedCompletionFn = &fakeCompletionOriginal;
+var fake_prep_slot: abi.IntFn = &fakePrepOriginal;
+var fake_deprep_slot: abi.VoidFn = &fakeDeprepOriginal;
 
 /// Stands in for readline's `rl_last_func`: readline writes the command it dispatched there once that command returns, and a test reads it back to see what the plugin left for the next command.
-var fake_last_func_slot: ?CommandFn = &fakeBoundWidget;
+var fake_last_func_slot: ?abi.CommandFn = &fakeBoundWidget;
 
 /// The keymap addresses the fake `Syms` hands out; only their distinctness matters.
-const fake_emacs_map: Keymap = @ptrFromInt(0x1000);
-const fake_vi_map: Keymap = @ptrFromInt(0x2000);
-const fake_vi_movement_map: Keymap = @ptrFromInt(0x3000);
+const fake_emacs_map: abi.Keymap = @ptrFromInt(0x1000);
+const fake_vi_map: abi.Keymap = @ptrFromInt(0x2000);
+const fake_vi_movement_map: abi.Keymap = @ptrFromInt(0x3000);
 
 /// `ISKMAP` and `ISMACR` from `keymaps.h`: a keymap entry holding another keymap or a macro, neither of which is a command the plugin can put back.
 const keymap_iskmap: c_int = 1;
@@ -4171,16 +3842,16 @@ const keymap_ismacr: c_int = 2;
 
 const FakeKey = struct {
     keyseq: [*:0]const u8,
-    map: Keymap,
-    widget: CommandFn,
+    map: abi.Keymap,
+    widget: abi.CommandFn,
     kind: c_int,
 };
 
-var fake_keys: [keymap_count * bindings.len]FakeKey = undefined;
+var fake_keys: [policy.keymap_count * bindings.len]FakeKey = undefined;
 var fake_keys_len: usize = 0;
 
 /// Stands in for `rl_function_of_keyseq`: it reports the entry the key sequence and keymap name, with the type readline would report for it.
-fn fakeFunctionOfKeyseq(keyseq: [*:0]const u8, map: Keymap, kind: ?*c_int) callconv(.c) ?CommandFn {
+fn fakeFunctionOfKeyseq(keyseq: [*:0]const u8, map: abi.Keymap, kind: ?*c_int) callconv(.c) ?abi.CommandFn {
     for (fake_keys[0..fake_keys_len]) |entry| {
         if (entry.keyseq != keyseq or entry.map != map) continue;
         if (kind) |slot| slot.* = entry.kind;
@@ -4190,18 +3861,18 @@ fn fakeFunctionOfKeyseq(keyseq: [*:0]const u8, map: Keymap, kind: ?*c_int) callc
 }
 
 /// Stands in for `rl_bind_keyseq_in_map`: it rebinds the entry as a command and ends at 0 for success as readline does.
-fn fakeBindKeyseqInMap(keyseq: [*:0]const u8, widget: CommandFn, map: Keymap) callconv(.c) c_int {
+fn fakeBindKeyseqInMap(keyseq: [*:0]const u8, widget: abi.CommandFn, map: abi.Keymap) callconv(.c) c_int {
     for (fake_keys[0..fake_keys_len]) |*entry| {
         if (entry.keyseq != keyseq or entry.map != map) continue;
         entry.widget = widget;
-        entry.kind = keymap_isfunc;
+        entry.kind = abi.keymap_isfunc;
         return 0;
     }
     return -1;
 }
 
 /// The fake keymap entry for `keyseq` in `map`.
-fn fakeKey(keyseq: [*:0]const u8, map: Keymap) *FakeKey {
+fn fakeKey(keyseq: [*:0]const u8, map: abi.Keymap) *FakeKey {
     for (fake_keys[0..fake_keys_len]) |*entry| {
         if (entry.keyseq == keyseq and entry.map == map) return entry;
     }
@@ -4217,7 +3888,7 @@ fn fillFakeKeys(s: *const Syms) void {
                 .keyseq = binding.keyseq,
                 .map = map,
                 .widget = &fakeBoundWidget,
-                .kind = keymap_isfunc,
+                .kind = abi.keymap_isfunc,
             };
             fake_keys_len += 1;
         }
@@ -4388,7 +4059,7 @@ test "a key with no hint runs the command the plugin displaced over readline's d
     resetHookState();
     defer resetHookState();
     const s = loadFakePlugin();
-    var keymap: Keymap = fake_emacs_map;
+    var keymap: abi.Keymap = fake_emacs_map;
     var executing_keyseq: ?[*]const u8 = null;
     var key_sequence_length: c_int = 0;
     s.keymap = &keymap;
@@ -4479,7 +4150,7 @@ test "a repeated Tab shows readline the completion command it runs as the last c
     resetHookState();
     defer resetHookState();
     const s = loadFakePlugin();
-    var keymap: Keymap = fake_emacs_map;
+    var keymap: abi.Keymap = fake_emacs_map;
     var executing_keyseq: ?[*]const u8 = "\t";
     var key_sequence_length: c_int = 1;
     s.keymap = &keymap;
@@ -4493,23 +4164,23 @@ test "a repeated Tab shows readline the completion command it runs as the last c
     // The first Tab follows another command, so it stays a first completion attempt and leaves the slot in place for readline itself to record the widget in once the widget returns.
     fake_last_func_slot = &fakeFallback;
     try std.testing.expectEqual(@as(c_int, 0), acceptComplete(1, '\t'));
-    try std.testing.expectEqual(@as(?CommandFn, &fakeFallback), fake_last_func_slot);
+    try std.testing.expectEqual(@as(?abi.CommandFn, &fakeFallback), fake_last_func_slot);
 
     // The second Tab follows this same widget running the same completion command, so the plugin puts that command back in the slot before calling it, which is the value readline's completion code compares against.
     fake_last_func_slot = &acceptComplete;
     try std.testing.expectEqual(@as(c_int, 0), acceptComplete(1, '\t'));
-    try std.testing.expectEqual(@as(?CommandFn, &fakeMenuComplete), fake_last_func_slot);
+    try std.testing.expectEqual(@as(?abi.CommandFn, &fakeMenuComplete), fake_last_func_slot);
 
     // A Tab after any other command is a first attempt again, even though the Tab before that one was this widget.
     fake_last_func_slot = &fakeFallback;
     try std.testing.expectEqual(@as(c_int, 0), acceptComplete(1, '\t'));
-    try std.testing.expectEqual(@as(?CommandFn, &fakeFallback), fake_last_func_slot);
+    try std.testing.expectEqual(@as(?abi.CommandFn, &fakeFallback), fake_last_func_slot);
 
     // A Tab whose predecessor ran a different command does not repeat it: the plugin compares the command it is about to run, so a fallback that changed between two Tabs starts a first attempt.
     last_tab_command = &fakeFallback;
     fake_last_func_slot = &acceptComplete;
     try std.testing.expectEqual(@as(c_int, 0), acceptComplete(1, '\t'));
-    try std.testing.expectEqual(@as(?CommandFn, &acceptComplete), fake_last_func_slot);
+    try std.testing.expectEqual(@as(?abi.CommandFn, &acceptComplete), fake_last_func_slot);
 }
 
 test "a readline slot another party has written over is left alone and the restore reports it" {
@@ -4589,7 +4260,7 @@ test "the redisplay hook leaves the hint alone while readline runs it from a sig
     // Readline calls the hook from its signal handler on a resize: only readline's own redraw runs, and the hint record and scratch buffer stay untouched.
     @memset(&ghost_buf, 'a');
     ghost_painted = true;
-    state = rl_state_sighandler;
+    state = abi.rl_state_sighandler;
     fake_redisplay_slot();
     try std.testing.expectEqual(@as(usize, 1), fake_redisplay_calls);
     try std.testing.expect(ghost_painted);
@@ -4658,7 +4329,7 @@ test "the completion hook erases the hint before it runs the shell's completion 
     ghost_painted = true;
     prep_depth = 1;
     const answer = ourAttemptedCompletion("ls fooba", 3, 8);
-    try std.testing.expectEqual(@as(c_long, seq_erase.len), fake_completion_written);
+    try std.testing.expectEqual(@as(c_long, render.seq_erase.len), fake_completion_written);
     try std.testing.expectEqualStrings("\x1b[K", fakeOutDrain(&written));
     try std.testing.expect(!ghost_painted);
     try std.testing.expectEqual(@as(u8, 0), ghost_buf[0]);

@@ -106,13 +106,13 @@ pub fn request(line: []const u8, home: []const u8) Outcome {
     return .{ .want = .{ .kind = kind, .typed_dir = typed_dir, .typed_name = typed_name, .read_prefix = "", .read_dir = typed_dir } };
 }
 
-/// The most names one listing keeps; the first names that fit are kept and any later ones are dropped whole.
+/// The most names one listing keeps; at the cap a name that sorts before the largest kept name replaces it, so the kept set is the bytewise-smallest seen whatever order the directory returned.
 pub const max_entries: usize = 64;
 
 /// The byte budget for the kept names, so a directory of long names cannot grow the listing past it; a name that does not fit is dropped whole.
 pub const max_listing_bytes: usize = 4096;
 
-/// The bounded accumulator for one directory listing: admissible frames are kept up to `max_entries` names within `max_listing_bytes` bytes, so a directory is never buffered whole.
+/// The bounded accumulator for one directory listing: admissible frames are kept in bytewise order, up to `max_entries` names within `max_listing_bytes` bytes, so a directory is never buffered whole and a full listing is deterministic.
 /// A name longer than `policy.ghost_max_bytes` is skipped, never clipped; entry slices stay valid until the next `feed`.
 pub const Listing = struct {
     bytes: [max_listing_bytes]u8 = undefined,
@@ -128,15 +128,31 @@ fn usedBytes(l: *const Listing) usize {
 }
 
 fn add(l: *Listing, frame: listing.Frame) void {
-    if (l.count >= max_entries) return;
     if (frame.name.len > policy.ghost_max_bytes) return;
     if (!listing.admissible(frame.name)) return;
+
+    // Entries stay in bytewise order, so the last one is the largest and the one a smaller name displaces at the cap.
+    var at: usize = 0;
+    while (at < l.count and std.mem.order(u8, entryAt(l, at).name, frame.name) != .gt) at += 1;
+    const evict = l.count >= max_entries;
+    if (evict and at == l.count) return;
     const used = usedBytes(l);
-    if (used + frame.name.len > max_listing_bytes) return;
-    @memcpy(l.bytes[used..][0..frame.name.len], frame.name);
-    l.ends[l.count] = used + frame.name.len;
-    l.dirs[l.count] = frame.is_dir;
-    l.count += 1;
+    const freed = if (evict) entryAt(l, l.count - 1).name.len else 0;
+    if (used - freed + frame.name.len > max_listing_bytes) return;
+
+    const count = if (evict) l.count - 1 else l.count;
+    const insert_off = if (at == 0) 0 else l.ends[at - 1];
+    var i = count;
+    while (i > at) : (i -= 1) {
+        l.ends[i] = l.ends[i - 1] + frame.name.len;
+        l.dirs[i] = l.dirs[i - 1];
+    }
+    const tail_len = used - freed - insert_off;
+    if (tail_len > 0) std.mem.copyBackwards(u8, l.bytes[insert_off + frame.name.len ..][0..tail_len], l.bytes[insert_off..][0..tail_len]);
+    @memcpy(l.bytes[insert_off..][0..frame.name.len], frame.name);
+    l.ends[at] = insert_off + frame.name.len;
+    l.dirs[at] = frame.is_dir;
+    l.count = count + 1;
 }
 
 /// Adds one name of the helper's stream to `l`; a null `frame` adds no name, and `stream_ended` records that no name follows.
@@ -448,13 +464,39 @@ test "a listing past the entry cap still yields the matching name within it" {
     feed(&state, .{ .name = "apple", .is_dir = true }, false);
     for (0..max_entries - 1) |_| feed(&state, .{ .name = "zzz.txt", .is_dir = false }, false);
 
-    // Entries past the cap are dropped whole, so a later name that would outrank `apple` never displaces it.
+    // A smaller name arriving at the cap displaces the largest kept entry rather than being dropped, so `apple` remains and `aaaa` now outranks it.
     feed(&state, .{ .name = "aaaa", .is_dir = true }, false);
     feed(&state, null, true);
     var buf: [128]u8 = undefined;
-    try std.testing.expectEqualStrings("ls apple/", completeWith(&buf, "ls a", home, &state).?);
+    try std.testing.expectEqual(@as(usize, max_entries), state.count);
+    try std.testing.expectEqualStrings("ls aaaa/", completeWith(&buf, "ls a", home, &state).?);
+    try std.testing.expectEqualStrings("ls apple/", completeWith(&buf, "ls ap", home, &state).?);
     try std.testing.expectEqualStrings("ls zzz.txt", completeWith(&buf, "ls z", home, &state).?);
-    try std.testing.expect(completeWith(&buf, "ls aa", home, &state) == null);
+    try std.testing.expect(completeWith(&buf, "ls xyz", home, &state) == null);
+}
+
+test "the entry cap keeps the bytewise-smallest names whatever order they arrive in" {
+    const home = "/home/u";
+    const req = want("ls ", home).?;
+    var late: Listing = .{};
+    var early: Listing = .{};
+    feed(&early, .{ .name = "aardvark", .is_dir = false }, false);
+    var names: [max_entries - 1][4]u8 = undefined;
+    for (0..max_entries - 1) |i| {
+        names[i] = .{ 'z', @intCast('0' + i / 10), @intCast('0' + i % 10), 'z' };
+        const frame = listing.Frame{ .name = &names[i], .is_dir = false };
+        feed(&early, frame, false);
+        feed(&late, frame, false);
+    }
+    // One listing saw the smallest name first and the other met it only after the cap was full: both keep it, and a larger name after the cap changes nothing.
+    feed(&late, .{ .name = "aardvark", .is_dir = false }, true);
+    feed(&early, null, true);
+    try std.testing.expectEqualStrings("aardvark", select(&late, req).?.name);
+    try std.testing.expectEqualStrings("aardvark", select(&early, req).?.name);
+    try std.testing.expectEqual(@as(usize, max_entries), late.count);
+    feed(&late, .{ .name = "zzzz", .is_dir = false }, false);
+    try std.testing.expectEqualStrings("aardvark", select(&late, req).?.name);
+    try std.testing.expectEqual(@as(usize, max_entries), late.count);
 }
 
 test "a listing past the byte budget drops a name whole rather than clipping it" {

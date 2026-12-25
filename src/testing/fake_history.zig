@@ -91,10 +91,11 @@ pub const FakeHistory = struct {
     lines_read_from_file: c_int = 0,
     lines_this_session: c_int = 0,
 
-    /// The shell variables the history and pick paths read: `HISTFILE`, `HISTFILESIZE`, and the `PATH` the picker is resolved on.
+    /// The shell variables the history, pick and hint paths read: `HISTFILE`, `HISTFILESIZE`, the `PATH` the picker is resolved on and the `HOME` a `~` path is expanded against.
     histfile: ?[*:0]const u8 = null,
     histfilesize: ?[*:0]const u8 = null,
     picker_path: ?[*:0]const u8 = null,
+    home: ?[*:0]const u8 = null,
 
     /// Resets this instance to a freshly created one, so a test can run a second scenario in the same function; the symbol table `install` filled holds pointers into this instance, whose address does not change.
     pub fn reset(self: *FakeHistory) void {
@@ -283,12 +284,13 @@ fn historyTruncateFile(path: [*:0]const u8, nlines: c_int) callconv(.c) c_int {
     return self.truncate_rc;
 }
 
-/// Answers the shell variables the history and pick paths read, and null for anything else, as a shell with the variable unset does.
+/// Answers the shell variables the history, pick and hint paths read, and null for anything else, as a shell with the variable unset does.
 fn getStringValue(name: [*:0]const u8) callconv(.c) ?[*:0]const u8 {
     const self = activeInstance();
     const key = std.mem.span(name);
     if (std.mem.eql(u8, key, "HISTFILE")) return self.histfile;
     if (std.mem.eql(u8, key, "HISTFILESIZE")) return self.histfilesize;
     if (std.mem.eql(u8, key, "PATH")) return self.picker_path;
+    if (std.mem.eql(u8, key, "HOME")) return self.home;
     return null;
 }

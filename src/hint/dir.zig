@@ -1,5 +1,5 @@
 //! The `cd`/`ls` path source's policy: which lines it owns, how the last word splits into a directory and a partial name, which name wins, how the candidate line is built, and when to give up on a listing.
-//! Pure: a listing arrives as names fed one at a time, so the helper child, the pipe and the clock stay with the caller.
+//! Pure: a listing arrives as decoded frames, so the helper child, the pipe and the clock stay with the caller.
 
 const std = @import("std");
 const listing = @import("../dir/listing.zig");
@@ -8,8 +8,8 @@ const policy = @import("policy.zig");
 /// The command the line starts with.
 pub const Kind = enum { cd, ls };
 
-/// The keystrokes a listing may go unanswered before the hint gives up on it, so a helper that never answers leaves no hint pending forever.
-pub const give_up_keystrokes: usize = 3;
+/// The keystrokes a listing may go unanswered before the hint gives up on it, so a helper that never answers leaves no hint pending forever while slow typing stays covered.
+pub const give_up_keystrokes: usize = 32;
 
 /// The word the source is completing.
 pub const Request = struct {
@@ -106,46 +106,78 @@ pub fn request(line: []const u8, home: []const u8) Outcome {
     return .{ .want = .{ .kind = kind, .typed_dir = typed_dir, .typed_name = typed_name, .read_prefix = "", .read_dir = typed_dir } };
 }
 
-/// The bounded state of one listing: the best name seen so far, so a directory is never buffered whole and the fold allocates nothing.
-/// `name_len == 0` means no admissible name has matched, because `admissible` rejects an empty name.
-pub const Fold = struct {
-    name: [policy.ghost_max_bytes]u8 = undefined,
-    name_len: usize = 0,
-    is_dir: bool = false,
-    /// Set once the helper's stream has ended, which makes the name the fold holds final.
+/// The most names one listing keeps; the first names that fit are kept and any later ones are dropped whole.
+pub const max_entries: usize = 64;
+
+/// The byte budget for the kept names, so a directory of long names cannot grow the listing past it; a name that does not fit is dropped whole.
+pub const max_listing_bytes: usize = 4096;
+
+/// The bounded accumulator for one directory listing: admissible frames are kept up to `max_entries` names within `max_listing_bytes` bytes, so a directory is never buffered whole.
+/// A name longer than `policy.ghost_max_bytes` is skipped, never clipped; entry slices stay valid until the next `feed`.
+pub const Listing = struct {
+    bytes: [max_listing_bytes]u8 = undefined,
+    ends: [max_entries]usize = undefined,
+    dirs: [max_entries]bool = undefined,
+    count: usize = 0,
+    /// Set once the helper's stream has ended, which makes the listing final.
     ended: bool = false,
 };
 
-/// Folds one name of the helper's stream into `fold`, keeping it when it beats the name held; a null `frame` feeds no name, and `stream_ended` records that no name follows.
-pub fn feed(fold: *Fold, req: Request, frame: ?listing.Frame, stream_ended: bool) void {
-    if (frame) |f| keep(fold, req, f);
-    fold.ended = fold.ended or stream_ended;
+fn usedBytes(l: *const Listing) usize {
+    return if (l.count == 0) 0 else l.ends[l.count - 1];
 }
 
-fn keep(fold: *Fold, req: Request, frame: listing.Frame) void {
+fn add(l: *Listing, frame: listing.Frame) void {
+    if (l.count >= max_entries) return;
+    if (frame.name.len > policy.ghost_max_bytes) return;
     if (!listing.admissible(frame.name)) return;
-    if (req.kind == .cd and !frame.is_dir) return;
-    if (!std.mem.startsWith(u8, frame.name, req.typed_name)) return;
+    const used = usedBytes(l);
+    if (used + frame.name.len > max_listing_bytes) return;
+    @memcpy(l.bytes[used..][0..frame.name.len], frame.name);
+    l.ends[l.count] = used + frame.name.len;
+    l.dirs[l.count] = frame.is_dir;
+    l.count += 1;
+}
+
+/// Adds one name of the helper's stream to `l`; a null `frame` adds no name, and `stream_ended` records that no name follows.
+pub fn feed(l: *Listing, frame: ?listing.Frame, stream_ended: bool) void {
+    if (frame) |f| add(l, f);
+    l.ended = l.ended or stream_ended;
+}
+
+fn entryAt(l: *const Listing, i: usize) listing.Frame {
+    const start = if (i == 0) 0 else l.ends[i - 1];
+    return .{ .name = l.bytes[start..l.ends[i]], .is_dir = l.dirs[i] };
+}
+
+/// The best stored entry for `req`: `cd` accepts directories only, `ls` ranks directories ahead of files, bytewise order decides within each group, and an entry whose added suffix would exceed `policy.ghost_max_bytes` is passed over.
+/// Null when no stored entry matches; the slice is valid until the next `feed`.
+pub fn select(l: *const Listing, req: Request) ?listing.Frame {
+    var best: ?listing.Frame = null;
+    var i: usize = 0;
+    while (i < l.count) : (i += 1) {
+        const frame = entryAt(l, i);
+        if (!matches(req, frame)) continue;
+        if (best) |current| {
+            if (beats(current, req.kind, frame)) best = frame;
+        } else {
+            best = frame;
+        }
+    }
+    return best;
+}
+
+fn matches(req: Request, frame: listing.Frame) bool {
+    if (req.kind == .cd and !frame.is_dir) return false;
+    if (!std.mem.startsWith(u8, frame.name, req.typed_name)) return false;
     const suffix_bytes = frame.name.len - req.typed_name.len + @as(usize, @intFromBool(frame.is_dir));
-    if (suffix_bytes > policy.ghost_max_bytes) return;
-    if (!beats(fold, req.kind, frame)) return;
-    std.debug.assert(frame.name.len <= fold.name.len);
-    @memcpy(fold.name[0..frame.name.len], frame.name);
-    fold.name_len = frame.name.len;
-    fold.is_dir = frame.is_dir;
+    return suffix_bytes <= policy.ghost_max_bytes;
 }
 
-/// Whether `frame` beats the name `fold` holds: for `ls` a directory beats a file, and bytewise order decides within a kind; `cd` keeps directories alone, so bytewise order decides there too.
-fn beats(fold: *const Fold, kind: Kind, frame: listing.Frame) bool {
-    if (fold.name_len == 0) return true;
-    if (kind == .ls and frame.is_dir != fold.is_dir) return frame.is_dir;
-    return std.mem.order(u8, frame.name, fold.name[0..fold.name_len]) == .lt;
-}
-
-/// The name the fold holds, or null while no admissible name has matched; the slice is valid until the next `feed`.
-pub fn candidate(fold: *const Fold) ?listing.Frame {
-    if (fold.name_len == 0) return null;
-    return .{ .name = fold.name[0..fold.name_len], .is_dir = fold.is_dir };
+/// Whether `frame` beats `current`: for `ls` a directory beats a file, and bytewise order decides within a kind; `cd` keeps directories alone, so bytewise order decides there too.
+fn beats(current: listing.Frame, kind: Kind, frame: listing.Frame) bool {
+    if (kind == .ls and frame.is_dir != current.is_dir) return frame.is_dir;
+    return std.mem.order(u8, frame.name, current.name) == .lt;
 }
 
 /// The whole candidate line, written into `buf`: the typed line's bytes before the target word, the typed directory, the name and a `/` for a directory, so the candidate starts byte-for-byte with what the user typed.
@@ -187,14 +219,20 @@ fn want(line: []const u8, home: []const u8) ?Request {
     };
 }
 
-/// Runs a typed line through the whole path: request, fold over `stream` name by name, then the assembled candidate line.
+/// Runs a typed line through the whole path: request, a listing over `stream` name by name, then the assembled candidate line.
 fn complete(buf: []u8, line: []const u8, home: []const u8, stream: []const u8) ?[:0]const u8 {
     const req = want(line, home) orelse return null;
-    var fold: Fold = .{};
+    var state: Listing = .{};
     var at: usize = 0;
-    while (listing.nextName(stream, &at)) |frame| feed(&fold, req, frame, false);
-    feed(&fold, req, null, true);
-    return assemble(buf, line, req, candidate(&fold) orelse return null);
+    while (listing.nextName(stream, &at)) |frame| feed(&state, frame, false);
+    feed(&state, null, true);
+    return assemble(buf, line, req, select(&state, req) orelse return null);
+}
+
+/// Selects and assembles against an existing listing, so a test reuses one listing for several typed lines.
+fn completeWith(buf: []u8, line: []const u8, home: []const u8, state: *const Listing) ?[:0]const u8 {
+    const req = want(line, home) orelse return null;
+    return assemble(buf, line, req, select(state, req) orelse return null);
 }
 
 test "only a cd or ls first word is this source's" {
@@ -292,7 +330,7 @@ test "a long option, a stray operand and an unexpandable tilde are not handled" 
 test "the example directory completes each typed word to the name the operator expects" {
     const home = "/home/u";
     const top = "apple/\x00banana/\x00cherry/\x00aardvark.txt\x00advanced.txt\x00monkey.txt\x00";
-    const apple = "eggplant/\x00durian.txt\x00";
+    const apple = "eggplant/\x00eat.txt\x00durian.txt\x00";
     var buf: [128]u8 = undefined;
 
     try std.testing.expectEqualStrings("cd apple/", complete(&buf, "cd ", home, top).?);
@@ -303,10 +341,34 @@ test "the example directory completes each typed word to the name the operator e
     // No directory matches `aa`, so the first matching file in bytewise order wins, and a file gets no directory marker.
     try std.testing.expectEqualStrings("ls aardvark.txt", complete(&buf, "ls aa", home, top).?);
 
+    // Inside `apple/`, a directory still ranks ahead of a file, and `cd` offers no file at all.
+    try std.testing.expectEqualStrings("ls apple/eggplant/", complete(&buf, "ls apple/e", home, apple).?);
+    try std.testing.expectEqualStrings("ls apple/durian.txt", complete(&buf, "ls apple/du", home, apple).?);
+    try std.testing.expect(complete(&buf, "cd apple/du", home, apple) == null);
+
     // The hint draws what the candidate adds to the typed line.
     try std.testing.expectEqualStrings("anana/", policy.ghostSuffix("cd b", complete(&buf, "cd b", home, top).?).?);
     try std.testing.expectEqualStrings("pple/", policy.ghostSuffix("ls a", complete(&buf, "ls a", home, top).?).?);
     try std.testing.expectEqualStrings("rdvark.txt", policy.ghostSuffix("ls aa", complete(&buf, "ls aa", home, top).?).?);
+}
+
+test "one listing answers several successive prefixes" {
+    const home = "/home/u";
+    const top = "apple/\x00banana/\x00cherry/\x00aardvark.txt\x00advanced.txt\x00monkey.txt\x00";
+    var state: Listing = .{};
+    var at: usize = 0;
+    while (listing.nextName(top, &at)) |frame| feed(&state, frame, false);
+    feed(&state, null, true);
+    var buf: [128]u8 = undefined;
+
+    try std.testing.expectEqualStrings("cd apple/", completeWith(&buf, "cd a", home, &state).?);
+    try std.testing.expectEqualStrings("cd apple/", completeWith(&buf, "cd ap", home, &state).?);
+    try std.testing.expectEqualStrings("cd apple/", completeWith(&buf, "cd app", home, &state).?);
+    try std.testing.expectEqualStrings("ls apple/", completeWith(&buf, "ls a", home, &state).?);
+    try std.testing.expectEqualStrings("ls aardvark.txt", completeWith(&buf, "ls aa", home, &state).?);
+    try std.testing.expectEqualStrings("ls advanced.txt", completeWith(&buf, "ls adv", home, &state).?);
+    try std.testing.expectEqualStrings("cd banana/", completeWith(&buf, "cd ban", home, &state).?);
+    try std.testing.expectEqualStrings("ls cherry/", completeWith(&buf, "ls c", home, &state).?);
 }
 
 test "directories rank ahead of files and the rest is bytewise order whatever order the names arrive in" {
@@ -337,10 +399,10 @@ test "a name the allowlist rejects is never offered" {
         .{ .name = "a*b", .is_dir = false },
         .{ .name = "a$b", .is_dir = false },
     };
-    var fold: Fold = .{};
+    var state: Listing = .{};
     for (rejected) |frame| {
-        feed(&fold, req, frame, false);
-        try std.testing.expect(candidate(&fold) == null);
+        feed(&state, frame, false);
+        try std.testing.expect(select(&state, req) == null);
     }
 }
 
@@ -350,50 +412,102 @@ test "a candidate past the suffix cap is skipped and never clipped" {
     @memset(&long_name, 'a');
 
     // A directory name of exactly the cap contributes one byte more than the cap, so it is dropped whole.
-    var dir_fold: Fold = .{};
-    feed(&dir_fold, req, .{ .name = &long_name, .is_dir = true }, true);
-    try std.testing.expect(candidate(&dir_fold) == null);
+    var dir_state: Listing = .{};
+    feed(&dir_state, .{ .name = &long_name, .is_dir = true }, true);
+    try std.testing.expect(select(&dir_state, req) == null);
 
     // A directory name one byte shorter reaches the cap exactly and is offered whole.
-    feed(&dir_fold, req, .{ .name = long_name[0 .. policy.ghost_max_bytes - 1], .is_dir = true }, true);
-    try std.testing.expectEqual(@as(usize, policy.ghost_max_bytes - 1), candidate(&dir_fold).?.name.len);
-    try std.testing.expect(candidate(&dir_fold).?.is_dir);
+    feed(&dir_state, .{ .name = long_name[0 .. policy.ghost_max_bytes - 1], .is_dir = true }, false);
+    const dir = select(&dir_state, req).?;
+    try std.testing.expectEqual(@as(usize, policy.ghost_max_bytes - 1), dir.name.len);
+    try std.testing.expect(dir.is_dir);
 
     // A file name of the cap itself adds no marker, so it fits and is offered whole.
-    var file_fold: Fold = .{};
-    feed(&file_fold, req, .{ .name = &long_name, .is_dir = false }, true);
-    try std.testing.expectEqual(@as(usize, policy.ghost_max_bytes), candidate(&file_fold).?.name.len);
-    try std.testing.expect(!candidate(&file_fold).?.is_dir);
+    var file_state: Listing = .{};
+    feed(&file_state, .{ .name = &long_name, .is_dir = false }, true);
+    const file = select(&file_state, req).?;
+    try std.testing.expectEqual(@as(usize, policy.ghost_max_bytes), file.name.len);
+    try std.testing.expect(!file.is_dir);
 }
 
-test "a listing folds in across the feeds as the helper's bytes arrive" {
+test "a name over the hint cap is skipped at the listing and never half-copied" {
+    const home = "/home/u";
+    var state: Listing = .{};
+    var long_name: [policy.ghost_max_bytes + 1]u8 = @splat('a');
+    feed(&state, .{ .name = &long_name, .is_dir = false }, true);
+    var buf: [128]u8 = undefined;
+    try std.testing.expect(completeWith(&buf, "ls a", home, &state) == null);
+
+    feed(&state, .{ .name = long_name[0..policy.ghost_max_bytes], .is_dir = false }, false);
+    try std.testing.expectEqual(@as(usize, policy.ghost_max_bytes), select(&state, want("ls a", home).?).?.name.len);
+}
+
+test "a listing past the entry cap still yields the matching name within it" {
+    const home = "/home/u";
+    var state: Listing = .{};
+    feed(&state, .{ .name = "apple", .is_dir = true }, false);
+    for (0..max_entries - 1) |_| feed(&state, .{ .name = "zzz.txt", .is_dir = false }, false);
+
+    // Entries past the cap are dropped whole, so a later name that would outrank `apple` never displaces it.
+    feed(&state, .{ .name = "aaaa", .is_dir = true }, false);
+    feed(&state, null, true);
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("ls apple/", completeWith(&buf, "ls a", home, &state).?);
+    try std.testing.expectEqualStrings("ls zzz.txt", completeWith(&buf, "ls z", home, &state).?);
+    try std.testing.expect(completeWith(&buf, "ls aa", home, &state) == null);
+}
+
+test "a listing past the byte budget drops a name whole rather than clipping it" {
+    const home = "/home/u";
+    var state: Listing = .{};
+    var filler: [policy.ghost_max_bytes]u8 = @splat('a');
+    const whole: usize = 7;
+    const partial: usize = 506;
+    for (0..whole) |_| feed(&state, .{ .name = &filler, .is_dir = false }, false);
+    feed(&state, .{ .name = filler[0..partial], .is_dir = false }, false);
+    const remaining = max_listing_bytes - whole * policy.ghost_max_bytes - partial;
+
+    // A name longer than the budget left cannot straddle it, so no prefix of it is stored, while one that fits is kept whole.
+    var crossing: [policy.ghost_max_bytes]u8 = @splat('b');
+    var fitting: [policy.ghost_max_bytes]u8 = @splat('c');
+    if (remaining <= 4) return error.BudgetTooSmall;
+    feed(&state, .{ .name = crossing[0 .. remaining + 4], .is_dir = false }, false);
+    feed(&state, .{ .name = fitting[0..remaining], .is_dir = false }, true);
+    try std.testing.expect(select(&state, want("ls b", home).?) == null);
+    const kept = select(&state, want("ls c", home).?) orelse return error.ExpectedMatch;
+    try std.testing.expectEqual(remaining, kept.name.len);
+    for (kept.name) |byte| try std.testing.expectEqual(@as(u8, 'c'), byte);
+}
+
+test "a listing accumulates across the feeds as the helper's bytes arrive" {
     const req = want("ls ", "/home/u").?;
     const stream = "monkey.txt\x00aardvark.txt\x00apple/\x00banana/";
-    var fold: Fold = .{};
+    var state: Listing = .{};
     var at: usize = 0;
 
-    feed(&fold, req, listing.nextName(stream, &at).?, false);
-    try std.testing.expectEqualStrings("monkey.txt", candidate(&fold).?.name);
-    try std.testing.expect(!fold.ended);
+    feed(&state, listing.nextName(stream, &at).?, false);
+    try std.testing.expectEqualStrings("monkey.txt", select(&state, req).?.name);
+    try std.testing.expect(!state.ended);
 
-    feed(&fold, req, listing.nextName(stream, &at).?, false);
-    try std.testing.expectEqualStrings("aardvark.txt", candidate(&fold).?.name);
+    feed(&state, listing.nextName(stream, &at).?, false);
+    try std.testing.expectEqualStrings("aardvark.txt", select(&state, req).?.name);
 
-    feed(&fold, req, listing.nextName(stream, &at).?, false);
-    try std.testing.expectEqualStrings("apple", candidate(&fold).?.name);
-    try std.testing.expect(candidate(&fold).?.is_dir);
+    feed(&state, listing.nextName(stream, &at).?, false);
+    const apple = select(&state, req).?;
+    try std.testing.expectEqualStrings("apple", apple.name);
+    try std.testing.expect(apple.is_dir);
 
-    // The last frame is still split across two reads, so the fold sees no name for it and keeps the candidate it holds.
+    // The last frame is still split across two reads, so the listing sees no name for it and keeps the best it holds.
     try std.testing.expect(listing.nextName(stream, &at) == null);
-    feed(&fold, req, null, false);
-    try std.testing.expect(!fold.ended);
-    try std.testing.expectEqualStrings("apple", candidate(&fold).?.name);
+    feed(&state, null, false);
+    try std.testing.expect(!state.ended);
+    try std.testing.expectEqualStrings("apple", select(&state, req).?.name);
 
-    // Once the helper's stream ends the fold reports it, and the ended mark is not cleared by a later feed.
-    feed(&fold, req, null, true);
-    try std.testing.expect(fold.ended);
-    feed(&fold, req, null, false);
-    try std.testing.expect(fold.ended);
+    // Once the helper's stream ends the listing reports it, and the ended mark is not cleared by a later feed.
+    feed(&state, null, true);
+    try std.testing.expect(state.ended);
+    feed(&state, null, false);
+    try std.testing.expect(state.ended);
 }
 
 test "the candidate line repeats the typed bytes and is never clipped to fit" {
@@ -418,7 +532,7 @@ test "the candidate line repeats the typed bytes and is never clipped to fit" {
 }
 
 test "a listing that waits too many keystrokes is abandoned" {
-    try std.testing.expect(give_up_keystrokes > 0);
+    try std.testing.expectEqual(@as(usize, 32), give_up_keystrokes);
     try std.testing.expect(!giveUp(0));
     try std.testing.expect(!giveUp(give_up_keystrokes - 1));
     try std.testing.expect(giveUp(give_up_keystrokes));

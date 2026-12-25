@@ -4,7 +4,7 @@
 
 const std = @import("std");
 
-/// The byte cap on the framed history stream the picker reads from stdin: `readAllBounded` in `src/main.zig` refuses a stream larger than this, and the plugin's `marshalHistoryEntries` measures the framed stream before it marshals and refuses a larger one there, so a stream the picker would reject never leaves the plugin either.
+/// The byte cap on the framed history stream the picker reads from stdin: `readAllBounded` in `src/picker/cli.zig` refuses a stream larger than this, and the plugin's `marshalHistoryEntries` measures the framed stream before it marshals and refuses a larger one there, so a stream the picker would reject never leaves the plugin either.
 pub const max_input_bytes: usize = 64 * 1024 * 1024;
 
 /// The byte cap on the picker's reply, the counterpart of `max_input_bytes`: `readReply` in `src/plugin.zig` cuts a child that writes more off at 32 bytes, and `parseReply`'s doc explains why a full buffer cannot satisfy the grammar.

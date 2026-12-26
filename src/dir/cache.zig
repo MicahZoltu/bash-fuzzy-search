@@ -632,3 +632,50 @@ test "an empty drain answer ends the redisplay instead of spinning" {
     try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted("cd a"), launching));
     cache.clear();
 }
+
+test "a listing filling the byte budget is drained in a bounded number of redisplays" {
+    // 128 names of 255 bytes fill the 32 KiB listing budget; the 129th, a `b` name, is over it.
+    const name_len = 255;
+    const kept_entries = 128;
+    var stream: [(kept_entries + 1) * (name_len + 2)]u8 = undefined;
+    var at: usize = 0;
+    for (0..kept_entries + 1) |i| {
+        const byte: u8 = if (i == kept_entries) 'b' else 'a';
+        @memset(stream[at..][0..name_len], byte);
+        at += name_len;
+        stream[at] = '/';
+        at += 1;
+        stream[at] = 0;
+        at += 1;
+    }
+
+    var steps: [40]fake_helper.Step = undefined;
+    var step_count: usize = 0;
+    var off: usize = 0;
+    while (off < stream.len) {
+        const take = @min(read_bytes, stream.len - off);
+        steps[step_count] = .{ .data = stream[off..][0..take] };
+        step_count += 1;
+        off += take;
+    }
+    steps[step_count] = .end;
+
+    var fake: fake_helper.FakeHelper = .{};
+    var cache: Cache = .{ .lifecycle = fake.port() };
+    fake_helper.seedInFlight(&cache, &fake, "ls ", steps[0 .. step_count + 1], 0);
+
+    const bound = (stream.len + drain_budget_bytes - 1) / drain_budget_bytes + 1;
+    var redisplays: usize = 0;
+    while (cache.helper != .none) {
+        if (redisplays >= bound) return error.TestTimeout;
+        redisplays += 1;
+        cache.refresh();
+    }
+    try std.testing.expectEqual(@as(usize, kept_entries), cache.candidates.count);
+    const line = cache.answer(line_request.expectWanted("ls a"), launching).line;
+    try std.testing.expectEqual(@as(usize, 3 + name_len + 1), line.len);
+    for (line[3..][0..name_len]) |byte| try std.testing.expectEqual(@as(u8, 'a'), byte);
+    try std.testing.expectEqual(@as(u8, '/'), line[line.len - 1]);
+    try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted("ls b"), launching));
+    cache.clear();
+}

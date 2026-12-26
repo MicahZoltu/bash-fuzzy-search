@@ -3,9 +3,9 @@ const frames = @import("frames.zig");
 const line_policy = @import("line_policy.zig");
 const policy = @import("policy.zig");
 
-const max_entries: usize = 64;
+const max_entries: usize = 2048;
 
-const max_listing_bytes: usize = 4096;
+const max_listing_bytes: usize = 32768;
 
 const path_separator: u8 = '/';
 
@@ -344,10 +344,10 @@ test "the entry cap keeps the best names whatever order they arrive in" {
     var late: Candidates = .{};
     var early: Candidates = .{};
     early.feed(.{ .name = "aardvark", .is_dir = false });
-    var names: [max_entries - 1][4]u8 = undefined;
+    var names: [max_entries - 1][5]u8 = undefined;
     for (0..max_entries - 1) |i| {
-        names[i] = .{ 'z', @intCast('0' + i / 10), @intCast('0' + i % 10), 'z' };
-        const frame = frames.Frame{ .name = &names[i], .is_dir = false };
+        const name = try std.fmt.bufPrint(&names[i], "z{d:0>4}", .{i});
+        const frame = frames.Frame{ .name = name, .is_dir = false };
         early.feed(frame);
         late.feed(frame);
     }
@@ -364,8 +364,12 @@ test "a directory is kept over a cap-full of files that sort before it" {
     const home = "/home/u";
     var state: Candidates = .{};
     var names: [max_entries][8]u8 = undefined;
+    var tail: []const u8 = "";
+    var before_tail: []const u8 = "";
     for (0..max_entries) |i| {
-        const name = try std.fmt.bufPrint(&names[i], "a{d:0>3}", .{i});
+        const name = try std.fmt.bufPrint(&names[i], "a{d:0>4}", .{i});
+        if (i == max_entries - 1) tail = name;
+        if (i == max_entries - 2) before_tail = name;
         state.feed(.{ .name = name, .is_dir = false });
     }
     try std.testing.expectEqual(@as(usize, max_entries), state.count);
@@ -376,29 +380,47 @@ test "a directory is kept over a cap-full of files that sort before it" {
     try std.testing.expectEqualStrings("cd zzz/", completeWith(&buf, "cd z", home, &state).?);
     try std.testing.expectEqualStrings("ls zzz/", completeWith(&buf, "ls ", home, &state).?);
 
-    try std.testing.expect(completeWith(&buf, "ls a063", home, &state) == null);
-    try std.testing.expectEqualStrings("ls a062", completeWith(&buf, "ls a062", home, &state).?);
+    var line_buf: [32]u8 = undefined;
+    const evicted = try std.fmt.bufPrint(&line_buf, "ls {s}", .{tail});
+    try std.testing.expect(completeWith(&buf, evicted, home, &state) == null);
+    const kept = try std.fmt.bufPrint(&line_buf, "ls {s}", .{before_tail});
+    try std.testing.expectEqualStrings(kept, completeWith(&buf, kept, home, &state).?);
 }
 
 test "a listing past the byte budget drops a name whole rather than clipping it" {
     const home = "/home/u";
     var state: Candidates = .{};
     var filler: [policy.ghost_max_bytes]u8 = @splat('a');
-    const whole: usize = 7;
-    const partial: usize = 506;
+    const partial: usize = 250;
+    const whole = (max_listing_bytes - partial) / policy.ghost_max_bytes;
+    const remaining = max_listing_bytes - whole * policy.ghost_max_bytes - partial;
+    if (whole == 0 or remaining <= 4 or remaining + 4 > policy.ghost_max_bytes) return error.BudgetTooSmall;
     for (0..whole) |_| state.feed(.{ .name = &filler, .is_dir = false });
     state.feed(.{ .name = filler[0..partial], .is_dir = false });
-    const remaining = max_listing_bytes - whole * policy.ghost_max_bytes - partial;
 
     var crossing: [policy.ghost_max_bytes]u8 = @splat('b');
     var fitting: [policy.ghost_max_bytes]u8 = @splat('c');
-    if (remaining <= 4) return error.BudgetTooSmall;
     state.feed(.{ .name = crossing[0 .. remaining + 4], .is_dir = false });
     state.feed(.{ .name = fitting[0..remaining], .is_dir = false });
+    try std.testing.expectEqual(@as(usize, whole + 2), state.count);
     try std.testing.expect(state.select(line_request.want("ls b", home).?.req) == null);
     const kept = state.select(line_request.want("ls c", home).?.req) orelse return error.ExpectedMatch;
     try std.testing.expectEqual(remaining, kept.name.len);
     for (kept.name) |byte| try std.testing.expectEqual(@as(u8, 'c'), byte);
+}
+
+test "a directory with hundreds of subdirectories completes a late-alphabet name" {
+    const home = "/home/u";
+    var state: Candidates = .{};
+    var names: [200][8]u8 = undefined;
+    for (0..200) |i| {
+        const name = try std.fmt.bufPrint(&names[i], "dir{d:0>3}", .{i});
+        state.feed(.{ .name = name, .is_dir = true });
+    }
+    try std.testing.expectEqual(@as(usize, 200), state.count);
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("cd dir199/", completeWith(&buf, "cd dir199", home, &state).?);
+    try std.testing.expectEqualStrings("ls dir199/", completeWith(&buf, "ls dir199", home, &state).?);
 }
 
 test "a listing accumulates across the feeds as the helper's bytes arrive" {

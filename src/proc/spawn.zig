@@ -1,6 +1,3 @@
-//! The picker child: finding `bash-fuzzy-history-search` on the shell's `PATH`, the two pipes, the fork and `execve`, the frame write, the reply read and the wait.
-//! Nothing here allocates between `fork` and `exec`.
-
 const std = @import("std");
 const wire = @import("../wire.zig");
 const envp = @import("envp.zig");
@@ -10,7 +7,6 @@ const PickOutcome = outcome.PickOutcome;
 
 extern "c" fn pipe(fds: [*]c_int) c_int;
 
-/// `int dup2 (int oldfd, int newfd)`, which moves the child's pipe ends onto stdin and stdout.
 extern "c" fn dup2(oldfd: c_int, newfd: c_int) c_int;
 
 extern "c" fn close(fd: c_int) c_int;
@@ -21,24 +17,20 @@ extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
 
 extern "c" fn fork() c_int;
 
-/// `int execve (const char *path, char *const argv[], char *const envp[])`: replaces the child with the picker, returning only on failure. Each array parameter carries its terminating null pointer in its type, so no caller can pass one that ends without it.
 extern "c" fn execve(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) c_int;
 
-/// `int access (const char *, int)`: checks whether a candidate on `PATH` is executable, walked here because libc's `execvp` reads the environment bash started with rather than the `PATH` the shell exports now.
 extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
 
 /// `int statx (int dirfd, const char *path, int flags, unsigned mask, struct statx *buf)`: asks for a candidate's file type, because `access (path, X_OK)` is also true for a directory.
 /// The `statx` layout is the kernel's and the same on every architecture, so it comes from `std.os.linux.Statx` rather than a hand mirror.
 extern "c" fn statx(dirfd: c_int, path: [*:0]const u8, flags: c_int, mask: c_uint, buf: *std.os.linux.Statx) c_int;
 
-/// Returns the child's pid on success or -1 with `errno` set.
 extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
 
 extern "c" fn sigprocmask(how: c_int, set: ?*const std.posix.sigset_t, oldset: ?*std.posix.sigset_t) c_int;
 
 extern "c" fn _exit(status: c_int) noreturn;
 
-/// The program `pick` resolves on the shell's `PATH` and `runPicker` execs.
 const picker_name: [*:0]const u8 = "bash-fuzzy-history-search";
 
 /// Whether `candidate` is a regular file the shell can execute: a candidate whose type cannot be read, or that is not a regular file, is passed over so the `PATH` walk goes on to the next entry as `execvp` would.
@@ -50,10 +42,8 @@ fn executableFile(candidate: [*:0]const u8) bool {
     return std.os.linux.S.ISREG(buf.mode);
 }
 
-/// The ways resolving the picker can fail: building a candidate path cannot be allocated.
 const PickerPathError = error{OutOfMemory};
 
-/// The path of the picker executable: the shell's `PATH` split on `:` with an empty part meaning the current directory, returning the first candidate `executableFile` accepts, or null when `path_value` is null or names none.
 pub fn resolvePicker(gpa: std.mem.Allocator, path_value: ?[]const u8) PickerPathError!?[:0]u8 {
     const path = path_value orelse return null;
     const name = std.mem.span(picker_name);
@@ -67,14 +57,12 @@ pub fn resolvePicker(gpa: std.mem.Allocator, path_value: ?[]const u8) PickerPath
     return null;
 }
 
-/// Replaces the `SIGPIPE` disposition with `act` and returns the disposition it replaced, so `runPicker` can ignore the signal around the frame write and put the shell's own disposition back afterwards.
 fn replaceSigpipe(act: std.posix.Sigaction) std.posix.Sigaction {
     var old: std.posix.Sigaction = undefined;
     std.posix.sigaction(.PIPE, &act, &old);
     return old;
 }
 
-/// Writes all of `frames` to the picker's stdin pipe and returns whether every byte went out; the caller has `SIGPIPE` ignored, so a picker that has already exited turns the write into an `EPIPE` error return rather than a dead shell.
 fn writeFrames(fd: c_int, frames: []const u8) bool {
     var off: usize = 0;
     while (off < frames.len) {
@@ -107,7 +95,6 @@ fn readReply(fd: c_int, buf: []u8) ?usize {
     return len;
 }
 
-/// Reaps the picker child, retrying `waitpid` on `EINTR`, and returns the raw wait status, or null when the wait itself failed.
 fn waitChild(pid: c_int) ?c_int {
     var status: c_int = 0;
     while (true) {
@@ -133,7 +120,6 @@ pub fn runPicker(gpa: std.mem.Allocator, env: envp.Environment, picker_path: [:0
         return .{ .failed = error.PickerPipeFailed };
     }
 
-    // `SIGCHLD` is blocked from before the fork to after the wait: an interactive bash's handler reaps children, and a picker reaped there would leave `waitpid` with `ECHILD` and the exit status lost.
     var chld_set = std.posix.sigemptyset();
     std.posix.sigaddset(&chld_set, .CHLD);
     var saved_mask: std.posix.sigset_t = undefined;
@@ -155,14 +141,11 @@ pub fn runPicker(gpa: std.mem.Allocator, env: envp.Environment, picker_path: [:0
         return .{ .failed = error.PickerForkFailed };
     }
     if (child == 0) {
-        // The child restores the inherited mask first and then uses only async-signal-safe calls: a failed `dup2` or `execve` exits with `child_setup_failed_status`, because a forked child must not run an allocator's or atexit's cleanup.
         if (sigprocmask(std.posix.SIG.SETMASK, &saved_mask, null) != 0) _exit(outcome.child_setup_failed_status);
-        // A crash before `execve` would still dump the shell's inherited memory, so the child drops its core limit before touching anything else.
         std.posix.setrlimit(.CORE, .{ .cur = 0, .max = 0 }) catch _exit(outcome.child_setup_failed_status);
         _ = close(input_fds[1]);
         _ = close(output_fds[0]);
         if (dup2(input_fds[0], std.posix.STDIN_FILENO) < 0) _exit(outcome.child_setup_failed_status);
-        // Each pipe end is closed only when its number is not the standard descriptor it was moved to: if the shell had descriptor 0 or 1 closed, `pipe` can hand back 0 or 1, and closing that number after the `dup2`s would close the child's new stdin or stdout.
         if (input_fds[0] != std.posix.STDIN_FILENO) _ = close(input_fds[0]);
         if (dup2(output_fds[1], std.posix.STDOUT_FILENO) < 0) _exit(outcome.child_setup_failed_status);
         if (output_fds[1] != std.posix.STDOUT_FILENO) _ = close(output_fds[1]);
@@ -196,10 +179,8 @@ pub fn runPicker(gpa: std.mem.Allocator, env: envp.Environment, picker_path: [:0
     _ = close(output_fds[0]);
     const status = waitChild(child);
     _ = sigprocmask(std.posix.SIG.SETMASK, &saved_mask, null);
-    // Both paths check the wait before the reply read, so a failed wait beside a failed read reports the same step whichever path the pick took.
     const wait_status = status orelse return .{ .failed = error.PickerWaitFailed };
     const len = reply_len orelse return .{ .failed = error.PickerReplyReadFailed };
-    // A reply that arrived beside a setup-failure exit, from a wrapper script of its own, still counts, and a signalled death is its own outcome because its line names the signal number.
     if (len == 0) {
         if (outcome.execFailed(wait_status)) return .{ .failed = error.PickerExecFailed };
         if (outcome.killedBySignal(wait_status)) |killed_signal| return .{ .killed = killed_signal };
@@ -210,7 +191,6 @@ pub fn runPicker(gpa: std.mem.Allocator, env: envp.Environment, picker_path: [:0
 
 const picker_child = @import("../testing/picker_child.zig");
 
-/// The three `PATH` elements a resolve test walks, under one temporary directory: one holding the picker as an executable regular file, one holding a directory named like the picker, and one holding a file named like it with no execute bit.
 const PathFixture = struct {
     executable: []u8,
     directory: []u8,
@@ -225,7 +205,6 @@ const PathFixture = struct {
         try dir.dir.writeFile(io, .{ .sub_path = "executable/bash-fuzzy-history-search", .data = "" });
         try dir.dir.setFilePermissions(io, "executable/bash-fuzzy-history-search", std.Io.Dir.Permissions.fromMode(0o755), .{});
         try dir.dir.createDir(io, "directory/bash-fuzzy-history-search", dir_mode);
-        // A file `writeFile` creates carries no execute bit for anyone, so this one is executable by nobody.
         try dir.dir.writeFile(io, .{ .sub_path = "not_executable/bash-fuzzy-history-search", .data = "" });
 
         var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -258,7 +237,6 @@ test "the picker is the first regular executable file on PATH" {
         try std.testing.expectEqualStrings(want, found);
     }
 
-    // A directory named like the picker is passed over rather than resolved, which `execve` could not have done itself.
     {
         const path = try std.fmt.allocPrint(gpa, "{s}:{s}:{s}", .{ fixture.directory, fixture.not_executable, fixture.executable });
         defer gpa.free(path);
@@ -291,7 +269,6 @@ test "an empty PATH element means the current directory" {
     try tmp.dir.setFilePermissions(io, "bash-fuzzy-history-search", std.Io.Dir.Permissions.fromMode(0o755), .{});
     try tmp.dir.createDir(io, "empty", std.Io.Dir.Permissions.fromMode(0o755));
 
-    // `std.c.chdir` moves the working directory of the whole process, so this test is sound only while the test runner runs one test at a time.
     var here_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const here_len = try tmp.dir.realPath(io, &here_buf);
     here_buf[here_len] = 0;
@@ -330,7 +307,6 @@ test "the frame writer sends every byte of the stream and reports a picker that 
     }
     try std.testing.expectEqualStrings(frames, &got);
 
-    // With the read end closed the write is an `EPIPE` error return rather than a dead shell, because the caller has `SIGPIPE` ignored.
     var dead: [2]c_int = undefined;
     try std.testing.expectEqual(@as(c_int, 0), pipe(&dead));
     defer _ = close(dead[1]);
@@ -398,15 +374,12 @@ test "the reply reader reads a whole reply and cuts off one longer than its buff
     try std.testing.expectEqual(wire.Reply.cancel, wire.parseReply(empty_buf[0..empty_len]));
 }
 
-/// `char **environ`, the test process's own environment, which the tests hand `runPicker` as its `env` the way the composition root hands the shell's: the picker scripts below are shell scripts that need `PATH` to find `cat`.
 extern "c" var environ: ?[*:null]const ?[*:0]const u8;
 
-/// `runPicker` over the test process's own environment, so no test restates it.
 fn runPickerHere(gpa: std.mem.Allocator, picker_path: [:0]const u8, frames: []const u8, query: ?[:0]const u8) PickOutcome {
     return runPicker(gpa, environ, picker_path, frames, query);
 }
 
-/// A custom `SIGPIPE` handler whose delivery count proves `runPicker` ignored the signal around the frame write.
 var test_sigpipe_deliveries: usize = 0;
 
 fn testSigpipeHandler(sig: std.posix.SIG) callconv(.c) void {
@@ -426,7 +399,6 @@ fn testSigchldReaper(sig: std.posix.SIG) callconv(.c) void {
     test_sigchld_deliveries += 1;
 }
 
-/// The absolute path of a picker script `script`, written as `bash-fuzzy-history-search` in a directory named `dir_name` under `tmp`, so a test names only the script its picker runs.
 fn pickerPath(gpa: std.mem.Allocator, tmp: *std.testing.TmpDir, dir_name: []const u8, script: []const u8) ![:0]u8 {
     const dir = try picker_child.makeDir(gpa, tmp, dir_name, script);
     defer gpa.free(dir);
@@ -455,7 +427,6 @@ test "runPicker reports a picker that stops before reading the frames and restor
     defer gpa.free(big);
     @memset(big, 'x');
 
-    // The `SIGCHLD` block is lifted on this path too: with the reaper installed the child's `SIGCHLD` sits pending until the mask stops blocking it, so a restore this path dropped would leave the counter at 0.
     const custom = std.posix.Sigaction{ .handler = .{ .handler = &testSigpipeHandler }, .mask = std.posix.sigemptyset(), .flags = 0 };
     const original = replaceSigpipe(custom);
     defer _ = replaceSigpipe(original);
@@ -503,7 +474,6 @@ test "runPicker honors the reply a picker wrote before it exited with the setup-
     const answered_path = try pickerPath(gpa, &tmp, "answered", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'a1\\n'\nno-such-command\n");
     defer gpa.free(answered_path);
 
-    // A foreign `bash-fuzzy-history-search` on PATH is such a wrapper when its last command is not found, so the reply it wrote is the answer it was asked for.
     try std.testing.expectEqual(PickOutcome{ .reply = .{ .accept = 1 } }, runPickerHere(gpa, answered_path, "echo one\x00echo two\x00", ""));
     try std.testing.expect(picker_child.collected(-1));
 }
@@ -552,7 +522,6 @@ test "runPicker honors the reply when a SIGCHLD handler in the process reaps chi
     const ok_path = try pickerPath(gpa, &tmp, "reaper_ok", "#!/bin/sh\ncat >/dev/null || exit 1\nprintf 'a1\\n'\n");
     defer gpa.free(ok_path);
 
-    // An interactive bash's `SIGCHLD` handler reaps every exited child, so without the block across the fork and the wait it would reap the picker before `waitChild` runs.
     const reaper = std.posix.Sigaction{ .handler = .{ .handler = &testSigchldReaper }, .mask = std.posix.sigemptyset(), .flags = 0 };
     var previous: std.posix.Sigaction = undefined;
     std.posix.sigaction(.CHLD, &reaper, &previous);

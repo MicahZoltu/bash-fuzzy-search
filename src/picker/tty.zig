@@ -1,13 +1,9 @@
-//! The picker's terminal: the raw-mode `/dev/tty` descriptor, the writes that reach it, and the reads that decode one key from it.
-//! Thin over the syscalls, except that `readKey` itself owns the bare control bytes a keypress arrives as and hands only the escape sequences to `keys.zig`; what to draw belongs to the picker's `layout.zig` and `session.zig`.
-
 const std = @import("std");
 const posix = std.posix;
 const keys = @import("keys.zig");
 
 const Key = keys.Key;
 
-/// Writes all of `bytes` to `fd`, treating a `write` that reports no progress as a failure, so a descriptor that accepts nothing cannot spin this loop forever.
 pub fn writeAll(fd: posix.fd_t, bytes: []const u8) error{WriteFailed}!void {
     var off: usize = 0;
     while (off < bytes.len) {
@@ -24,7 +20,6 @@ pub fn writeAll(fd: posix.fd_t, bytes: []const u8) error{WriteFailed}!void {
     }
 }
 
-/// The terminal's rows and columns, falling back to 24 by 80 when the descriptor reports none.
 pub fn getWinsize(fd: posix.fd_t) posix.winsize {
     const fallback: posix.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
     var ws: posix.winsize = fallback;
@@ -47,7 +42,6 @@ fn pollReadable(fd: posix.fd_t, timeout_ms: i32) error{ReadFailed}!bool {
     return n > 0;
 }
 
-/// Decodes the sequence that follows ESC: a bare ESC cancels once no more bytes arrive within the timeout, `ESC 0x7f` and `ESC 0x08` are Alt-Backspace, and ESC followed by an ordinary byte is an Alt-key sequence that is ignored rather than a cancel.
 fn parseEscape(fd: posix.fd_t) !Key {
     if (!(try pollReadable(fd, 30))) return .cancel;
     const b = (try readByte(fd)) orelse return .cancel;
@@ -85,19 +79,16 @@ pub fn readKey(fd: posix.fd_t) !Key {
     }
 }
 
-/// A `/dev/tty` descriptor in raw mode, with the settings it had before.
 pub const RawTty = struct {
     fd: posix.fd_t,
     orig: posix.termios,
 
-    /// Restores the terminal settings and closes the descriptor; the caller erases the box first, while the terminal is still raw and the descriptor open.
     pub fn close(self: RawTty) void {
         posix.tcsetattr(self.fd, .FLUSH, self.orig) catch {};
         _ = posix.system.close(self.fd);
     }
 };
 
-/// Opens `/dev/tty` and puts it into raw mode, or reports `NoTerminal` when it cannot be opened or set up.
 pub fn openRaw() error{NoTerminal}!RawTty {
     const fd = posix.openat(posix.AT.FDCWD, "/dev/tty", .{ .ACCMODE = .RDWR }, 0) catch return error.NoTerminal;
     const orig = posix.tcgetattr(fd) catch {
@@ -126,7 +117,6 @@ fn expectKey(want: Key, got: Key) !void {
     try std.testing.expect(std.meta.eql(want, got));
 }
 
-/// Feeds `bytes` to a pipe and reads one key per slot of `pressed` back through `readKey`, leaving the write end open so a trailing ESC runs into the read timeout exactly as it does on a terminal.
 fn readKeysFromBytes(bytes: []const u8, pressed: []Key) !void {
     var pipe = try test_pipe.open();
     defer test_pipe.close(&pipe);

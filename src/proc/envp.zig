@@ -1,10 +1,6 @@
-//! The environment the picker child is `execve`d with: the inherited environment minus every entry named `wire.query_env_name`, plus the prompt line as that entry.
-//! Pure: the inherited environment and the allocator arrive as parameters, and the fallback buffer lives in the caller's frame.
-
 const std = @import("std");
 const wire = @import("../wire.zig");
 
-/// The inherited environment the child's environment is built from, as libc's `environ` holds it: optional because a process can clear its environment.
 pub const Environment = ?[*:null]const ?[*:0]const u8;
 
 /// The environment `execve` is handed: the pointer array and the entry string are allocated before the fork, because nothing may be allocated between `fork` and `exec`, and freed by `deinit` once the child is reaped.
@@ -19,18 +15,14 @@ pub const PickerEnvp = struct {
     }
 };
 
-/// The longest query the heap-less fallback entry carries, so `PickerEnvpFallback` costs the caller's frame 4 KiB: a longer prompt line reaches the picker only through the heap copy.
 const picker_fallback_query_max_bytes: usize = 4096;
 
-/// The longest `wire.query_env_name=<query>` entry the plugin builds without the heap: the name, the `=`, and `picker_fallback_query_max_bytes` of query.
 const picker_query_entry_max_bytes = wire.query_env_name.len + 1 + picker_fallback_query_max_bytes;
 
-/// The storage `runPicker` keeps in its own frame for the environment `buildPickerEnvp` hands back when it cannot allocate the copy, so the fallback outlives the fork with nothing allocated or freed.
 pub const PickerEnvpFallback = struct {
     entries: [2:null]?[*:0]const u8 = .{ null, null },
     entry: [picker_query_entry_max_bytes + 1]u8 = undefined,
 
-    /// Fills in the `wire.query_env_name=<query>` entry for `query` and returns the array for `execve`; a prompt line longer than `entry` is left out rather than truncated.
     pub fn fill(self: *PickerEnvpFallback, query: ?[:0]const u8) [*:null]const ?[*:0]const u8 {
         self.entries[0] = null;
         const text = query orelse return &self.entries;
@@ -53,8 +45,6 @@ fn carriesQueryName(entry: [*:0]const u8) bool {
     return bytes.len == wire.query_env_name.len or bytes[wire.query_env_name.len] == '=';
 }
 
-/// Builds the picker child's environment from `env`, the environment bash started with, copying every entry `carriesQueryName` does not claim and adding one `wire.query_env_name=<query>` entry.
-/// A failed allocation hands `execve` the array `fallback` fills, which copies none of `env` and carries the plugin's own query entry alone.
 pub fn buildPickerEnvp(gpa: std.mem.Allocator, env: Environment, query: ?[:0]const u8, fallback: *PickerEnvpFallback) PickerEnvp {
     var entry: ?[:0]u8 = null;
     if (query) |text| {

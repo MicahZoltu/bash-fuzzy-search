@@ -1,34 +1,29 @@
-//! The parent's non-blocking relationship with the listing helper: starting it, draining its pipe, settling or abandoning it, and collecting it at the prompt's end.
-//! A redisplay blocks only in `abandon`'s bounded poll, and submitting a line blocks in that same poll through `clear` and then in `collect`'s bounded poll when the prompt ends, roughly 14 ms together, so a slow or wedged directory delays only the hint.
+//! A redisplay blocks only in `abandon`'s bounded poll, about 4 ms, and the prompt's end only in `collect`'s, about 10 ms, so a slow or wedged directory delays only the hint.
 
 const std = @import("std");
 const child = @import("child.zig");
-const frames = @import("frames.zig");
+const frames = @import("../hint/frames.zig");
 const ports = @import("ports.zig");
 
-/// `int pipe2 (int pipefd[2], int flags)`, returning 0 on success.
 extern "c" fn pipe2(fds: *[2]c_int, flags: std.posix.O) c_int;
 
 extern "c" fn fork() c_int;
 
 extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
 
-/// `int fcntl (int fd, int cmd, ...)`: clears the non-blocking flag on the child's end of the pipe and checks whether a descriptor is still open.
 extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
 
-/// Returns the child's pid, 0 when it has not exited yet under `WNOHANG`, or -1 with `errno` set.
+/// The child's pid, 0 when it has not exited yet under `WNOHANG`, or -1 with `errno` set.
 extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
 
 extern "c" fn sigprocmask(how: c_int, set: ?*const std.posix.sigset_t, oldset: ?*std.posix.sigset_t) c_int;
 
-/// The `O_NONBLOCK` bit as `fcntl` takes it.
 const nonblock: c_int = @bitCast(std.posix.O{ .NONBLOCK = true });
 
-/// The yields and then the millisecond sleeps `abandon` spends waiting for a child that exits promptly once its read end closes.
 const abandon_yields: usize = 8;
 const abandon_sleeps: usize = 4;
 
-/// The one-millisecond polls `collect` spends waiting for a child that has not exited yet, about 10ms in all: shorter than one frame at 60Hz, so a helper wedged in an uninterruptible mount cannot stall submitting a line, and long enough to collect a normally exiting helper.
+/// The one-millisecond polls `collect` spends waiting for a child that has not exited yet, about 10ms in all: shorter than one frame at 60Hz, so a helper wedged in an uninterruptible mount cannot stall submitting a line.
 const collect_sleeps: usize = 10;
 
 const Ended = enum {
@@ -37,7 +32,6 @@ const Ended = enum {
     torn,
 };
 
-/// The real helper lifecycle the cache drives: there is no context to keep, so `ctx` is null and the five trampolines below drop it.
 pub const lifecycle: ports.Lifecycle = .{
     .ctx = null,
     .start = &startIn,
@@ -62,18 +56,17 @@ fn settleIn(ctx: ?*anyopaque, helper: ports.Helper) ports.Settled {
     return settle(helper);
 }
 
-fn abandonIn(ctx: ?*anyopaque, helper: ports.Helper) ports.Helper {
+fn abandonIn(ctx: ?*anyopaque, helper: ports.Helper) ?ports.Reaping {
     _ = ctx;
     return abandon(helper);
 }
 
-fn collectIn(ctx: ?*anyopaque, helper: ports.Helper) ports.Helper {
+fn collectIn(ctx: ?*anyopaque, helper: ports.Helper) ?ports.Reaping {
     _ = ctx;
     return collect(helper);
 }
 
-/// Starts a helper that lists `path` onto a pipe close-on-exec at both ends, so neither the shell's next fork nor the picker's exec inherits a listing descriptor.
-/// Both ends are created non-blocking and the child's write end has the flag cleared before the fork, so the child's writes block and nothing after the fork can fail.
+/// Both ends are close-on-exec, so neither the shell's next fork nor the picker's exec inherits a listing descriptor, and the child's write end has its non-blocking flag cleared before the fork, so the child's writes block and nothing after the fork can fail.
 fn start(path: [*:0]const u8) ports.StartError!ports.Pipe {
     var fds: [2]c_int = undefined;
     if (pipe2(&fds, .{ .CLOEXEC = true, .NONBLOCK = true }) != 0) return error.PipeFailed;
@@ -97,7 +90,6 @@ fn start(path: [*:0]const u8) ports.StartError!ports.Pipe {
     return .{ .pid = pid, .fd = fds[0] };
 }
 
-/// One non-blocking read from the helper's pipe; a read that fails for no recoverable reason is `failed`, never the end of the stream.
 fn drain(fd: c_int, buf: []u8) ports.Drain {
     std.debug.assert(buf.len > 0);
     while (true) {
@@ -112,8 +104,6 @@ fn drain(fd: c_int, buf: []u8) ports.Drain {
     }
 }
 
-/// Ends the parent's use of the helper: closes the read end and reaps the child if it has exited; `.ok` covers both a zero exit and a status already reaped away, as `reap` states below.
-/// A `.none` helper has no pid to wait on and is handed back without a wait.
 fn settle(helper: ports.Helper) ports.Settled {
     switch (helper) {
         .none => return .{ .uncollected = .none },
@@ -127,7 +117,6 @@ fn settle(helper: ports.Helper) ports.Settled {
     };
 }
 
-/// Closes the read end if the helper still holds one and returns the pid of the child left to collect, or 0 when there is no pid to wait on.
 fn pidToCollect(helper: ports.Helper) c_int {
     return switch (helper) {
         .none => 0,
@@ -139,7 +128,6 @@ fn pidToCollect(helper: ports.Helper) c_int {
     };
 }
 
-/// The helper a settle leaves: none once the child is collected, and its pid standing otherwise.
 fn remaining(settled: ports.Settled) ports.Helper {
     return switch (settled) {
         .collected => .none,
@@ -147,7 +135,13 @@ fn remaining(settled: ports.Settled) ports.Helper {
     };
 }
 
-/// The pid of the child the parent still has to collect, or 0 when the helper holds none: the one form the poll loop takes.
+fn reapingOf(helper: ports.Helper) ?ports.Reaping {
+    return switch (helper) {
+        .reaping => |reaping| reaping,
+        .none, .reading => null,
+    };
+}
+
 fn uncollected(helper: ports.Helper) c_int {
     return switch (helper) {
         .reaping => |reaping| reaping.pid,
@@ -155,12 +149,10 @@ fn uncollected(helper: ports.Helper) c_int {
     };
 }
 
-/// Gives up on the helper: closes the read end, which ends a child blocked writing to it, and polls briefly for its exit.
-/// It sends no signal: a retained pid might name an unrelated child that reused the number after bash reaped the helper, and the child's own alarm ends any helper the closed pipe does not.
-/// A poll that gives up on a child that has not exited returns `.reaping` with its pid, so the slot stays occupied and a later non-blocking poll collects the child once it exits.
-fn abandon(helper: ports.Helper) ports.Helper {
+/// It sends no signal: a retained pid might name an unrelated child that reused the number after bash reaped the helper, and the child's own alarm ends any helper the closed pipe does not. A pid that has not exited comes back for the cache to retain.
+fn abandon(helper: ports.Helper) ?ports.Reaping {
     switch (helper) {
-        .none => return .none,
+        .none => return null,
         .reading, .reaping => {},
     }
     // Blocking SIGCHLD around the poll keeps an interactive bash's handler from reaping the child before `settle`'s waitpid can see its exit.
@@ -179,14 +171,13 @@ fn abandon(helper: ports.Helper) ports.Helper {
         left = remaining(settle(left));
     }
     if (guarded) _ = sigprocmask(std.posix.SIG.SETMASK, &saved_mask, null);
-    return left;
+    return reapingOf(left);
 }
 
-/// Collects the helper's child: closes the read end and waits for it for at most `collect_sleeps` milliseconds, so a helper wedged in an uninterruptible mount cannot block the prompt's end.
-/// A poll that gives up on a child that has not exited returns `.reaping` with its pid, so the prompt's end returns within the bound and a later non-blocking poll collects the child once it exits.
-fn collect(helper: ports.Helper) ports.Helper {
+/// Collects the helper's child for at most `collect_sleeps` milliseconds, returning a still-wedged pid for the cache to retain so an uninterruptible mount never stalls the prompt.
+fn collect(helper: ports.Helper) ?ports.Reaping {
     switch (helper) {
-        .none => return .none,
+        .none => return null,
         .reading, .reaping => {},
     }
     const pid = pidToCollect(helper);
@@ -194,11 +185,11 @@ fn collect(helper: ports.Helper) ports.Helper {
     while (true) {
         switch (reap(pid)) {
             .running => {
-                if (polls >= collect_sleeps) return .{ .reaping = .{ .pid = pid } };
+                if (polls >= collect_sleeps) return .{ .pid = pid };
                 polls += 1;
                 sleepMs(1);
             },
-            .ok, .torn => return .none,
+            .ok, .torn => return null,
         }
     }
 }
@@ -208,10 +199,8 @@ fn sleepMs(ms: u32) void {
     _ = std.os.linux.nanosleep(&req, null);
 }
 
-/// Whether the child is gone and how it ended, waiting with `WNOHANG` only so the prompt never stalls.
-/// A child the parent reaps itself reports its own exit status, so a non-zero exit is `.torn`, the key it listed is marked failed and no hint is answered for it.
-/// `ECHILD` counts as a clean end and is the usual outcome in an interactive bash, whose `SIGCHLD` handler is the first reaper: the status is gone, so `.ok` is reported and the key is marked complete, and a listing the helper tore can then answer with the complete, allowlisted, real entries it managed to send, never a partial or fabricated name, because a frame is NUL-terminated before it is fed and `Candidates.feed` filters every name through the allowlist; that is the README's documented large-directory caveat.
-/// One failure therefore settles either way, `.torn` when the parent reaps the child first and `.ok` when the shell does.
+/// Waits with `WNOHANG` only, so the prompt never stalls; a non-zero exit is `.torn`.
+/// `ECHILD` is a clean `.ok` and the usual outcome in an interactive bash whose `SIGCHLD` handler reaped first: the status is gone, so whether the stream was whole is unknowable.
 fn reap(pid: c_int) Ended {
     var status: c_int = 0;
     while (true) {
@@ -249,7 +238,6 @@ fn drainToEnd(fd: c_int, buf: []u8) ![]u8 {
     }
 }
 
-/// Polls `settle` until the child is collected, asserting its exit is `want`, and fails the test after `budget` polls.
 fn settleWithin(helper: ports.Helper, budget: usize, want: ports.Exit) !void {
     var settled = settle(helper);
     var settles: usize = 0;
@@ -269,7 +257,6 @@ fn settleWithin(helper: ports.Helper, budget: usize, want: ports.Exit) !void {
     }
 }
 
-/// Forks a child that sleeps `ms` milliseconds and then exits, so a test holds a live pid that is not a listing helper.
 fn startSleeper(ms: u32) !c_int {
     const pid = fork();
     if (pid < 0) return error.ForkFailed;
@@ -280,7 +267,6 @@ fn startSleeper(ms: u32) !c_int {
     return pid;
 }
 
-/// Kills and reaps the sleeper a test started, so no child it made outlives the test.
 fn killAndReap(pid: c_int) void {
     std.posix.kill(pid, .KILL) catch {};
     var status: c_int = 0;
@@ -291,7 +277,6 @@ fn killAndReap(pid: c_int) void {
     }
 }
 
-/// Forks a child that exits at once with status 1, so a test holds a pid whose non-zero exit status is still unreaped.
 fn startFailingChild() !c_int {
     const pid = fork();
     if (pid < 0) return error.ForkFailed;
@@ -381,11 +366,11 @@ test "an abandoned helper ends without a signal and leaves no child to collect" 
 
     try std.testing.expectEqual(@as(c_int, -1), fcntl(helper.fd, std.posix.F.GETFD, @as(c_int, 0)));
     var polls: usize = 0;
-    while (left != .none) {
+    while (left) |reaping| {
         if (polls >= 4000) return error.TestTimeout;
         polls += 1;
         sleepMs(1);
-        left = remaining(settle(left));
+        left = reapingOf(remaining(settle(.{ .reaping = reaping })));
     }
     try std.testing.expect(picker_child.collected(helper.pid));
     try fixture.expectNoChildren();
@@ -397,7 +382,7 @@ test "abandoning a retained pid keeps it for a later poll without signalling the
 
     const left = abandon(.{ .reaping = .{ .pid = pid } });
 
-    try std.testing.expectEqual(ports.Helper{ .reaping = .{ .pid = pid } }, left);
+    try std.testing.expectEqual(ports.Reaping{ .pid = pid }, left.?);
     var status: c_int = 0;
     try std.testing.expectEqual(@as(c_int, 0), waitpid(pid, &status, std.posix.W.NOHANG));
     killAndReap(pid);
@@ -437,12 +422,12 @@ test "collecting a helper waits for its child and leaves none to collect" {
     const helper = try start(path.ptr);
     var left = collect(.{ .reading = helper });
     var polls: usize = 0;
-    while (left != .none) {
+    while (left) |reaping| {
         if (polls >= 100) return error.TestTimeout;
         polls += 1;
-        left = collect(left);
+        left = collect(.{ .reaping = reaping });
     }
-    try std.testing.expectEqual(ports.Helper.none, left);
+    try std.testing.expect(left == null);
     try std.testing.expect(picker_child.collected(helper.pid));
     try std.testing.expect(picker_child.collected(-1));
 }
@@ -453,7 +438,7 @@ test "collecting a retained pid gives up on a child that has not exited rather t
 
     const left = collect(.{ .reaping = .{ .pid = pid } });
 
-    try std.testing.expectEqual(ports.Helper{ .reaping = .{ .pid = pid } }, left);
+    try std.testing.expectEqual(ports.Reaping{ .pid = pid }, left.?);
     var status: c_int = 0;
     try std.testing.expectEqual(@as(c_int, 0), waitpid(pid, &status, std.posix.W.NOHANG));
     killAndReap(pid);
@@ -463,6 +448,5 @@ test "collecting a retained pid gives up on a child that has not exited rather t
 test "a read that fails for no recoverable reason is reported as a failure rather than as the end of the stream" {
     var buf: [64]u8 = undefined;
 
-    // A descriptor that is not open fails every read with `EBADF`.
     try std.testing.expectEqual(ports.Drain.failed, drain(-1, &buf));
 }

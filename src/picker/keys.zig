@@ -1,6 +1,3 @@
-//! The picker's key vocabulary: the key a terminal's bytes decode to, the CSI sequences the modifier keys arrive as, and the query lengths Backspace and word deletion cut to.
-//! Pure: no I/O, no libc and no bash or readline ABI.
-
 const std = @import("std");
 
 pub const Key = union(enum) {
@@ -16,7 +13,6 @@ pub const Key = union(enum) {
     eof,
 };
 
-/// CSI parameter strings that terminals send for Ctrl-Backspace or Alt-Backspace, in both the kitty keyboard protocol and xterm's `modifyOtherKeys` forms.
 pub const word_delete_params = [_][]const u8{
     "3;5",
     "3;3",
@@ -32,7 +28,6 @@ pub const word_delete_params = [_][]const u8{
     "27;3;127",
 };
 
-/// The key `ESC` followed by `b` is, or null when `b` opens a CSI sequence whose final byte and parameters decide.
 pub fn escapeIntro(b: u8) ?Key {
     if (b == 0x7f or b == 0x08) return .delete_word;
     if (b != '[' and b != 'O') return .ignore;
@@ -57,7 +52,6 @@ pub fn escapeKey(final: u8, params: []const u8) Key {
     return .ignore;
 }
 
-/// Length of `query` after deleting one character, keeping a UTF-8 sequence whole.
 pub fn backspaceLen(query: []const u8) usize {
     if (query.len == 0) return 0;
     var n = query.len - 1;
@@ -65,8 +59,6 @@ pub fn backspaceLen(query: []const u8) usize {
     return n;
 }
 
-/// Length of `query` after deleting the last word, keeping a UTF-8 sequence whole: spaces and tabs after it go with it, so `git commit --amend -m wip` becomes `git commit --amend -m ` and the next call removes `-m`.
-/// An empty query, or one of spaces and tabs only, yields 0.
 pub fn wordDeleteLen(query: []const u8) usize {
     var end = query.len;
     while (end > 0 and (query[end - 1] == ' ' or query[end - 1] == '\t')) end -= 1;
@@ -74,7 +66,6 @@ pub fn wordDeleteLen(query: []const u8) usize {
     return end;
 }
 
-/// Whether `b` is a byte a typed query holds: `readKey` turns each such byte into `.char` and `initialQuery` keeps each one, while `0x7f` is Backspace and every byte below `0x20` is a key or ignored.
 pub fn isTypedQueryByte(b: u8) bool {
     return b >= 0x20 and b != 0x7f;
 }

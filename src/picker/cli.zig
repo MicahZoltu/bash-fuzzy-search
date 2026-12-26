@@ -1,6 +1,3 @@
-//! The picker's entry point: the query from the environment, the entry stream from stdin, the raw-mode terminal, one interactive pick and the reply on stdout.
-//! It owns the diagnostics: every failure writes one line naming the program and exits 1, and a written reply exits 0.
-
 const std = @import("std");
 const posix = std.posix;
 const wire = @import("../wire.zig");
@@ -10,10 +7,8 @@ const match = @import("match.zig");
 const session = @import("session.zig");
 const tty = @import("tty.zig");
 
-/// The one line the picker writes when an allocation fails.
 const out_of_memory_message = "bash-fuzzy-history-search: out of memory\n";
 
-/// The ways reading the picker's input can fail, each with its own diagnostic in `run`, so an allocation failure is not reported as a read failure.
 const ReadError = error{ ReadFailed, InputTooLarge, OutOfMemory };
 
 fn readAllBounded(gpa: std.mem.Allocator, fd: posix.fd_t, max_bytes: usize) ReadError![]u8 {
@@ -29,7 +24,6 @@ fn readAllBounded(gpa: std.mem.Allocator, fd: posix.fd_t, max_bytes: usize) Read
     return list.toOwnedSlice(gpa);
 }
 
-/// The ways `readInput` fails: `ReadError`'s three, plus `IsTerminal` for a terminal on stdin.
 const InputError = error{ IsTerminal, ReadFailed, InputTooLarge, OutOfMemory };
 
 /// A terminal on standard input carries no piped entries, so it is refused instead of blocking.
@@ -41,15 +35,12 @@ fn readInput(gpa: std.mem.Allocator) InputError![]u8 {
     return readAllBounded(gpa, posix.STDIN_FILENO, wire.max_input_bytes);
 }
 
-/// The query the picker starts with, read from `wire.query_env_name`, or empty when the variable is unset.
 fn queryFromEnvironment(environ: std.process.Environ) []const u8 {
     return std.process.Environ.getPosix(environ, wire.query_env_name) orelse "";
 }
 
-/// The ways `initialQuery` fails: `OutOfMemory` when the query buffer cannot be allocated, which `run` reports as an out-of-memory diagnostic.
 const InitialQueryError = error{OutOfMemory};
 
-/// Trailing spaces are kept, not trimmed, because the query is what was typed, Backspace deletes one as usual, and matching already ignores empty words.
 fn initialQuery(gpa: std.mem.Allocator, line: []const u8) InitialQueryError![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(gpa);
@@ -63,7 +54,6 @@ fn initialQuery(gpa: std.mem.Allocator, line: []const u8) InitialQueryError![]u8
     return out.toOwnedSlice(gpa);
 }
 
-/// The terminal the pick loop drives: `tty.zig` over the raw-mode `/dev/tty` this root opens and closes, so the pick loop holds no descriptor and no terminal of its own.
 fn terminalOver(raw: *tty.RawTty) session.Terminal {
     return .{ .ctx = raw, .size = &terminalSize, .write = &terminalWrite, .read_key = &terminalReadKey };
 }
@@ -84,14 +74,11 @@ fn terminalReadKey(ctx: *anyopaque) error{ReadFailed}!keys.Key {
     return tty.readKey(raw.fd);
 }
 
-/// Writes `msg` to stderr and exits 1: the one way out of `run` when no reply was written.
 fn fail(msg: []const u8) noreturn {
     tty.writeAll(posix.STDERR_FILENO, msg) catch {};
     std.process.exit(1);
 }
 
-/// Runs one pick: the query from the environment, the entries from stdin, the box on `/dev/tty` and the reply on stdout.
-/// Exits 0 when a reply was written and 1 when none was.
 pub fn run(init: std.process.Init.Minimal) !void {
     const gpa = std.heap.smp_allocator;
 
@@ -126,7 +113,6 @@ pub fn run(init: std.process.Init.Minimal) !void {
 
     var raw = tty.openRaw() catch fail("bash-fuzzy-history-search: cannot open /dev/tty; run this from a terminal\n");
     const picked = session.runInteractive(gpa, terminalOver(&raw), entries, initial_query);
-    // The pick erases the box before it returns and `close` restores the terminal, so the terminal closes here, before either the diagnostic or the reply.
     raw.close();
     const reply = picked catch |err| {
         const msg = switch (err) {
@@ -144,7 +130,6 @@ pub fn run(init: std.process.Init.Minimal) !void {
 
 const test_pipe = @import("../testing/test_pipe.zig");
 
-/// A pipe holding `bytes` with its write end closed, so a reader sees end-of-file after them.
 fn pipeWith(bytes: []const u8) !test_pipe.Pipe {
     var pipe = try test_pipe.open();
     errdefer test_pipe.close(&pipe);

@@ -1,6 +1,3 @@
-//! The commands the plugin displaces on the keys it binds, and the round trip that puts them back: one record per key sequence per keymap, held only while the plugin owns that key.
-//! A caller reads the record through `displaced`, so nothing outside this file depends on the shape of the array it is stored in.
-
 const std = @import("std");
 const abi = @import("../bash/abi.zig");
 const key_bindings = @import("bindings.zig");
@@ -9,14 +6,10 @@ const symbols = @import("../bash/syms.zig");
 const Syms = symbols.Syms;
 const Binding = key_bindings.Binding;
 
-/// The displaced-command records, one per keymap, and the operations that fill and empty them.
 pub const DisplacedKeys = struct {
-    /// The command each bound key sequence held before the plugin bound its widget, so an install that repeats records readline's command rather than the plugin's own widget.
     saved: [key_bindings.keymap_count][key_bindings.binding_count]?abi.CommandFn = @splat(@splat(null)),
-    /// The keymaps `install` bound into, in the row order of `saved`, so `restore` and `displaced` use the pairing `install` recorded; null until an install records them.
     maps: ?[key_bindings.keymap_count]abi.Keymap = null,
 
-    /// Binds each row's widget over its key sequence in each of `maps`, recording the command it displaced; a key the plugin already holds is left alone.
     pub fn install(self: *DisplacedKeys, s: *const Syms, maps: [key_bindings.keymap_count]abi.Keymap, rows: *const [key_bindings.binding_count]Binding) void {
         const bound = self.maps orelse blk: {
             self.maps = maps;
@@ -30,7 +23,6 @@ pub const DisplacedKeys = struct {
         }
     }
 
-    /// Puts back the command the plugin displaced for a key it still holds, leaves alone a key that holds some other command now, and clears the record either way.
     pub fn restore(self: *DisplacedKeys, s: *const Syms, rows: *const [key_bindings.binding_count]Binding) void {
         const maps = self.maps orelse return;
         for (maps, 0..) |map, map_index| {
@@ -56,7 +48,6 @@ pub const DisplacedKeys = struct {
     }
 };
 
-/// Binds `binding.widget` over `binding.keyseq` in `map` and returns the command that was there, or null when there is nothing to restore: a key sequence readline holds as a macro or as another keymap has no command.
 fn replaceBinding(s: *const Syms, map: abi.Keymap, binding: Binding) ?abi.CommandFn {
     var kind: c_int = abi.keymap_kind_unknown;
     const previous = s.function_of_keyseq(binding.keyseq, map, &kind) orelse return null;
@@ -67,7 +58,6 @@ fn replaceBinding(s: *const Syms, map: abi.Keymap, binding: Binding) ?abi.Comman
 
 const fake_readline = @import("../testing/fake_readline.zig");
 
-/// The rows a test binds: one per key sequence the record holds, so the round trip runs over a full record.
 fn testRows() [key_bindings.binding_count]Binding {
     return .{
         .{ .keyseq = "\x1b[C", .widget = &fake_readline.fallback },

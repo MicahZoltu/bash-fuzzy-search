@@ -1,30 +1,21 @@
-//! The interactive pick: `runInteractive` holds the query list, the match list and the selection, and draws and reads until a key ends the pick.
-//! The key vocabulary and the layout stay in the picker's `keys.zig` and `layout.zig` and the terminal arrives as the `Terminal` port below; this file decides what each key does and what reaches the terminal for it.
-
 const std = @import("std");
 const wire = @import("../wire.zig");
 const keys = @import("keys.zig");
 const layout = @import("layout.zig");
 const match = @import("match.zig");
 
-/// The ways `runInteractive` can fail, each with its own diagnostic in `cli.zig`: `ReadFailed` when a read or poll of the terminal fails, `WriteFailed` when a write to it fails, and `OutOfMemory` when a match, layout or render buffer cannot be allocated.
 const InteractiveError = error{ ReadFailed, WriteFailed, OutOfMemory };
 
-/// The terminal the pick loop draws on and reads keys from, which the composition root opens and a test fakes.
 pub const Terminal = struct {
     ctx: *anyopaque,
 
-    /// The terminal's room in character cells, asked once as the pick opens; the box's geometry is `layout.boxGeometry` of it.
     size: *const fn (ctx: *anyopaque) TerminalSize,
 
-    /// Writes `bytes` to the terminal: the box's open, each frame drawn and the erase that closes it all reach the terminal here.
     write: *const fn (ctx: *anyopaque, bytes: []const u8) error{WriteFailed}!void,
 
-    /// The next key the terminal sent, with the end of its input reported as `.eof`.
     read_key: *const fn (ctx: *anyopaque) error{ReadFailed}!keys.Key,
 };
 
-/// The terminal's room in character cells as the terminal reports it, before `layout.boxGeometry` clamps it to the box.
 pub const TerminalSize = struct {
     rows: usize,
     cols: usize,
@@ -111,7 +102,6 @@ pub fn runInteractive(gpa: std.mem.Allocator, term: Terminal, entries: []const w
     }
 }
 
-/// Erases the rows the box reserved and leaves the cursor on the prompt line above them, so whatever was on screen before the picker opened stays there.
 fn eraseBox(gpa: std.mem.Allocator, term: Terminal, geo: layout.BoxGeometry) void {
     var out = std.ArrayList(u8).empty;
     defer out.deinit(gpa);
@@ -119,26 +109,19 @@ fn eraseBox(gpa: std.mem.Allocator, term: Terminal, geo: layout.BoxGeometry) voi
     term.write(term.ctx, out.items) catch {};
 }
 
-/// How many bytes the fake holds: one pick over a short history writes a box open, a frame per redraw and a box close, well inside this, and a longer write is a bug in the code under test rather than a test that needs a bigger buffer.
 const max_written = 8192;
 
-/// A terminal a test drives: the keys it presses in order and the box it reports, with everything the pick loop wrote collected.
 const FakeTerminal = struct {
-    /// The keys `read_key` answers with, in order.
     pressed: []const keys.Key,
-    /// How many of `pressed` the pick loop has taken.
     at: usize = 0,
-    /// The terminal's room in character cells the fake reports, defaulting to a 24-row 80-column terminal.
     size: TerminalSize = .{ .rows = 24, .cols = 80 },
     written: [max_written]u8 = undefined,
     written_len: usize = 0,
 
-    /// The terminal the pick loop drives, which holds a pointer to this fake: the fake must not move once the port has been taken.
     fn port(self: *FakeTerminal) Terminal {
         return .{ .ctx = self, .size = &terminalSize, .write = &write, .read_key = &readKey };
     }
 
-    /// Everything the pick loop wrote, in the order it wrote it.
     fn out(self: *const FakeTerminal) []const u8 {
         return self.written[0..self.written_len];
     }
@@ -158,7 +141,6 @@ const FakeTerminal = struct {
         self.written_len += bytes.len;
     }
 
-    /// A pick loop that reads past the keys the test pressed is a bug in the loop, so it fails loudly instead of answering a key the test never pressed.
     fn readKey(ctx: *anyopaque) error{ReadFailed}!keys.Key {
         const self = fromCtx(ctx);
         if (self.at >= self.pressed.len) @panic("the pick loop read a key the fake terminal does not hold");

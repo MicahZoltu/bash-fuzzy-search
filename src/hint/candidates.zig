@@ -1,21 +1,14 @@
-//! What the path source may put on the prompt: the allowlist a candidate name passes, the bounded accumulator for one listing, the best name for a typed word, and the candidate line it makes.
-//! Pure: names arrive decoded as frames, so the helper child, the pipe and the clock stay with the caller.
-
 const std = @import("std");
-const frames = @import("../dir/frames.zig");
+const frames = @import("frames.zig");
 const line_policy = @import("line_policy.zig");
 const policy = @import("policy.zig");
 
-/// The most names one listing keeps: a name that ranks ahead of the last entry displaces it at the cap.
 const max_entries: usize = 64;
 
-/// The byte budget for the kept names; a name that does not fit the bytes left beside the others is dropped whole.
 const max_listing_bytes: usize = 4096;
 
-/// The separator a candidate line prints after a directory, kept apart from the framer's marker byte so framing cannot change what prints on the prompt.
 const path_separator: u8 = '/';
 
-/// Whether `c` is one of the bytes a name or directory word may hold: a positive allowlist, so nothing a candidate line carries needs quoting or escaping.
 fn admissibleByte(c: u8) bool {
     return switch (c) {
         'A'...'Z', 'a'...'z', '0'...'9', '.', '_', '-', '+', '@', ',', '%', ':' => true,
@@ -23,7 +16,6 @@ fn admissibleByte(c: u8) bool {
     };
 }
 
-/// Whether `name` may be offered as a candidate: a positive allowlist of bytes, so a name is dropped whole rather than escaped and quoting needs no case here.
 fn admissible(name: []const u8) bool {
     if (name.len == 0) return false;
     if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
@@ -34,7 +26,6 @@ fn admissible(name: []const u8) bool {
     return true;
 }
 
-/// Whether `dir` is a typed directory word whose bytes bash leaves literal: every byte is an admissible name byte or `/`, so a hint cannot list one directory while the line the user runs names another through expansion or quoting.
 pub fn admissibleDir(dir: []const u8) bool {
     for (dir) |c| {
         if (c == '/' or admissibleByte(c)) continue;
@@ -43,13 +34,11 @@ pub fn admissibleDir(dir: []const u8) bool {
     return true;
 }
 
-/// Whether `frame` ranks ahead of `current`: a directory ahead of a file, then bytewise order.
 fn ranksAhead(frame: frames.Frame, current: frames.Frame) bool {
     if (frame.is_dir != current.is_dir) return frame.is_dir;
     return std.mem.order(u8, frame.name, current.name) == .lt;
 }
 
-/// The bounded accumulator for one directory listing: admissible names in `ranksAhead` order, within `max_entries` and `max_listing_bytes`, so a directory is never buffered whole.
 pub const Candidates = struct {
     bytes: [max_listing_bytes]u8 = undefined,
     ends: [max_entries]usize = undefined,
@@ -65,12 +54,10 @@ pub const Candidates = struct {
         return .{ .name = self.bytes[start..self.ends[i]], .is_dir = self.dirs[i] };
     }
 
-    /// Adds one name of the helper's stream: an inadmissible name, or one longer than `policy.ghost_max_bytes`, is dropped whole.
     pub fn feed(self: *Candidates, frame: frames.Frame) void {
         if (frame.name.len > policy.ghost_max_bytes) return;
         if (!admissible(frame.name)) return;
 
-        // Entries stay in rank order, so the last one is the worst the listing holds and the one a better name displaces at the cap, and a name no better than it is dropped.
         var at: usize = 0;
         while (at < self.count and !ranksAhead(frame, self.entryAt(at))) at += 1;
         const evict = self.count >= max_entries;
@@ -94,7 +81,6 @@ pub const Candidates = struct {
         self.count = count + 1;
     }
 
-    /// The best stored entry for `req`: the first in `ranksAhead` order that matches it, where `cd` takes directories only and a suffix over `policy.ghost_max_bytes` never matches.
     pub fn select(self: *const Candidates, req: line_policy.Request) ?frames.Frame {
         var i: usize = 0;
         while (i < self.count) : (i += 1) {
@@ -104,7 +90,6 @@ pub const Candidates = struct {
         return null;
     }
 
-    /// Zeroes the stored names, so no directory name outlives the prompt it was listed for.
     pub fn wipe(self: *Candidates) void {
         std.crypto.secureZero(u8, &self.bytes);
         std.crypto.secureZero(u8, std.mem.asBytes(&self.ends));
@@ -113,8 +98,6 @@ pub const Candidates = struct {
     }
 };
 
-/// The whole candidate line written into `buf`: the typed bytes before the typed word, the typed directory, the name and a `/` for a directory.
-/// Null on a frame this line may not carry, on a line that does not end with the typed word, and on a candidate and its sentinel that do not fit `buf`.
 pub fn assemble(buf: []u8, wanted: line_policy.Wanted, frame: frames.Frame) ?[:0]const u8 {
     // Re-asserted here as well as in `feed`, so a frame handed straight to this public entry point cannot put a byte string outside the allowlist on the prompt.
     if (!admissible(frame.name)) return null;

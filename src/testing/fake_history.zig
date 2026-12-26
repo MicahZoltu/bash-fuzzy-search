@@ -10,20 +10,15 @@ const fake_syms = @import("fake_syms.zig");
 const Syms = symbols.Syms;
 
 pub const RemoveMode = enum {
-    /// Records the index, shifts the later entries down, decrements `length` and returns the removed entry unfreed, as readline does.
     normal,
-    /// Removes nothing and returns null.
     returns_null,
-    /// Removes and shortens as readline does, then hands back null.
     returns_null_after_shorten,
-    /// Hands `remove_stuck_entry` back on every call without shortening the list.
     stuck,
 };
 
 pub const ListMode = enum {
     present,
     absent,
-    /// The next of two arrays filled from the current entries, so every pass sees a different address and a fresh copy of the list.
     reallocating,
 };
 
@@ -39,7 +34,6 @@ pub const Call = enum {
 pub const FakeHistory = struct {
     list: [8]?*abi.HistEntry = @splat(null),
     length: c_int = 0,
-    /// The entries `setLines` installs, kept in the instance so the list's pointers outlive one call.
     storage: [8]abi.HistEntry = undefined,
     list_mode: ListMode = .present,
     list_calls: usize = 0,
@@ -54,7 +48,6 @@ pub const FakeHistory = struct {
     removed_indices: [8]c_int = undefined,
     removed_count: usize = 0,
     freed_count: usize = 0,
-    /// The position readline's history pointer stands at: `history_set_pos` moves it and no removal touches it, as readline's own `remove_history` leaves it alone.
     offset: c_int = 0,
     set_pos_calls: usize = 0,
 
@@ -63,7 +56,6 @@ pub const FakeHistory = struct {
     path: ?[]const u8 = null,
     range_from: c_int = 0,
     range_to: c_int = 0,
-    /// The line count the fake `read_history_range` leaves in `lines_read_from_file`, as readline sets it to the non-timestamp physical lines it scanned from the file's start.
     range_lines_scanned: c_int = 0,
     truncate_lines: c_int = 0,
     truncate_calls: usize = 0,
@@ -72,18 +64,15 @@ pub const FakeHistory = struct {
     range_rc: c_int = 0,
     range_pull_line: ?[*:0]u8 = null,
     write_rc: c_int = 0,
-    /// The counters a reload or a rewrite reads and sets, held where the shell's readline holds them.
     lines_in_file: c_int = 0,
     lines_read_from_file: c_int = 0,
     lines_this_session: c_int = 0,
 
-    /// The shell variables the history, pick and hint paths read: `HISTFILE`, `HISTFILESIZE`, the `PATH` the picker is resolved on and the `HOME` a `~` path is expanded against.
     histfile: ?[*:0]const u8 = null,
     histfilesize: ?[*:0]const u8 = null,
     picker_path: ?[*:0]const u8 = null,
     home: ?[*:0]const u8 = null,
 
-    /// Resets this instance in place, because the symbol table `install` filled holds pointers into it, so a test can run a second scenario in the same function.
     pub fn reset(self: *FakeHistory) void {
         self.* = .{};
     }
@@ -98,7 +87,6 @@ pub const FakeHistory = struct {
         self.length = @intCast(lines.len);
     }
 
-    /// Installs entries the test built itself as the history list, oldest first, so a test can include an entry readline holds without a line.
     pub fn setEntries(self: *FakeHistory, entries: []const *abi.HistEntry) void {
         std.debug.assert(entries.len < self.list.len);
         self.list = @splat(null);
@@ -126,7 +114,6 @@ pub const FakeHistory = struct {
         s.history_lines_this_session = &self.lines_this_session;
     }
 
-    /// A symbol table holding this instance's history fields and nothing else, so a path that reaches a field of another fake faults there rather than reading whatever the stack held.
     pub fn syms(self: *FakeHistory) Syms {
         var s = fake_syms.zeroed();
         self.install(&s);

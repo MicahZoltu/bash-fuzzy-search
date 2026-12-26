@@ -5,7 +5,6 @@ const std = @import("std");
 const abi = @import("abi.zig");
 const ports = @import("ports.zig");
 
-/// Every symbol the plugin looks up, each named exactly as `dlsym` is asked for it; the field names are the lookup list `resolveSyms` walks.
 const Raw = struct {
     rl_redisplay_function: *anyopaque,
     rl_prep_term_function: *anyopaque,
@@ -54,7 +53,6 @@ const Raw = struct {
     rl_readline_version: *anyopaque,
 };
 
-/// The same symbols once they carry their declared types; a field named after a readline or bash variable points at that variable, so the plugin reads and writes the live value.
 pub const Syms = struct {
     redisplay_function: *abi.VoidFn,
     prep_term_function: *abi.IntFn,
@@ -103,7 +101,6 @@ pub const Syms = struct {
     readline_version: *c_int,
 };
 
-/// What a pass over `Raw` yields: the table, or the name of the first symbol the shell exports no address for, in which case no table is handed back and the load installs nothing.
 pub const Resolved = union(enum) {
     ok: Syms,
     missing: []const u8,
@@ -119,12 +116,10 @@ pub fn historyEntries(list: [*]const ?*abi.HistEntry, length: c_int) []const *ab
     return @as([*]const *abi.HistEntry, @ptrCast(list))[0..count];
 }
 
-/// Gives a resolved address the type readline declares for it; a `Raw` field holds only an address that resolved, so the cast needs no check of its own.
 fn resolved(comptime T: type, address: *anyopaque) T {
     return @ptrCast(@alignCast(address));
 }
 
-/// Resolves every symbol through the lookup port, ending the pass at the first one the shell exports no address for and naming it in the result.
 pub fn resolveSyms(dlsym: ports.Dlsym) Resolved {
     var raw: Raw = undefined;
     inline for (@typeInfo(Raw).@"struct".field_names) |name| {
@@ -180,26 +175,22 @@ pub fn resolveSyms(dlsym: ports.Dlsym) Resolved {
     } };
 }
 
-/// The buffer `missingSymbolMessage` formats into, which holds its longest line: the longest name `Raw` is asked for plus the message around it, so a missing-symbol line is never dropped for want of room.
 pub const missing_symbol_buf_bytes: usize = blk: {
     var longest: usize = 0;
     for (@typeInfo(Raw).@"struct".field_names) |name| longest = @max(longest, name.len);
     break :blk "bash_history_autocomplete: missing symbol \n".len + longest;
 };
 
-/// The one diagnostic line for a symbol the shell exports no address for, or null when `buf` cannot hold the whole line, so a buffer too short writes nothing rather than a truncated message.
 pub fn missingSymbolMessage(buf: []u8, name: []const u8) ?[]const u8 {
     return std.fmt.bufPrint(buf, "bash_history_autocomplete: missing symbol {s}\n", .{name}) catch null;
 }
 
-/// The buffer `unsupportedVersionMessage` formats the refusal line into, sized the way `missing_symbol_buf_bytes` is: the message around the widest values it can print, which are the widest `c_int` as eight hex digits and the floor's own numbers.
 pub const unsupported_version_buf_bytes: usize = blk: {
     const low: u32 = @intCast(abi.readline_version_min);
     const widest: c_int = -1;
     break :blk std.fmt.count("bash_history_autocomplete: shell readline is 0x{x:0>4}, but this plugin needs readline {d}.{d} or newer (0x{x:0>4})\n", .{ @as(u32, @bitCast(widest)), low >> 8, low & 0xff, low });
 };
 
-/// The one diagnostic line for a shell whose `rl_readline_version` is `found`, or null when `buf` cannot hold the whole line, so a buffer too short writes nothing rather than a truncated message.
 pub fn unsupportedVersionMessage(buf: []u8, found: c_int) ?[]const u8 {
     const low: u32 = @intCast(abi.readline_version_min);
     return std.fmt.bufPrint(buf, "bash_history_autocomplete: shell readline is 0x{x:0>4}, but this plugin needs readline {d}.{d} or newer (0x{x:0>4})\n", .{ @as(u32, @bitCast(found)), low >> 8, low & 0xff, low }) catch null;

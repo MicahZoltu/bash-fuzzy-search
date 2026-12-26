@@ -1,26 +1,17 @@
-//! The history hint source: the newest line readline holds that extends the typed line.
-//! Pure: the lines arrive through a `Walk` the caller supplies over its own entry list, so this module knows nothing of the mirrored bash ABI and a test walks a plain array of lines.
-
 const std = @import("std");
 const bounded_line = @import("../history/bounded_line.zig");
 const policy = @import("policy.zig");
 
-/// What the history source answers for the typed line: the line that extends it, or `none`.
 pub const Answer = union(enum) {
     none,
-    /// The whole line the typed line extends; `policy.ghostSuffix` cuts the tail a hint draws from it.
     line: [:0]const u8,
 };
 
-/// The history lines readline holds, walked newest entry first: `next` returns the next entry's line and null once the walk has ended, and an entry with no text is passed over by the walk itself, so every line it yields is one this source can read.
-/// A line keeps the entry's own sentinel, so an answer is a suffix of it and no bytes are copied.
 pub const Walk = struct {
     ctx: *anyopaque,
     next: *const fn (ctx: *anyopaque) ?[*:0]const u8,
 };
 
-/// The newest line `walk` yields that starts with `line` and is longer; an entry is read no further than `line.len + policy.ghost_max_bytes + 1` bytes, the longest suffix a hint draws plus its sentinel, and one with no sentinel inside them is passed over.
-/// The answer's line keeps the entry's own sentinel, so a caller hands a suffix of it straight back to readline without copying it.
 pub fn findHistoryGhost(line: []const u8, history: Walk) Answer {
     const limit = line.len + policy.ghost_max_bytes + 1;
     while (history.next(history.ctx)) |text| {

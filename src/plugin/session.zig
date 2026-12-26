@@ -1,6 +1,3 @@
-//! The readline lifecycle the plugin drives: the prep and deprep depth, the hook slots it holds, the hint it paints and accepts, and the buffer it is drawn into.
-//! The `callconv(.c)` entry points readline calls stay in `src/plugin.zig` and arrive here as `EntryPoints`, since a hook slot, a key binding and `rl_last_func` hold a thunk's address rather than a method's.
-
 const std = @import("std");
 const abi = @import("../bash/abi.zig");
 const symbols = @import("../bash/syms.zig");
@@ -19,7 +16,6 @@ const Syms = symbols.Syms;
 /// `size_t fwrite (const void *, size_t, size_t, FILE *)`: writing the hint through readline's own stream keeps it in the same buffered order as readline's redisplay.
 extern "c" fn fwrite(ptr: [*]const u8, size: usize, count: usize, stream: *anyopaque) usize;
 
-/// `int fflush (FILE *)`, so the hint reaches the terminal before readline waits for the next key.
 extern "c" fn fflush(stream: *anyopaque) c_int;
 
 const Query = dir_cache.Query;
@@ -35,13 +31,11 @@ pub const EntryPoints = struct {
     submit_line: abi.CommandFn,
 };
 
-/// What a widget did with its key: whether the hint went into the line, and the status of the insert that accepted it or of the fallback command that ran instead.
 const Outcome = struct {
     accepted: bool,
     status: c_int,
 };
 
-/// The binding rows over this session's entry points, which `src/plugin/bindings.zig` owns.
 fn bindings(e: EntryPoints) [key_bindings.binding_count]key_bindings.Binding {
     return key_bindings.rows(.{
         .accept_forward_char = e.accept_forward_char,
@@ -51,16 +45,13 @@ fn bindings(e: EntryPoints) [key_bindings.binding_count]key_bindings.Binding {
     });
 }
 
-/// The emacs map for the default editing mode and vi's insertion map, so a vi-mode line accepts a hint the same way.
 fn bindingMaps(s: *const Syms) [key_bindings.keymap_count]abi.Keymap {
     return .{ s.emacs_standard_keymap, s.vi_insertion_keymap };
 }
 
-/// Everything a loaded plugin holds while the shell runs.
 pub const Session = struct {
     /// The table a successful load resolved; it survives an unload, so a second load installs nothing twice.
     syms: ?Syms = null,
-    /// How many readline sessions the prep wrapper is inside, so one outermost prep installs the hooks and bindings and one outermost deprep takes them out.
     prep_depth: usize = 0,
     term_hooked: bool = false,
     original_prep: ?abi.IntFn = null,
@@ -68,20 +59,14 @@ pub const Session = struct {
     saved_redisplay: ?abi.VoidFn = null,
     saved_completion: ?abi.AttemptedCompletionFn = null,
     completion_hooked: bool = false,
-    /// The commands the plugin displaced on the keys it bound, which the outermost deprep and the unload put back.
     keys: displaced_keys.DisplacedKeys = .{},
-    /// True once a slot the plugin installed into was found holding another function, so the unload warns.
     hook_written_over: bool = false,
     ghost_painted: bool = false,
-    /// The completion command the previous Tab ran, or null when that Tab accepted a hint or no Tab has run.
     last_tab_command: ?abi.CommandFn = null,
     /// Scratch for one redisplay's escape sequence, zeroed when the hint leaves the row and when the hooks are restored, so no history text stays in the plugin's data.
     ghost_buf: [policy.ghost_seq_max_bytes]u8 = undefined,
-    /// The single directory listing slot the prompt holds, emptied at the line's start and end.
     dir: dir_cache.Cache,
-    /// The walk over the history lines a redisplay reads, filled in per decision so no entry list is copied; only a line the path source does not own asks for it.
     history_walk: history_source.HistoryWalk = .{ .entries = &.{}, .at = 0 },
-    /// The `callconv(.c)` thunks the plugin root declares, which every hook and identity check compares against.
     entry_points: EntryPoints,
 
     /// `rl_prep_term_function`: readline has just taken the terminal. The outermost prep installs the hooks and the bindings, and a nested prep only counts depth.
@@ -106,8 +91,6 @@ pub const Session = struct {
         self.ghost_painted = false;
     }
 
-    /// `rl_deprep_term_function`: readline is giving the terminal back.
-    /// The outermost deprep erases a hint still on the row while readline still owns the terminal, then puts back what the outermost prep displaced.
     pub fn deprep(self: *Session) void {
         const s = if (self.syms) |*v| v else return;
         const original = self.original_deprep orelse return;
@@ -131,7 +114,6 @@ pub const Session = struct {
         self.drawGhost(s, terminalDumb(s));
     }
 
-    /// `rl_attempted_completion_function` while the plugin owns the completion hook: the hint row comes off before the shell's completion function writes its listing.
     pub fn attemptedCompletion(self: *Session, text: [*:0]const u8, start: c_int, end: c_int) ?*anyopaque {
         const s = if (self.syms) |*v| v else return null;
         self.eraseGhost(s);
@@ -149,11 +131,9 @@ pub const Session = struct {
         return self.acceptOr(s, self.keyFallback(s, s.end_of_line), count, key, terminalDumb(s)).status;
     }
 
-    /// Tab: the completion command is the fallback, so completion keeps working on a line with no hint.
     pub fn acceptComplete(self: *Session, count: c_int, key: c_int) c_int {
         const s = if (self.syms) |*v| v else return 0;
         const fallback = self.keyFallback(s, s.complete);
-        // Readline writes the command it dispatches into `rl_last_func` on the next key, so a value an accept leaves here reaches nothing.
         if (s.last_func.* == self.entry_points.accept_complete and self.last_tab_command == fallback) s.last_func.* = fallback;
         const result = self.acceptOr(s, fallback, count, key, terminalDumb(s));
         self.last_tab_command = if (result.accepted) null else fallback;
@@ -178,7 +158,6 @@ pub const Session = struct {
         return .{ .accepted = true, .status = status };
     }
 
-    /// Erases the hint the previous redisplay painted and clears the buffer it was drawn into.
     /// A nested readline session never owns the row the hint was painted on, so it leaves the record for the outermost session.
     fn eraseGhost(self: *Session, s: *const Syms) void {
         if (!self.ghost_painted or self.prep_depth != 1) return;
@@ -193,14 +172,14 @@ pub const Session = struct {
         const line = currentLine(s) orelse return;
         if (!policy.ghostAllowed(guards(s, line, term_dumb, self.prep_depth))) return;
         self.dir.refresh();
-        switch (hint.decide(line, self.hintInputs(s, line, .launching))) {
-            .launch => |req| self.dir.start(req),
+        const now = monotonicNs();
+        switch (hint.decide(line, self.hintInputs(s, line, .{ .launching = now }))) {
+            .launch => |req| self.dir.start(req, now),
             .draw => |suffix| self.paintGhost(s, suffix),
             .none => {},
         }
     }
 
-    /// Paints the hint and records it as painted only when the write reached readline's stream, because an accept reads that record and would otherwise insert a suffix the row never showed.
     fn paintGhost(self: *Session, s: *const Syms, suffix: [:0]const u8) void {
         const room = policy.ghostRoom(screenColumns(s), s.last_c_pos.*);
         if (room == 0) return;
@@ -209,24 +188,21 @@ pub const Session = struct {
         self.ghost_painted = writeOut(s, seq);
     }
 
-    /// Zeroes the buffer the last hint was drawn into; `std.crypto.secureZero` zeroes through a `volatile` slice, so no later redisplay can optimise the clear away.
+    /// `std.crypto.secureZero` zeroes through a `volatile` slice, so a later redisplay cannot optimise the clear away.
     fn clearGhostBuf(self: *Session) void {
         std.crypto.secureZero(u8, &self.ghost_buf);
     }
 
-    /// Binds the widgets over the keys and records the commands they displaced, which `src/plugin/displaced_keys.zig` holds.
     fn installKeyBindings(self: *Session, s: *const Syms) void {
         const rows = bindings(self.entry_points);
         self.keys.install(s, bindingMaps(s), &rows);
     }
 
-    /// Puts back the commands the plugin displaced on the keys it still holds.
     fn restoreKeyBindings(self: *Session, s: *const Syms) void {
         const rows = bindings(self.entry_points);
         self.keys.restore(s, &rows);
     }
 
-    /// Restores the redisplay and completion pointers and the key bindings the outermost prep replaced, leaving the term wrappers for `restoreTermHooks`, and returns whether a slot the plugin wrote into now holds some other function.
     fn restoreSessionHooks(self: *Session, s: *Syms) bool {
         var stuck = false;
         if (self.saved_redisplay) |original| {
@@ -257,7 +233,6 @@ pub const Session = struct {
         return stuck;
     }
 
-    /// Installs the prep and deprep wrappers once.
     pub fn installTermHooks(self: *Session, s: *const Syms) void {
         if (self.term_hooked) return;
         self.original_prep = s.prep_term_function.*;
@@ -305,7 +280,6 @@ pub const Session = struct {
         };
     }
 
-    /// The path source's answer for `line`, asked of the cache.
     fn pathAnswer(self: *Session, s: *const Syms, line: []const u8, query: Query) hint.PathAnswer {
         const wanted = switch (line_policy.request(line, homeValue(s))) {
             .not_mine => return .not_mine,
@@ -315,18 +289,19 @@ pub const Session = struct {
         return switch (self.dir.answer(wanted, query)) {
             .line => |candidate| .{ .line = candidate },
             .none => .none,
-            .unlisted => if (query == .launching) .{ .launch = wanted.req } else .none,
+            .unlisted => switch (query) {
+                .launching => .{ .launch = wanted.req },
+                .read_only => .none,
+            },
             .waiting => .none,
         };
     }
 
-    /// The hint's inputs for the line as it stands: the path source answers first, and readline's history list is walked only for a line the path source does not own.
     fn hintInputs(self: *Session, s: *const Syms, line: []const u8, query: Query) hint.Inputs {
         const path = self.pathAnswer(s, line, query);
         return .{ .path = path, .history = if (path == .not_mine) history_source.openWalk(s, &self.history_walk) else null };
     }
 
-    /// The command a key runs when no hint is on the row: the one the plugin displaced for the key sequence readline executed.
     fn keyFallback(self: *const Session, s: *const Syms, default: abi.CommandFn) abi.CommandFn {
         const executing = executingKeyseq(s) orelse return default;
         const rows = bindings(self.entry_points);
@@ -334,7 +309,6 @@ pub const Session = struct {
     }
 };
 
-/// The session over the entry points and directory-cache lifecycle the caller supplies, so the plugin root and tests wire it the same way.
 pub fn wired(entry_points: EntryPoints, syms: ?Syms, lifecycle: ports.Lifecycle) Session {
     return .{
         .entry_points = entry_points,
@@ -343,12 +317,19 @@ pub fn wired(entry_points: EntryPoints, syms: ?Syms, lifecycle: ports.Lifecycle)
     };
 }
 
-/// Writes `bytes` to readline's own output stream and flushes it, so the hint reaches the terminal before readline waits for the next key, and returns whether every byte reached the stream: a null stream or a short write leaves the row as it was, which the redisplay path has no other way to learn.
+/// Writes `bytes` to readline's own output stream and flushes it before readline waits for the next key, returning false on a null stream or short write so the redisplay path learns the row was not updated.
 fn writeOut(s: *const Syms, bytes: []const u8) bool {
     if (bytes.len == 0) return true;
     const stream = s.outstream.* orelse return false;
     if (fwrite(bytes.ptr, 1, bytes.len, stream) != bytes.len) return false;
     return fflush(stream) == 0;
+}
+
+/// The monotonic reading a redisplay measures a waiting listing against; a clock that cannot be read reports 0, which only stops the give-up from ever firing.
+fn monotonicNs() u64 {
+    var ts: std.os.linux.timespec = undefined;
+    if (std.os.linux.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
 fn screenColumns(s: *const Syms) c_int {
@@ -358,19 +339,16 @@ fn screenColumns(s: *const Syms) c_int {
     return cols;
 }
 
-/// Whether the terminal is dumb, read from the shell's own `TERM` on every redisplay; an unset `TERM` counts as dumb.
 fn terminalDumb(s: *const Syms) bool {
     const term = s.get_string_value("TERM") orelse return true;
     return std.mem.eql(u8, std.mem.span(term), "dumb");
 }
 
-/// The shell's `HOME` value, or an empty slice when it is unset, so a `~` path is left unanswerable rather than guessed.
 fn homeValue(s: *const Syms) []const u8 {
     const home = s.get_string_value("HOME") orelse return "";
     return std.mem.span(home);
 }
 
-/// The text left of the point, read straight out of `rl_line_buffer`; null when readline reports a point outside the line or the line is empty.
 fn currentLine(s: *const Syms) ?[]const u8 {
     const point = s.point.*;
     const end = s.end.*;
@@ -386,7 +364,6 @@ fn executingKeyseq(s: *const Syms) ?[]const u8 {
     return bytes[0..@intCast(length)];
 }
 
-/// Copies the live readline state into the plain guard value `ghostAllowed` decides on, so a test calls it with a `Syms` alone.
 fn guards(s: *const Syms, line: []const u8, term_dumb: bool, depth: usize) policy.Guards {
     const state = s.readline_state.*;
     const point = s.point.*;
@@ -506,7 +483,6 @@ test "the guard table reads the readline state bits it is given" {
     try std.testing.expectEqual(@as(usize, 2), guards(&s, "git c", false, 2).prep_depth);
 }
 
-/// The `callconv(.c)` entry points a test session holds: each has its own address and none runs.
 const test_entry_points: EntryPoints = .{
     .prep = &testPrep,
     .deprep = &testDeprep,
@@ -644,7 +620,6 @@ test "a hint that never reached readline's stream is not recorded as painted and
     var fake: fake_helper.FakeHelper = .{};
     var session: Session = testSession(s, 1, fake.port());
 
-    // No output stream is open, as when `rl_outstream` is null, so the paint writes nothing and the row shows no hint.
     session.drawGhost(&s, false);
     try std.testing.expect(!session.ghost_painted);
 
@@ -744,7 +719,6 @@ test "a deprep that finds a hook written over clears what it saved and records t
     try std.testing.expect(session.saved_redisplay == null);
     try std.testing.expect(session.hook_written_over);
 
-    // The unload's restore then finds no slot of its own left to report, so the record is what makes it warn instead of unloading under a wrapper that still calls into the library.
     try std.testing.expect(!session.restoreTermHooks(&s));
     try std.testing.expect(session.hook_written_over);
 }
@@ -760,7 +734,6 @@ test "a key with no hint runs the command the plugin displaced over readline's d
     try std.testing.expectEqual(@as(c_int, 0), session.acceptForwardChar(1, 'C'));
     try std.testing.expectEqual(@as(usize, 0), r.fallback_calls);
 
-    // The commands readline holds before the plugin binds its widgets: Right arrow in the emacs map, End in application cursor mode and the carriage return hold `fallback`, and every other key holds `boundWidget`.
     const maps = bindingMaps(&s);
     const rows = bindings(test_entry_points);
     r.fillKeys(&maps, &rows);
@@ -826,12 +799,10 @@ test "a repeated Tab shows readline the completion command it runs as the last c
     var fake: fake_helper.FakeHelper = .{};
     var session: Session = testSession(s, 1, fake.port());
 
-    // The first Tab leaves the slot in place for readline itself to record the widget in once the widget returns.
     r.last_func_slot = &fake_readline.fallback;
     try std.testing.expectEqual(@as(c_int, 0), session.acceptComplete(1, '\t'));
     try std.testing.expectEqual(@as(?abi.CommandFn, &fake_readline.fallback), r.last_func_slot);
 
-    // A second Tab follows this widget running the same command, so the plugin puts that command back in the slot, the value readline's completion code compares against.
     r.last_func_slot = test_entry_points.accept_complete;
     try std.testing.expectEqual(@as(c_int, 0), session.acceptComplete(1, '\t'));
     try std.testing.expectEqual(@as(?abi.CommandFn, &fake_readline.menuComplete), r.last_func_slot);
@@ -868,7 +839,6 @@ test "the redisplay hook leaves the hint alone while readline runs it from a sig
     session.drawGhost(&s, false);
     try std.testing.expect(session.ghost_painted);
 
-    // Readline calls the hook from its signal handler on a resize, where only its own redisplay may run.
     @memset(&session.ghost_buf, 'a');
     r.state = abi.rl_state_sighandler;
     session.redisplay();
@@ -942,7 +912,6 @@ test "the completion hook erases the hint before it runs the shell's completion 
     try std.testing.expect(session.ghost_painted);
     try std.testing.expectEqualStrings(painted, r.drainOut(&written));
 
-    // The stream holds the painted hint and then the erase, so the erase the hook writes is what the completion call adds to it.
     session.saved_completion = &fake_readline.recordingCompletion;
     @memset(&session.ghost_buf, 'a');
     const answer = session.attemptedCompletion("ls fooba", 3, 8);
@@ -995,7 +964,7 @@ test "a cd or ls line paints no hint whatever history holds" {
     var written: [fake_readline.out_buf_bytes]u8 = undefined;
 
     h.setLines(&.{ &cd_zzz, &ls_zzz });
-    fake_helper.seedListing(&session.dir, &fake, "cd zzz", "apple/\x00");
+    fake_helper.seedListing(&session.dir, &fake, "cd zzz", "apple/\x00", monotonicNs());
     for ([_][]const u8{ "cd zzz", "ls zzz" }) |line| {
         r.setLine(line);
         r.last_c_pos = 6;
@@ -1005,7 +974,7 @@ test "a cd or ls line paints no hint whatever history holds" {
     }
 
     h.setLines(&.{ &cd_path, &ls_path });
-    fake_helper.seedInFlight(&session.dir, &fake, "cd ", &.{});
+    fake_helper.seedInFlight(&session.dir, &fake, "cd ", &.{}, monotonicNs());
     for ([_][]const u8{ "cd ", "ls " }) |line| {
         r.setLine(line);
         r.last_c_pos = 3;
@@ -1028,7 +997,7 @@ test "a cached listing answers a second prefix without starting another helper" 
     defer r.closeOutStream();
     var fake: fake_helper.FakeHelper = .{};
     var session: Session = testSession(s, 1, fake.port());
-    fake_helper.seedListing(&session.dir, &fake, "cd a", "aardvark.txt\x00apple/\x00banana/\x00");
+    fake_helper.seedListing(&session.dir, &fake, "cd a", "aardvark.txt\x00apple/\x00banana/\x00", monotonicNs());
     var written: [fake_readline.out_buf_bytes]u8 = undefined;
 
     r.setLine("cd a");
@@ -1056,7 +1025,6 @@ test "the accept path reads the cache and starts no helper" {
     var session: Session = testSession(s, 1, fake.port());
     r.setLine("cd ");
 
-    // The redisplay cannot paint a hint for a key the cache holds no listing for, so the row's painted record is set here directly.
     session.ghost_painted = true;
     const missed = session.acceptOr(&s, &fake_readline.fallback, 1, 'C', false);
     try std.testing.expect(!missed.accepted);
@@ -1064,7 +1032,7 @@ test "the accept path reads the cache and starts no helper" {
     try std.testing.expectEqual(@as(usize, 1), r.fallback_calls);
     try std.testing.expectEqual(@as(usize, 0), fake.count);
 
-    fake_helper.seedListing(&session.dir, &fake, "cd ap", "apple/\x00");
+    fake_helper.seedListing(&session.dir, &fake, "cd ap", "apple/\x00", monotonicNs());
     r.setLine("cd ap");
     session.drawGhost(&s, false);
     try std.testing.expect(session.ghost_painted);
@@ -1093,7 +1061,6 @@ test "a listing that ends completes the cache and paints the path hint" {
     h.install(&s);
     try r.openOutStream();
     defer r.closeOutStream();
-    // The cache is built over the real helper lifecycle, since the listing has to come from a real child reading the directory.
     var session: Session = testSession(s, 1, dir_spawn.lifecycle);
     r.setLine(line);
     r.last_c_pos = @intCast(line.len);
@@ -1129,7 +1096,7 @@ test "a listing that arrives after a hint was painted changes nothing the accept
     var fake: fake_helper.FakeHelper = .{};
     var session: Session = testSession(s, 1, fake.port());
 
-    fake_helper.seedInFlight(&session.dir, &fake, "cd src/a", &.{ .would_block, .{ .data = "apple/\x00" }, .end });
+    fake_helper.seedInFlight(&session.dir, &fake, "cd src/a", &.{ .would_block, .{ .data = "apple/\x00" }, .end }, monotonicNs());
     var written: [fake_readline.out_buf_bytes]u8 = undefined;
 
     r.setLine("echo he");
@@ -1137,7 +1104,6 @@ test "a listing that arrives after a hint was painted changes nothing the accept
     try std.testing.expect(session.ghost_painted);
     try std.testing.expectEqualStrings("\x1b7\x1b[2mllo world\x1b[0m\x1b8", r.drainOut(&written));
 
-    // The accept reads the cache without draining the pipe, so what goes into the line is what the row shows.
     const accepted = session.acceptOr(&s, &fake_readline.fallback, 1, 'C', false);
     try std.testing.expect(accepted.accepted);
     try std.testing.expectEqualStrings("llo world", r.inserted[0..r.inserted_len]);
@@ -1164,26 +1130,21 @@ test "a cd or ls line waiting on its listing draws nothing even when history wou
     defer r.closeOutStream();
     var fake: fake_helper.FakeHelper = .{};
     var session: Session = testSession(s, 1, fake.port());
-    fake_helper.seedInFlight(&session.dir, &fake, "cd ", &.{});
+    fake_helper.seedInFlight(&session.dir, &fake, "cd ", &.{}, monotonicNs());
     var written: [fake_readline.out_buf_bytes]u8 = undefined;
 
     const lines = [_][]const u8{ "cd ", "ls " };
-    var draws: usize = 0;
-    while (true) {
-        if (draws >= 200) return error.TestTimeout;
-        r.setLine(lines[draws % lines.len]);
+    for (0..64) |draw| {
+        r.setLine(lines[draw % lines.len]);
         r.last_c_pos = 3;
         session.drawGhost(&s, false);
         try std.testing.expect(!session.ghost_painted);
         try std.testing.expectEqual(@as(usize, 0), r.drainOut(&written).len);
-        draws += 1;
-        switch (session.dir.answer(line_request.expectWanted("cd "), .read_only)) {
-            .waiting => {},
-            .none => break,
-            else => return error.ExpectedWait,
-        }
+        try std.testing.expectEqual(dir_cache.Answer.waiting, session.dir.answer(line_request.expectWanted("cd "), .read_only));
     }
 
+    const late = Query{ .launching = monotonicNs() + 60 * std.time.ns_per_s };
+    try std.testing.expectEqual(dir_cache.Answer.none, session.dir.answer(line_request.expectWanted("cd "), late));
     session.drawGhost(&s, false);
     try std.testing.expect(!session.ghost_painted);
     try std.testing.expectEqual(@as(usize, 0), r.drainOut(&written).len);
@@ -1213,7 +1174,6 @@ test "a cd or ls line with no listing yet starts one and draws no history hint" 
     h.install(&s);
     try r.openOutStream();
     defer r.closeOutStream();
-    // The cache here is built over the real helper lifecycle, since the point of the test is the helper a real `cd ` line forks.
     var session: Session = testSession(s, 1, dir_spawn.lifecycle);
     var written: [fake_readline.out_buf_bytes]u8 = undefined;
 
@@ -1243,7 +1203,7 @@ test "a cd or ls line leaves the history list unread" {
     var session: Session = testSession(s, 1, fake.port());
     var written: [fake_readline.out_buf_bytes]u8 = undefined;
 
-    fake_helper.seedListing(&session.dir, &fake, "cd ", "apple/\x00");
+    fake_helper.seedListing(&session.dir, &fake, "cd ", "apple/\x00", monotonicNs());
     r.setLine("cd a");
     r.last_c_pos = 4;
     session.drawGhost(&s, false);
@@ -1257,4 +1217,41 @@ test "a cd or ls line leaves the history list unread" {
     session.drawGhost(&s, false);
     try std.testing.expectEqualStrings("\x1b7\x1b[2mllo world\x1b[0m\x1b8", r.drainOut(&written));
     try std.testing.expect(h.list_calls > 0);
+}
+
+test "a new prompt line forgets the last line's listing and helper" {
+    var r: fake_readline.FakeReadline = .{ .screen_cols = 80 };
+    var s = r.syms();
+    var h: fake_history.FakeHistory = .{};
+    h.install(&s);
+    try r.openOutStream();
+    defer r.closeOutStream();
+    const maps = bindingMaps(&s);
+    const rows = bindings(test_entry_points);
+    r.fillKeys(&maps, &rows);
+    var fake: fake_helper.FakeHelper = .{};
+    var session: Session = testSession(s, 0, fake.port());
+    session.installTermHooks(&s);
+    var written: [fake_readline.out_buf_bytes]u8 = undefined;
+
+    session.prep(0);
+    fake_helper.seedListing(&session.dir, &fake, "cd a", "apple/\x00", monotonicNs());
+    r.setLine("cd a");
+    r.last_c_pos = 4;
+    session.drawGhost(&s, false);
+    try std.testing.expect(session.ghost_painted);
+    try std.testing.expectEqualStrings("\x1b7\x1b[2mpple/\x1b[0m\x1b8", r.drainOut(&written));
+
+    session.eraseGhost(&s);
+    fake_helper.seedInFlight(&session.dir, &fake, "cd a", &.{.would_block}, monotonicNs());
+    try std.testing.expect(session.dir.helper != .none);
+
+    session.deprep();
+    session.prep(0);
+    try std.testing.expectEqual(@as(usize, 1), session.prep_depth);
+    try std.testing.expectEqual(ports.Helper.none, session.dir.helper);
+    try std.testing.expectEqual(@as(usize, 0), session.dir.retained_len);
+    try std.testing.expect(fake.at(1).collected);
+    try std.testing.expectEqual(dir_cache.Answer.unlisted, session.dir.answer(line_request.expectWanted("cd a"), .read_only));
+    try std.testing.expect(!session.ghost_painted);
 }

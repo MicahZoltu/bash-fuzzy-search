@@ -1,56 +1,48 @@
-//! The one directory listing a prompt holds: a single slot keyed by the directory the helper opens and at most one non-blocking helper for the life of the shell.
-//! The helper's lifecycle arrives as `ports.Lifecycle`, so the state machine is exercised in memory and only the tests here that name a real directory fork a child.
+//! One directory listing a prompt holds: a slot keyed by the directory the helper opens, and the helper building it.
 
 const std = @import("std");
 const candidates = @import("../hint/candidates.zig");
-const frames = @import("frames.zig");
+const frames = @import("../hint/frames.zig");
 const line_policy = @import("../hint/line_policy.zig");
 const ports = @import("ports.zig");
 
-/// The longest line a path candidate is assembled into.
 const candidate_bytes = 2048;
 
-/// The byte length of the key buffer, NUL included: as long as the candidate buffer, because a key that long can never be answered.
 const key_bytes = candidate_bytes;
 
-/// The bytes one read of a helper's pipe takes, small enough that a redisplay stays cheap whatever the directory holds.
 const read_bytes = 1024;
 
 /// The bytes one redisplay drains from an in-flight helper before leaving the rest for the next redisplay, so a large directory cannot stall a keystroke.
 const drain_budget_bytes = 16 * 1024;
 
-/// The redisplays a listing may go unanswered before the hint gives up on it; redisplays are counted rather than time, so no clock is read.
-const give_up_waits: usize = 32;
+/// How long a listing may go unanswered before the hint gives up on it: longer than the child's own 2 s alarm, so a slow but healthy directory still answers.
+const give_up_ns: u64 = 3 * std.time.ns_per_s;
 
-fn giveUp(waited: usize) bool {
-    return waited >= give_up_waits;
+/// How many abandoned children the cache tracks at once before it drops the oldest; bash's `SIGCHLD` handler reaps a child the cache has forgotten.
+const retained_max = 4;
+
+fn giveUp(elapsed_ns: u64) bool {
+    return elapsed_ns >= give_up_ns;
 }
 
-/// Which of the cache's two queries is asking: a launching query counts the redisplay as a wait and can give up on a listing, a read-only query only reads.
-pub const Query = enum {
-    launching,
+pub const Query = union(enum) {
+    /// A redisplay that may start a listing and gives up on one that has waited too long; `now` is this redisplay's monotonic reading.
+    launching: u64,
     read_only,
 };
 
-/// What the cache makes of a request.
 pub const Answer = union(enum) {
     line: [:0]const u8,
     waiting,
-    /// Nothing is drawn and no helper is started: no stored name fits the typed word, the key's listing failed, its directory is too long to key, or the candidate line does not fit `candidate_buf`.
     none,
     /// The cache holds no listing for this key, which is the one answer a caller may start a helper for.
     unlisted,
 };
 
-/// What the cache knows about listing the key the slot holds.
-const Listing = enum {
-    in_flight,
-    complete,
-    failed,
-};
+/// `listed` answers from the complete frames received, however early the stream ended (the child cut off mid-frame, or the redisplay giving up on the listing); `failed` answers nothing.
+const Listing = enum { in_flight, listed, failed };
 
 const Held = struct {
-    /// How many bytes of `Cache.key` the key takes, without the NUL that ends it.
     len: usize,
     state: Listing,
 };
@@ -60,29 +52,26 @@ const Slot = union(enum) {
     held: Held,
 };
 
-/// The one directory listing a prompt holds: the directory the helper opens, the names listed, the helper in flight and the waits spent on it.
 pub const Cache = struct {
-    /// The helper's lifecycle, which the composition root supplies; an in-memory fake keeps its state in the port's context.
     lifecycle: ports.Lifecycle,
     candidates: candidates.Candidates = .{},
-    /// The directory the helper opens, NUL-terminated; nothing here resolves a path.
     key: [key_bytes:0]u8 = @splat(0),
     slot: Slot = .empty,
-    /// The listing helper slot: at most one helper exists for the life of the shell, so a helper still held in the slot, including a `.reaping` one a bounded poll gave up on, blocks the next one from starting.
+    /// The helper building the slot's listing, or reaping its child once the stream has ended.
     helper: ports.Helper = .none,
-    /// How many redisplays have passed with the line waiting on the helper in flight.
-    waits: usize = 0,
-    /// The tail of a frame split across two reads, so a name is never fed in halves.
+    /// The monotonic reading the helper in flight was started at.
+    requested: u64 = 0,
+    /// Children this cache abandoned before they exited: they never delay a later helper and `refresh` reaps the ones that have gone.
+    retained: [retained_max]c_int = undefined,
+    retained_len: usize = 0,
     pending: [frames.frame_max_bytes]u8 = undefined,
     pending_len: usize = 0,
     scratch: [read_bytes]u8 = undefined,
-    /// Scratch for the candidate line of one redisplay, read before the next redisplay and zeroed when the prompt ends.
     candidate_buf: [candidate_bytes:0]u8 = undefined,
 
-    /// The answer for `wanted`'s line, read from the listing the slot holds; the candidate line aliases `candidate_buf` until the next answer or `clear`.
+    /// The candidate aliases `candidate_buf` until the next answer or `clear`.
     pub fn answer(self: *Cache, wanted: line_policy.Wanted, query: Query) Answer {
         const req = wanted.req;
-        // Silent here rather than through a fork whose every listing answer is silent too.
         if (!req.keyFits(key_bytes)) return .none;
         const held = switch (self.slot) {
             .empty => return .unlisted,
@@ -91,12 +80,20 @@ pub const Cache = struct {
         if (!req.keyIs(self.key[0..held.len])) return .unlisted;
         return switch (held.state) {
             .failed => .none,
-            .in_flight => blk: {
-                if (query == .launching) self.countWait();
-                break :blk .waiting;
-            },
-            .complete => self.listedAnswer(wanted),
+            .in_flight => self.pendingAnswer(wanted, query),
+            .listed => self.listedAnswer(wanted),
         };
+    }
+
+    fn pendingAnswer(self: *Cache, wanted: line_policy.Wanted, query: Query) Answer {
+        switch (query) {
+            .read_only => return .waiting,
+            .launching => |now| if (!giveUp(now -| self.requested)) return .waiting,
+        }
+        self.abandon();
+        self.pending_len = 0;
+        self.mark(.listed);
+        return self.listedAnswer(wanted);
     }
 
     fn listedAnswer(self: *Cache, wanted: line_policy.Wanted) Answer {
@@ -105,8 +102,9 @@ pub const Cache = struct {
         return .{ .line = candidate };
     }
 
-    /// Drains the helper in flight into the listing without blocking and settles it at end of stream; whether a torn listing can still answer depends on who reaped the child, as `reap` in `spawn.zig` states.
+    /// Takes whatever the helper has ready and settles it once the stream ends.
     pub fn refresh(self: *Cache) void {
+        self.sweepRetained();
         const reading = switch (self.helper) {
             .none => return,
             // A helper whose read end is closed has nothing left to give but its exit status, so it is settled whatever the slot holds, including a key that was given up on or wiped.
@@ -126,7 +124,6 @@ pub const Cache = struct {
                     budget -|= bytes.len;
                     self.feed(bytes);
                 },
-                // The stream ended, so the bytes are everything the child wrote; whether they are the whole listing is what the status of the child that wrote them says.
                 .end => return self.settleHelper(),
                 .would_block => return,
                 .failed => {
@@ -138,27 +135,26 @@ pub const Cache = struct {
         }
     }
 
-    /// Settles the helper and marks the key it listed complete on a zero exit and failed otherwise, which is the outcome the parent sees when it reaps the child itself; a status an interactive bash's `SIGCHLD` handler already reaped reports a zero exit, so that key completes (`reap` in `spawn.zig`).
     fn settleHelper(self: *Cache) void {
         switch (self.lifecycle.settle(self.lifecycle.ctx, self.helper)) {
             .collected => |exit| {
                 self.helper = .none;
-                self.mark(if (exit == .ok) .complete else .failed);
+                self.pending_len = 0;
+                // Both exits settle the key: a torn stream's complete frames are names the child framed and the allowlist filtered, a partial trailing frame is dropped with the ended stream, and a listing with no complete frame answers nothing.
+                self.mark(switch (exit) {
+                    .ok, .torn => .listed,
+                });
             },
             .uncollected => |helper| self.helper = helper,
         }
     }
 
-    /// Starts the helper that lists `req`'s typed directory, abandoning any helper the slot held; a directory too long to key and a helper still held after `abandon` both leave the slot empty and fork nothing, and a helper that cannot start marks the key failed.
-    pub fn start(self: *Cache, req: line_policy.Request) void {
+    /// An earlier helper whose child never exits does not stop this one: its pid is retained and reaped later.
+    pub fn start(self: *Cache, req: line_policy.Request, now: u64) void {
         self.abandon();
         self.candidates.wipe();
         self.pending_len = 0;
-        self.waits = 0;
-        if (self.helper != .none) {
-            self.slot = .empty;
-            return;
-        }
+        self.requested = now;
         const key = req.keyWrite(&self.key) orelse {
             self.slot = .empty;
             return;
@@ -171,15 +167,6 @@ pub const Cache = struct {
         self.helper = .{ .reading = pipe };
     }
 
-    /// One redisplay the line spent waiting on the helper in flight: counts it and, at `giveUp`, abandons the helper and marks the key failed.
-    fn countWait(self: *Cache) void {
-        self.waits += 1;
-        if (!giveUp(self.waits)) return;
-        self.abandon();
-        self.mark(.failed);
-    }
-
-    /// Abandons the helper the slot holds and wipes the listing, the key and the name buffers at the start and the end of a prompt, so no directory name survives the line it was listed for; a helper whose child has not exited stays in the slot as `.reaping` with its pid.
     pub fn clear(self: *Cache) void {
         self.abandon();
         self.candidates.wipe();
@@ -189,19 +176,22 @@ pub const Cache = struct {
         std.crypto.secureZero(u8, &self.candidate_buf);
         self.slot = .empty;
         self.pending_len = 0;
-        self.waits = 0;
+        self.requested = 0;
     }
 
-    /// Ends the prompt: collects the helper with a bounded poll, so a child that exited is reaped and one that did not stays in the slot as `.reaping` for a later poll, then clears the listing and its buffers.
+    /// Ends the prompt: collects the helper within the bounded poll so a child that exited is reaped and one that did not is retained for a later redisplay, then clears the listing and its buffers.
     pub fn close(self: *Cache) void {
         switch (self.helper) {
             .none => {},
-            .reading, .reaping => self.helper = self.lifecycle.collect(self.lifecycle.ctx, self.helper),
+            .reading, .reaping => {
+                const left = self.lifecycle.collect(self.lifecycle.ctx, self.helper);
+                self.helper = .none;
+                if (left) |reaping| self.retain(reaping.pid);
+            },
         }
         self.clear();
     }
 
-    /// Marks the slot the state a settle or a wait gives it, leaving a slot that is not in flight alone; `.complete` is what lets a hint answer, and it is reached for a zero exit as for a status the shell had already reaped (`reap` in `spawn.zig`).
     fn mark(self: *Cache, state: Listing) void {
         switch (self.slot) {
             .empty => {},
@@ -211,7 +201,6 @@ pub const Cache = struct {
         }
     }
 
-    /// Appends `bytes` to the pending tail and feeds every complete frame it holds to the listing, leaving a trailing fragment for the next read.
     /// A fragment that fills the whole buffer is no frame the child can write, so it is dropped rather than allowed to grow.
     fn feed(self: *Cache, bytes: []const u8) void {
         var off: usize = 0;
@@ -234,13 +223,38 @@ pub const Cache = struct {
         }
     }
 
-    /// Abandons the helper the slot holds through the port and keeps the helper the port hands back, which is `.none` once the child is collected and `.reaping` with its pid while it is not.
     fn abandon(self: *Cache) void {
         switch (self.helper) {
             .none => return,
             .reading, .reaping => {},
         }
-        self.helper = self.lifecycle.abandon(self.lifecycle.ctx, self.helper);
+        const left = self.lifecycle.abandon(self.lifecycle.ctx, self.helper);
+        self.helper = .none;
+        if (left) |reaping| self.retain(reaping.pid);
+    }
+
+    fn retain(self: *Cache, pid: c_int) void {
+        if (self.retained_len == self.retained.len) {
+            std.mem.copyForwards(c_int, self.retained[0 .. self.retained.len - 1], self.retained[1..self.retained.len]);
+            self.retained_len -= 1;
+        }
+        self.retained[self.retained_len] = pid;
+        self.retained_len += 1;
+    }
+
+    /// Reaps the retained children that have exited, without blocking and without signalling; one bash has already reaped reports ECHILD and is dropped here too.
+    fn sweepRetained(self: *Cache) void {
+        var i: usize = 0;
+        while (i < self.retained_len) {
+            switch (self.lifecycle.settle(self.lifecycle.ctx, .{ .reaping = .{ .pid = self.retained[i] } })) {
+                .collected => {
+                    const tail = self.retained_len - i - 1;
+                    std.mem.copyForwards(c_int, self.retained[i..][0..tail], self.retained[i + 1 ..][0..tail]);
+                    self.retained_len -= 1;
+                },
+                .uncollected => i += 1,
+            }
+        }
     }
 };
 
@@ -250,22 +264,24 @@ const fixture = @import("../testing/real_child.zig");
 const picker_child = @import("../testing/picker_child.zig");
 const dir_spawn = @import("spawn.zig");
 
+const launching = Query{ .launching = 0 };
+
 test "a complete listing answers every prefix of its key without a second helper" {
     var fake: fake_helper.FakeHelper = .{};
     var cache: Cache = .{ .lifecycle = fake.port() };
-    fake_helper.seedListing(&cache, &fake, "cd a", "aardvark.txt\x00apple/\x00banana/\x00");
+    fake_helper.seedListing(&cache, &fake, "cd a", "aardvark.txt\x00apple/\x00banana/\x00", 0);
 
-    const first = cache.answer(line_request.expectWanted("cd a"), .launching);
+    const first = cache.answer(line_request.expectWanted("cd a"), launching);
     try std.testing.expectEqualStrings("cd apple/", first.line);
-    const second = cache.answer(line_request.expectWanted("cd ap"), .launching);
+    const second = cache.answer(line_request.expectWanted("cd ap"), launching);
     try std.testing.expectEqualStrings("cd apple/", second.line);
     try std.testing.expectEqual(@as(usize, 1), fake.count);
     try std.testing.expectEqualStrings(".", fake.at(0).path);
     try std.testing.expect(fake.at(0).settled);
 
-    try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted("cd zzz"), .launching));
-    try std.testing.expectEqual(Answer.unlisted, cache.answer(line_request.expectWanted("cd src/ma"), .launching));
-    try std.testing.expectEqualStrings("ls apple/", cache.answer(line_request.expectWanted("ls a"), .launching).line);
+    try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted("cd zzz"), launching));
+    try std.testing.expectEqual(Answer.unlisted, cache.answer(line_request.expectWanted("cd src/ma"), launching));
+    try std.testing.expectEqualStrings("ls apple/", cache.answer(line_request.expectWanted("ls a"), launching).line);
 }
 
 test "a key the buffer cannot hold answers nothing and starts no helper" {
@@ -274,11 +290,11 @@ test "a key the buffer cannot hold answers nothing and starts no helper" {
     var long_dir: [key_bytes]u8 = @splat('a');
     const req = line_policy.Request{ .kind = .ls, .typed_dir = &long_dir, .typed_name = "", .read_prefix = "", .read_dir = &long_dir };
 
-    try std.testing.expectEqual(Answer.none, cache.answer(.{ .line = "ls ", .req = req }, .launching));
-    cache.start(req);
+    try std.testing.expectEqual(Answer.none, cache.answer(.{ .line = "ls ", .req = req }, launching));
+    cache.start(req, 0);
     try std.testing.expectEqual(@as(usize, 0), fake.count);
-    try std.testing.expectEqual(Answer.none, cache.answer(.{ .line = "ls ", .req = req }, .launching));
-    try std.testing.expectEqual(Answer.unlisted, cache.answer(line_request.expectWanted("ls "), .launching));
+    try std.testing.expectEqual(Answer.none, cache.answer(.{ .line = "ls ", .req = req }, launching));
+    try std.testing.expectEqual(Answer.unlisted, cache.answer(line_request.expectWanted("ls "), launching));
 }
 
 test "a directory too long to assemble into a candidate starts no helper" {
@@ -292,9 +308,9 @@ test "a directory too long to assemble into a candidate starts no helper" {
     const wanted = line_policy.Wanted{ .line = &line_buf, .req = .{ .kind = .ls, .typed_dir = typed_dir, .typed_name = "", .read_prefix = "", .read_dir = typed_dir } };
 
     try std.testing.expect(candidates.assemble(&cache.candidate_buf, wanted, .{ .name = "x", .is_dir = false }) == null);
-    cache.start(wanted.req);
+    cache.start(wanted.req, 0);
     try std.testing.expectEqual(@as(usize, 0), fake.count);
-    try std.testing.expectEqual(Answer.none, cache.answer(wanted, .launching));
+    try std.testing.expectEqual(Answer.none, cache.answer(wanted, launching));
 }
 
 test "the helper's stream is drained without blocking and the helper collected at its end" {
@@ -311,7 +327,7 @@ test "the helper's stream is drained without blocking and the helper collected a
     const typed = try std.fmt.bufPrint(&typed_buf, "ls {s}/a", .{path});
 
     var cache: Cache = .{ .lifecycle = dir_spawn.lifecycle };
-    cache.start(line_request.request(line));
+    cache.start(line_request.request(line), 0);
     try std.testing.expect(cache.helper != .none);
 
     var polls: usize = 0;
@@ -319,7 +335,7 @@ test "the helper's stream is drained without blocking and the helper collected a
         if (polls >= 2000) return error.TestTimeout;
         polls += 1;
         cache.refresh();
-        switch (cache.answer(line_request.expectWanted(typed), .launching)) {
+        switch (cache.answer(line_request.expectWanted(typed), launching)) {
             .line => |candidate| {
                 try std.testing.expectEqualStrings(try std.fmt.bufPrint(typed_buf[0..], "ls {s}/apple/", .{path}), candidate);
                 break;
@@ -332,14 +348,28 @@ test "the helper's stream is drained without blocking and the helper collected a
     cache.clear();
 }
 
-test "a listing the fake helper reports torn fails the key rather than completing it" {
+test "a torn stream answers from the complete frames it received and drops the partial trailing one" {
     var fake: fake_helper.FakeHelper = .{};
     var cache: Cache = .{ .lifecycle = fake.port() };
     fake.exit = .torn;
-    fake_helper.seedListing(&cache, &fake, "cd ", "apple/\x00");
+    fake_helper.seedListing(&cache, &fake, "cd ", "aardvark.txt\x00apple/\x00ban", 0);
 
-    try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted("cd a"), .launching));
-    try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted("cd ap"), .launching));
+    try std.testing.expectEqualStrings("cd apple/", cache.answer(line_request.expectWanted("cd ap"), launching).line);
+    try std.testing.expectEqualStrings("ls aardvark.txt", cache.answer(line_request.expectWanted("ls aa"), launching).line);
+    try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted("cd ban"), launching));
+    try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted("ls b"), launching));
+    try std.testing.expectEqual(@as(usize, 1), fake.count);
+    try std.testing.expect(fake.at(0).settled);
+}
+
+test "a torn stream with no complete frame answers nothing" {
+    var fake: fake_helper.FakeHelper = .{};
+    var cache: Cache = .{ .lifecycle = fake.port() };
+    fake.exit = .torn;
+    fake_helper.seedListing(&cache, &fake, "cd ", "apple", 0);
+
+    try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted("cd a"), launching));
+    try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted("cd "), launching));
     try std.testing.expectEqual(@as(usize, 1), fake.count);
     try std.testing.expect(fake.at(0).settled);
 }
@@ -348,7 +378,7 @@ test "a listing whose child is not collected yet stays in flight until its end i
     var fake: fake_helper.FakeHelper = .{};
     var cache: Cache = .{ .lifecycle = fake.port() };
     fake.alive_collects = 1;
-    fake_helper.seedInFlight(&cache, &fake, "cd ", &.{ .{ .data = "apple/\x00" }, .end });
+    fake_helper.seedInFlight(&cache, &fake, "cd ", &.{ .{ .data = "apple/\x00" }, .end }, 0);
 
     cache.refresh();
     try std.testing.expectEqual(Answer.waiting, cache.answer(line_request.expectWanted("cd a"), .read_only));
@@ -356,15 +386,15 @@ test "a listing whose child is not collected yet stays in flight until its end i
 
     cache.refresh();
     try std.testing.expectEqual(ports.Helper.none, cache.helper);
-    try std.testing.expectEqualStrings("cd apple/", cache.answer(line_request.expectWanted("cd a"), .launching).line);
+    try std.testing.expectEqualStrings("cd apple/", cache.answer(line_request.expectWanted("cd a"), launching).line);
     cache.clear();
 }
 
-test "a directory the helper cannot open fails the key when its parent reaps the child itself" {
+test "a directory the helper cannot open answers nothing when its parent reaps the child itself" {
     const line = "cd /nonexistent/directory/for/the/listing/helper/";
 
     var cache: Cache = .{ .lifecycle = dir_spawn.lifecycle };
-    cache.start(line_request.request(line));
+    cache.start(line_request.request(line), 0);
     var polls: usize = 0;
     while (cache.helper != .none) {
         if (polls >= 4000) return error.TestTimeout;
@@ -377,30 +407,47 @@ test "a directory the helper cannot open fails the key when its parent reaps the
         .empty => return error.ExpectedKey,
         .held => |held| held,
     };
-    try std.testing.expectEqual(Listing.failed, held.state);
-    try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted(line), .launching));
+    try std.testing.expectEqual(Listing.listed, held.state);
+    try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted(line), launching));
     try fixture.expectNoChildren();
 }
 
-test "a listing that waits too many redisplays is abandoned and its key not tried again" {
+test "the give-up deadline is elapsed time from the request, not a count of redisplays" {
+    try std.testing.expect(!giveUp(0));
+    try std.testing.expect(!giveUp(give_up_ns - 1));
+    try std.testing.expect(giveUp(give_up_ns));
+    try std.testing.expect(giveUp(give_up_ns * 4));
+
     var fake: fake_helper.FakeHelper = .{};
     var cache: Cache = .{ .lifecycle = fake.port() };
-    fake_helper.seedInFlight(&cache, &fake, "cd ", &.{.would_block});
-
+    const started: u64 = 7 * std.time.ns_per_s;
+    fake_helper.seedInFlight(&cache, &fake, "cd ", &.{.would_block}, started);
     cache.refresh();
-    try std.testing.expectEqual(ports.Helper{ .reading = .{ .pid = fake.at(0).pid, .fd = fake.at(0).fd } }, cache.helper);
-    var waits: usize = 0;
-    while (!giveUp(waits)) : (waits += 1) {
+
+    for (0..200) |i| {
+        const now = started + i * std.time.ns_per_ms;
+        try std.testing.expectEqual(Answer.waiting, cache.answer(line_request.expectWanted("cd "), .{ .launching = now }));
         try std.testing.expectEqual(ports.Helper{ .reading = .{ .pid = fake.at(0).pid, .fd = fake.at(0).fd } }, cache.helper);
-        try std.testing.expectEqual(Answer.waiting, cache.answer(line_request.expectWanted("cd "), .read_only));
-        try std.testing.expectEqual(Answer.waiting, cache.answer(line_request.expectWanted("cd "), .launching));
+        try std.testing.expect(!fake.at(0).abandoned);
     }
 
+    const late = Query{ .launching = started + give_up_ns };
+    try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted("cd "), late));
     try std.testing.expect(fake.at(0).abandoned);
-    try std.testing.expectEqual(ports.Helper.none, cache.helper);
-    try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted("cd "), .launching));
+    try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted("cd "), late));
+}
+
+test "a listing the redisplay gives up on answers from the frames it received" {
+    var fake: fake_helper.FakeHelper = .{};
+    var cache: Cache = .{ .lifecycle = fake.port() };
+    fake_helper.seedInFlight(&cache, &fake, "cd ", &.{ .{ .data = "apple/\x00plan" }, .would_block }, 0);
     cache.refresh();
-    try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted("cd "), .launching));
+
+    try std.testing.expectEqual(Answer.waiting, cache.answer(line_request.expectWanted("cd a"), .{ .launching = give_up_ns - 1 }));
+    try std.testing.expectEqualStrings("cd apple/", cache.answer(line_request.expectWanted("cd a"), .{ .launching = give_up_ns }).line);
+    try std.testing.expect(fake.at(0).abandoned);
+    try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted("cd pl"), .{ .launching = give_up_ns }));
+    try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted("cd pl"), launching));
 }
 
 test "a transition on a slot that is not in flight changes nothing" {
@@ -408,20 +455,20 @@ test "a transition on a slot that is not in flight changes nothing" {
     var cache: Cache = .{ .lifecycle = fake.port() };
 
     cache.mark(.failed);
-    try std.testing.expectEqual(Answer.unlisted, cache.answer(line_request.expectWanted("cd "), .launching));
+    try std.testing.expectEqual(Answer.unlisted, cache.answer(line_request.expectWanted("cd "), launching));
 
-    fake_helper.seedListing(&cache, &fake, "cd a", "apple/\x00");
-    for (0..give_up_waits + 4) |_| {
-        try std.testing.expectEqualStrings("cd apple/", cache.answer(line_request.expectWanted("cd a"), .launching).line);
+    fake_helper.seedListing(&cache, &fake, "cd a", "apple/\x00", 0);
+    for (0..8) |ms| {
+        try std.testing.expectEqualStrings("cd apple/", cache.answer(line_request.expectWanted("cd a"), .{ .launching = ms * std.time.ns_per_ms }).line);
     }
 }
 
 test "a request for another directory abandons the helper in flight and starts one for its key" {
     var fake: fake_helper.FakeHelper = .{};
     var cache: Cache = .{ .lifecycle = fake.port() };
-    fake_helper.seedInFlight(&cache, &fake, "cd apple/", &.{.would_block});
+    fake_helper.seedInFlight(&cache, &fake, "cd apple/", &.{.would_block}, 0);
 
-    cache.start(line_request.request("cd beta/"));
+    cache.start(line_request.request("cd beta/"), 0);
     try std.testing.expect(fake.at(0).abandoned);
     try std.testing.expectEqual(@as(usize, 2), fake.count);
     try std.testing.expectEqualStrings("beta/", fake.at(1).path);
@@ -430,67 +477,90 @@ test "a request for another directory abandons the helper in flight and starts o
 
     cache.clear();
     try std.testing.expect(fake.at(1).abandoned);
-    try std.testing.expectEqual(Answer.unlisted, cache.answer(line_request.expectWanted("cd beta/ap"), .launching));
+    try std.testing.expectEqual(Answer.unlisted, cache.answer(line_request.expectWanted("cd beta/ap"), launching));
 }
 
 test "a read that fails leaves the key failed rather than a listing completed on a partial stream" {
     var fake: fake_helper.FakeHelper = .{};
     var cache: Cache = .{ .lifecycle = fake.port() };
-    fake_helper.seedInFlight(&cache, &fake, "cd ", &.{ .{ .data = "apple/\x00" }, .failed });
+    fake_helper.seedInFlight(&cache, &fake, "cd ", &.{ .{ .data = "apple/\x00" }, .failed }, 0);
 
     cache.refresh();
     try std.testing.expect(fake.at(0).abandoned);
-    try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted("cd "), .launching));
+    try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted("cd "), launching));
 }
 
-test "a bounded poll that gave up keeps the pid, blocks a second helper, and is collected by a later poll" {
+test "an abandoned child that has not exited is retained and does not block the next helper" {
     var fake: fake_helper.FakeHelper = .{};
     var cache: Cache = .{ .lifecycle = fake.port() };
-    fake_helper.seedInFlight(&cache, &fake, "cd ", &.{.would_block});
-    fake.alive_collects = 2;
+    fake_helper.seedInFlight(&cache, &fake, "cd apple/", &.{.would_block}, 0);
+    fake.alive_collects = 1;
 
     cache.clear();
     try std.testing.expect(fake.at(0).abandoned);
-    try std.testing.expectEqual(ports.Helper{ .reaping = .{ .pid = fake.at(0).pid } }, cache.helper);
+    try std.testing.expectEqual(@as(usize, 1), cache.retained_len);
+    try std.testing.expectEqual(fake.at(0).pid, cache.retained[0]);
 
-    cache.start(line_request.request("cd beta/"));
-    try std.testing.expectEqual(@as(usize, 1), fake.count);
-    try std.testing.expectEqual(ports.Helper{ .reaping = .{ .pid = fake.at(0).pid } }, cache.helper);
-    try std.testing.expectEqual(Answer.unlisted, cache.answer(line_request.expectWanted("cd beta/ap"), .launching));
-
-    // The child exits at last, so the next redisplay's non-blocking settle collects it and the slot forks again.
-    cache.refresh();
-    try std.testing.expectEqual(ports.Helper.none, cache.helper);
-    try std.testing.expect(fake.at(0).settled);
-    cache.start(line_request.request("cd beta/"));
+    cache.start(line_request.request("cd beta/"), 0);
     try std.testing.expectEqual(@as(usize, 2), fake.count);
+    try std.testing.expectEqualStrings("beta/", fake.at(1).path);
+    try std.testing.expectEqual(ports.Helper{ .reading = .{ .pid = fake.at(1).pid, .fd = fake.at(1).fd } }, cache.helper);
+    try std.testing.expectEqual(Answer.waiting, cache.answer(line_request.expectWanted("cd beta/ap"), .read_only));
+
+    cache.refresh();
+    try std.testing.expectEqual(@as(usize, 0), cache.retained_len);
+    try std.testing.expect(fake.at(0).settled);
+    cache.clear();
+}
+
+test "the retained pids stay bounded and the oldest is dropped" {
+    var fake: fake_helper.FakeHelper = .{};
+    var cache: Cache = .{ .lifecycle = fake.port() };
+    fake.alive_collects = 100;
+
+    for (0..retained_max + 2) |_| {
+        fake_helper.seedInFlight(&cache, &fake, "cd x/", &.{.would_block}, 0);
+    }
+
+    try std.testing.expectEqual(retained_max + 2, fake.count);
+    try std.testing.expectEqual(@as(usize, retained_max), cache.retained_len);
+    for (0..retained_max) |i| {
+        try std.testing.expectEqual(fake.at(i + 1).pid, cache.retained[i]);
+    }
+    try std.testing.expectEqual(Answer.waiting, cache.answer(line_request.expectWanted("cd x/a"), .read_only));
+    cache.clear();
 }
 
 test "the prompt's end collects a helper whose child exits within the bounded poll" {
     var fake: fake_helper.FakeHelper = .{};
     var cache: Cache = .{ .lifecycle = fake.port() };
-    fake_helper.seedInFlight(&cache, &fake, "cd ", &.{.would_block});
+    fake_helper.seedInFlight(&cache, &fake, "cd ", &.{.would_block}, 0);
 
     cache.close();
     try std.testing.expectEqual(ports.Helper.none, cache.helper);
     try std.testing.expect(fake.at(0).collected);
+    try std.testing.expectEqual(@as(usize, 0), cache.retained_len);
 }
 
 test "the prompt's end keeps a helper whose child has not exited for a later poll" {
     var fake: fake_helper.FakeHelper = .{};
     var cache: Cache = .{ .lifecycle = fake.port() };
-    fake_helper.seedInFlight(&cache, &fake, "cd ", &.{.would_block});
+    fake_helper.seedInFlight(&cache, &fake, "cd ", &.{.would_block}, 0);
     fake.collect_gives_up = true;
     fake.alive_collects = 1;
 
     cache.close();
-    try std.testing.expectEqual(ports.Helper{ .reaping = .{ .pid = fake.at(0).pid } }, cache.helper);
+    try std.testing.expectEqual(ports.Helper.none, cache.helper);
     try std.testing.expect(!fake.at(0).collected);
+    try std.testing.expectEqual(@as(usize, 1), cache.retained_len);
+    try std.testing.expectEqual(fake.at(0).pid, cache.retained[0]);
 
     cache.refresh();
-    try std.testing.expectEqual(ports.Helper.none, cache.helper);
+    try std.testing.expectEqual(@as(usize, 1), cache.retained_len);
+    cache.refresh();
+    try std.testing.expectEqual(@as(usize, 0), cache.retained_len);
     try std.testing.expect(fake.at(0).settled);
-    cache.start(line_request.request("cd beta/"));
+    cache.start(line_request.request("cd beta/"), 0);
     try std.testing.expectEqual(@as(usize, 2), fake.count);
 }
 
@@ -509,7 +579,7 @@ test "an abandoned real helper is collected before the prompt ends" {
     const line = try std.fmt.bufPrint(&line_buf, "cd {s}/", .{path});
 
     var cache: Cache = .{ .lifecycle = dir_spawn.lifecycle };
-    cache.start(line_request.request(line));
+    cache.start(line_request.request(line), 0);
     const started = switch (cache.helper) {
         .reading => |pipe| pipe,
         else => return error.ExpectedListing,
@@ -517,6 +587,7 @@ test "an abandoned real helper is collected before the prompt ends" {
     try std.testing.expect(started.pid > 0);
     cache.clear();
     try std.testing.expectEqual(ports.Helper.none, cache.helper);
+    try std.testing.expectEqual(@as(usize, 0), cache.retained_len);
     try std.testing.expect(picker_child.collected(started.pid));
     try fixture.expectNoChildren();
 }
@@ -532,7 +603,7 @@ test "the teardown of a real helper leaves no child behind" {
     const line = try std.fmt.bufPrint(&line_buf, "cd {s}/", .{path});
 
     var cache: Cache = .{ .lifecycle = dir_spawn.lifecycle };
-    cache.start(line_request.request(line));
+    cache.start(line_request.request(line), 0);
     const started = switch (cache.helper) {
         .reading => |pipe| pipe,
         else => return error.ExpectedListing,
@@ -540,6 +611,7 @@ test "the teardown of a real helper leaves no child behind" {
     try std.testing.expect(started.pid > 0);
     cache.close();
     try std.testing.expectEqual(ports.Helper.none, cache.helper);
+    try std.testing.expectEqual(@as(usize, 0), cache.retained_len);
     try std.testing.expect(picker_child.collected(started.pid));
     try fixture.expectNoChildren();
 }
@@ -547,7 +619,7 @@ test "the teardown of a real helper leaves no child behind" {
 test "an empty drain answer ends the redisplay instead of spinning" {
     var fake: fake_helper.FakeHelper = .{};
     var cache: Cache = .{ .lifecycle = fake.port() };
-    fake_helper.seedInFlight(&cache, &fake, "cd ", &.{ .{ .data = "" }, .end });
+    fake_helper.seedInFlight(&cache, &fake, "cd ", &.{ .{ .data = "" }, .end }, 0);
 
     cache.refresh();
     try std.testing.expectEqual(ports.Helper{ .reading = .{ .pid = fake.at(0).pid, .fd = fake.at(0).fd } }, cache.helper);
@@ -557,6 +629,6 @@ test "an empty drain answer ends the redisplay instead of spinning" {
     cache.refresh();
     try std.testing.expectEqual(ports.Helper.none, cache.helper);
     try std.testing.expect(fake.at(0).settled);
-    try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted("cd a"), .launching));
+    try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted("cd a"), launching));
     cache.clear();
 }

@@ -4,7 +4,7 @@ A small Ctrl-R history search for bash that replaces bash's built-in Ctrl-R. Typ
 
 Ability to delete history items from Ctrl-R search.
 
-A small bash plugin for inline auto-complete from history.
+A small bash plugin for inline auto-complete from history, plus `cd` and `ls` directory hints.
 
 ## Build and Install
 
@@ -17,6 +17,17 @@ sudo cp zig-out/lib/libbash_history_autocomplete.so /usr/local/lib/libbash_histo
 ```
 
 `zig build test` runs the unit tests. Add `-Doptimize=ReleaseFast` to `zig build` for an optimized build.
+
+## Module Map
+
+- `src/bash/`: the readline, history and bash symbols the plugin resolves at load, and the C function types it calls them through.
+- `src/dir/`: the background directory listing behind `cd ` and `ls ` hints: the forked child, its pipe and the one-listing cache.
+- `src/hint/`: the inline hint: which lines the plugin owns, which name it offers, and the dim suffix it draws.
+- `src/history/`: the history list and history file: deleting a command, reloading and persisting, and the line accounting in the two units readline disagrees on.
+- `src/picker/`: the Ctrl-R picker: its keys, layout, matching and terminal handling.
+- `src/plugin/`: the bash plugin: readline hooks, key bindings, the hint session and the hand-off to the picker.
+- `src/proc/`: the picker child: locating the executable, its environment, its fork and the reply it returns.
+- `src/testing/`: the in-memory fakes and real-child fixtures the tests run against.
 
 ## Replace bash's Ctrl-R
 
@@ -68,8 +79,10 @@ With no matches, Enter and Delete close bash-fuzzy-history-search the way Esc do
 
 ## Hint Plugin in Bash
 
-The plugin draws the rest of a past command that starts with what you typed, in dim text after the cursor. A `cd ` or `ls ` line instead completes the last word from the directory you are typing in, read in the background so a slow directory only delays the hint, and nothing is suggested from history for those lines.
+The plugin draws the rest of a past command that starts with what you typed, in dim text after the cursor. A `cd ` or `ls ` line instead completes the last word from the directory you are typing in, read in the background so a slow directory only delays the hint; those lines never fall back to history. A directory suggestion ends with `/`, and for `ls ` directories rank ahead of files.
 
-A name is offered only when it can go on the prompt as it stands, so nothing the plugin suggests ever needs quoting; in a very large directory a matching name can be missing from the hint.
+A hint understands `~`, `./` and `../`, and skips earlier short options such as `-l`, `-la` and `-l -a`; a long option or any other form produces no hint.
 
-Right, End, and Tab accept the hint; Enter clears any hint on screen and submits the line as typed, without accepting it. With no hint on screen, Right, End, and Tab run the command they had before, so Tab still completes file names if there is no autocomplete match present.
+A name is offered only when it can go on the prompt as it stands, so nothing the plugin suggests ever needs quoting. In a very large directory a matching name can be missing from the hint, and on a filesystem that reports `DT_UNKNOWN` for every entry no directory is offered at all.
+
+Right, End, and Tab accept the hint; Enter clears any hint on screen and submits the line as typed, without accepting it. With no hint on screen, Right, End, and Tab run the command they had before, so Tab still completes file names when the plugin has nothing to accept.

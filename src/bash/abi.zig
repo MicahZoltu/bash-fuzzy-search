@@ -13,7 +13,6 @@ pub const WordDesc = extern struct {
     flags: c_int,
 };
 
-/// One node of the argument chain bash hands a builtin; `word` is optional for the same reason `WordDesc.word` is.
 pub const WordList = extern struct {
     next: ?*WordList,
     word: ?*WordDesc,
@@ -29,21 +28,18 @@ pub const Builtin = extern struct {
     handle: ?*anyopaque,
 };
 
-/// `HIST_ENTRY` from `readline/history.h`; `line` and `timestamp` are null in an entry the shell stored without one.
 pub const HistEntry = extern struct {
     line: ?[*:0]u8,
     timestamp: ?[*:0]u8,
     data: ?*anyopaque,
 };
 
-/// `RTLD_DEFAULT` as glibc defines it: the null handle makes `dlsym` search the symbols the shell and its dependencies already have.
 pub const rtld_default: ?*anyopaque = null;
 
 pub const VoidFn = *const fn () callconv(.c) void;
 
 pub const IntFn = *const fn (c_int) callconv(.c) void;
 
-/// `rl_command_func_t`, the shape of every readline widget the plugin binds or calls.
 pub const CommandFn = *const fn (c_int, c_int) callconv(.c) c_int;
 
 /// A readline keymap: the address is all the plugin keeps, since it only compares one with another and hands one back to readline.
@@ -54,48 +50,40 @@ pub const ScreenSizeFn = *const fn (*c_int, *c_int) callconv(.c) void;
 
 pub const HistoryListFn = *const fn () callconv(.c) ?[*]?*HistEntry;
 
-/// `remove_history (int which)`: removes one entry by index, shifts the later ones down, decrements `history_length` and hands the removed entry back unfreed.
+/// `remove_history (int which)`: hands the removed entry back unfreed.
 pub const RemoveHistoryFn = *const fn (c_int) callconv(.c) ?*HistEntry;
 
-/// `histdata_t free_history_entry (HIST_ENTRY *)`: frees an entry `remove_history` handed back, as bash's own `history -d` does with the entry it removes.
+/// `histdata_t free_history_entry (HIST_ENTRY *)`: frees the entry `remove_history` handed back.
 pub const FreeHistoryEntryFn = *const fn (*HistEntry) callconv(.c) ?*anyopaque;
 
 pub const WhereHistoryFn = *const fn () callconv(.c) c_int;
 
-/// `int history_set_pos (int pos)`: moves readline's position in the history list, and returns 0 without moving it when the position lies outside the list.
 pub const HistorySetPosFn = *const fn (c_int) callconv(.c) c_int;
 
 pub const ClearHistoryFn = *const fn () callconv(.c) void;
 
 pub const ReadHistoryFn = *const fn ([*:0]const u8) callconv(.c) c_int;
 
-/// `int read_history_range (const char *filename, int from, int to)`: reads the history file from line `from` through line `to`, where `-1` means the end of the file, returning non-zero on a read error.
 pub const ReadHistoryRangeFn = *const fn ([*:0]const u8, c_int, c_int) callconv(.c) c_int;
 
 pub const UsingHistoryFn = *const fn () callconv(.c) void;
 
 pub const WriteHistoryFn = *const fn ([*:0]const u8) callconv(.c) c_int;
 
-/// `int history_truncate_file (const char *filename, int nlines)`: keeps the last `nlines` lines of `filename`, returning non-zero on an error.
 pub const HistoryTruncateFileFn = *const fn ([*:0]const u8, c_int) callconv(.c) c_int;
 
 pub const GetStringValueFn = *const fn ([*:0]const u8) callconv(.c) ?[*:0]const u8;
 
-/// `SHELL_VAR *bind_variable (const char *name, char *value, int flags)`: binds shell variable `name` to a copy of `value`, returning the variable, or null when the binding fails.
 pub const BindVariableFn = *const fn ([*:0]const u8, [*:0]u8, c_int) callconv(.c) ?*anyopaque;
 
-/// `int rl_bind_keyseq_in_map (const char *keyseq, rl_command_func_t *function, Keymap map)`: binds a command over a key sequence in one map, returning non-zero on a key sequence readline cannot bind.
 pub const BindKeyseqFn = *const fn ([*:0]const u8, CommandFn, Keymap) callconv(.c) c_int;
 
-/// `rl_function_of_keyseq (const char *keyseq, Keymap map, int *type)`: the command a key sequence runs, and through `type` whether the entry holds a command at all.
 pub const FunctionOfKeyseqFn = *const fn ([*:0]const u8, Keymap, ?*c_int) callconv(.c) ?CommandFn;
 
 pub const InsertTextFn = *const fn ([*:0]const u8) callconv(.c) c_int;
 
-/// `char **(*)(const char *, int, int)`, the shape `rl_attempted_completion_function` declares; the match array it returns is forwarded to readline untouched, so only the pointer itself matters here.
 pub const AttemptedCompletionFn = *const fn ([*:0]const u8, c_int, c_int) callconv(.c) ?*anyopaque;
 
-/// The oldest readline this plugin mirrors, as `rl_readline_version` reports it, where 8.2 is `0x0802`; a load refuses anything below it, and the gate covers readline alone, so the bash-side layouts are assumed independently.
 pub const readline_version_min: c_int = 0x0802;
 
 /// `RL_STATE_*` bits from the `RL_STATE_*` block of readline 8.2's `readline.h`, for the states in which the cursor is not at the end of the visible line.

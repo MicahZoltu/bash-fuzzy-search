@@ -2,17 +2,14 @@
 //! It runs in a child forked from inside readline, so it allocates nothing, touches no readline state and ends only through `_exit`.
 
 const std = @import("std");
-const frames = @import("frames.zig");
+const frames = @import("../hint/frames.zig");
 
-/// The bytes one `getdents64` call fills; a page holds many records and keeps the child's stack small.
 const scratch_bytes = 4096;
 
-/// The seconds the child may run before its alarm kills it, so a directory slow to read cannot keep the helper alive.
 const alarm_seconds: c_uint = 2;
 
 const SigHandler = *const fn (c_int) callconv(.c) void;
 
-/// `sighandler_t signal (int sig, sighandler_t handler)`: the child sets every disposition itself rather than inheriting bash's and readline's handlers.
 extern "c" fn signal(sig: c_int, handler: ?SigHandler) ?SigHandler;
 
 extern "c" fn sigemptyset(set: *std.posix.sigset_t) c_int;
@@ -22,7 +19,6 @@ extern "c" fn sigprocmask(how: c_int, set: ?*const std.posix.sigset_t, oldset: ?
 
 extern "c" fn alarm(seconds: c_uint) c_uint;
 
-/// `int openat (int dirfd, const char *path, int oflag, ...)`: `std.posix.O` mirrors the C `oflag` bits.
 extern "c" fn openat(dirfd: c_int, path: [*:0]const u8, oflag: std.posix.O, ...) c_int;
 
 extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
@@ -33,7 +29,6 @@ extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
 
 extern "c" fn _exit(status: c_int) noreturn;
 
-/// `SIG_IGN` as `signal` takes it.
 const sig_ign: SigHandler = @ptrFromInt(1);
 
 fn signalNumber(sig: std.posix.SIG) c_int {
@@ -99,7 +94,6 @@ fn writeFrame(fd: c_int, name: []const u8, is_dir: bool) void {
     }
 }
 
-/// Lists the directory at `path` onto `write_fd` and ends the process: `0` once the directory is read to its end, non-zero on an open, read or write failure.
 pub fn run(write_fd: c_int, path: [*:0]const u8) noreturn {
     // SIGSEGV, SIGABRT and SIGBUS keep their default dispositions, so without a zero core limit a crash would write the shell's inherited memory, environment credentials included, to a core file or a crash reporter.
     std.posix.setrlimit(.CORE, .{ .cur = 0, .max = 0 }) catch _exit(1);

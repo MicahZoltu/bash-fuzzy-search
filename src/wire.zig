@@ -1,30 +1,20 @@
-//! The wire contract both sides of one pick speak: the entry stream `parseEntries` and `marshalEntries` frame, and the reply `Reply` names.
-//! Both encoders, both decoders and the two size caps live here, so one set of tests pins the contract on both sides.
-//! Pure: no I/O, no libc and no bash or readline ABI.
-
 const std = @import("std");
 
-/// The byte cap on the framed history stream the picker reads: a larger stream is refused whole rather than read part way.
 pub const max_input_bytes: usize = 64 * 1024 * 1024;
 
-/// The byte cap on the picker's reply, the counterpart of `max_input_bytes`: the reader stops at the cap, so a longer reply fills the buffer, is left unread past it and cancels in `parseReply`.
 pub const max_reply_bytes: usize = 32;
 
 /// The name of the environment variable the prompt line travels in: the arguments would put the line in `/proc/<pid>/cmdline`, which is world-readable, while `/proc/<pid>/environ` is readable only with ptrace-read access to the picker.
 pub const query_env_name = "BASH_HISTORY_AUTOCOMPLETE_QUERY";
 
-/// One entry of the framed stream, where slice `i` is bash's history index `i`; `text` is the entry's exact bytes and always aliases the slice it was parsed out of or read from, so it lives no longer than that slice.
 pub const Entry = struct {
     text: []const u8,
 };
 
-/// The failures `parseEntries` reports: `BadFraming` for an empty stream or one that does not end on a frame boundary, and `OutOfMemory` when the entry array cannot be allocated.
 const ParseError = error{ BadFraming, OutOfMemory };
 
-/// The failure `marshalEntries` reports: `OutOfMemory` when the framed stream cannot be allocated.
 const MarshalError = error{OutOfMemory};
 
-/// Encodes `entries` into the stream `parseEntries` reads.
 pub fn marshalEntries(gpa: std.mem.Allocator, entries: []const Entry) MarshalError![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(gpa);
@@ -58,7 +48,6 @@ pub const Reply = union(enum) {
     cancel,
 };
 
-/// The bytes one reply writes on stdout, in the grammar `Reply` names; the longest reply is 22 bytes, so `buf` at `max_reply_bytes` always holds it.
 pub fn replyBytes(buf: *[max_reply_bytes]u8, reply: Reply) []const u8 {
     return switch (reply) {
         .accept => |index| std.fmt.bufPrint(buf, "a{d}\n", .{index}) catch unreachable,
@@ -151,7 +140,6 @@ test "the reply names the picked index" {
         .{ .reply = .{ .accept = 4294967295 }, .want = "a4294967295\n" },
         .{ .reply = .{ .delete = 12 }, .want = "d12\n" },
         .{ .reply = .cancel, .want = "c\n" },
-        // The widest index a usize carries takes the longest reply: a letter, 20 digits and a newline, 22 bytes of the 32-byte buffer.
         .{ .reply = .{ .accept = std.math.maxInt(usize) }, .want = "a18446744073709551615\n" },
         .{ .reply = .{ .delete = std.math.maxInt(usize) }, .want = "d18446744073709551615\n" },
     };
@@ -190,7 +178,6 @@ test "a reply names an index, a delete or a cancel and nothing else" {
         try std.testing.expectEqual(case.want, parseReply(case.bytes));
     }
 
-    // A 32-byte padded reply at the cap still cancels for the reason `parseReply`'s doc gives: `a` + 29 zeros + `1` + newline is exactly the cap.
     var padded: [max_reply_bytes]u8 = undefined;
     padded[0] = 'a';
     @memset(padded[1..30], '0');

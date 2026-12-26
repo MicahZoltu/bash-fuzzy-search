@@ -1,6 +1,3 @@
-//! The bash loadable builtin `bash_history_autocomplete`: its `pick` subcommand runs the picker and applies the reply, and its readline hooks drive the hint and the widgets.
-//! It depends on the mirrored bash and readline ABI in `src/bash/abi.zig` and on every symbol `src/bash/syms.zig` resolves out of the shell at load, all-or-nothing, with the readline 8.2 floor checked and nothing beyond it.
-
 const std = @import("std");
 const abi = @import("bash/abi.zig");
 const ports = @import("bash/ports.zig");
@@ -12,25 +9,19 @@ const pick = @import("plugin/pick.zig");
 const Session = plugin_session.Session;
 const Syms = symbols.Syms;
 
-/// `void *dlsym (void *handle, const char *name)`: resolves a readline symbol out of the shell that loaded the plugin, so the library links no readline symbol and every readline address arrives by name at load time.
 extern "c" fn dlsym(handle: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
 
-/// `RTLD_DEFAULT` held in memory, because a port's context is a pointer and this is the one handle the plugin resolves out of.
 var shell_handle: ?*anyopaque = abi.rtld_default;
 
-/// The real `dlsym` over `shell_handle`: the load resolves the symbol table through this port.
 fn dlsymInShell(ctx: *anyopaque, name: [*:0]const u8) ?*anyopaque {
     const handle: *const ?*anyopaque = @ptrCast(@alignCast(ctx));
     return dlsym(handle.*, name);
 }
 
-/// The production symbol-lookup port, which the reset a test starts with puts back in place.
 const real_dlsym: ports.Dlsym = .{ .ctx = @ptrCast(&shell_handle), .f = dlsymInShell };
 
-/// The symbol-lookup port the load resolves through, which a test replaces with a fake that makes one symbol go missing.
 var shell_dlsym: ports.Dlsym = real_dlsym;
 
-/// The `callconv(.c)` thunks readline calls, in the table a session holds and compares its hook slots and key bindings against.
 const entry_points: plugin_session.EntryPoints = .{
     .prep = &ourPrep,
     .deprep = &ourDeprep,
@@ -42,10 +33,8 @@ const entry_points: plugin_session.EntryPoints = .{
     .submit_line = &submitLine,
 };
 
-/// The session a freshly loaded plugin runs with: the `callconv(.c)` thunks readline calls and the real helper lifecycle the directory cache drives, which is `src/dir/spawn.zig`'s non-blocking operations over the one listing helper a prompt holds.
 const fresh_session: Session = plugin_session.wired(entry_points, null, dir_spawn.lifecycle);
 
-/// The plugin's whole mutable state, which the `callconv(.c)` thunks below forward readline's calls to.
 var session: Session = fresh_session;
 
 fn ourPrep(meta_flag: c_int) callconv(.c) void {
@@ -80,13 +69,11 @@ fn submitLine(count: c_int, key: c_int) callconv(.c) c_int {
     return session.submitLine(count, key);
 }
 
-/// Writes the one line naming the symbol the shell does not export, so a failed `enable -f` says which readline symbol the plugin could not resolve.
 fn reportMissing(symbol: []const u8) void {
     var buf: [symbols.missing_symbol_buf_bytes]u8 = undefined;
     if (symbols.missingSymbolMessage(&buf, symbol)) |line| pick.writeStderr(line);
 }
 
-/// Names the readline version the shell exports, so a failed `enable -f` says which readline the plugin cannot work with.
 fn reportUnsupportedVersion(found: c_int) void {
     var buf: [symbols.unsupported_version_buf_bytes]u8 = undefined;
     if (symbols.unsupportedVersionMessage(&buf, found)) |line| pick.writeStderr(line);
@@ -102,10 +89,8 @@ fn trapPanic(msg: []const u8, first_trace_addr: ?usize) noreturn {
 /// A test build keeps the default handler, where a panic in the suite reports its message and trace instead of trapping with nothing to read.
 pub const panic = if (@import("builtin").is_test) std.debug.FullPanic(std.debug.defaultPanic) else std.debug.FullPanic(trapPanic);
 
-/// The one-line usage message for a `bash_history_autocomplete` invocation the builtin does not accept.
 const usage_message = "bash_history_autocomplete: usage: bash_history_autocomplete pick\n";
 
-/// Writes `usage_message` to stderr and returns the status for a usage error, 2.
 fn usageError() c_int {
     pick.writeStderr(usage_message);
     return 2; // Bash's `EX_BADUSAGE`.
@@ -120,7 +105,6 @@ fn builtinDispatch(list: ?*abi.WordList) callconv(.c) c_int {
     const subcommand = subcommand_desc.word orelse return usageError();
     if (!std.mem.eql(u8, std.mem.span(subcommand), "pick")) return usageError();
     if (subcommand_node.next != null) return usageError();
-    // Unreachable while the builtin is enabled: `bash_history_autocomplete_builtin_load` returns 0, so bash discards the builtin, when `session.syms` is null.
     const s = if (session.syms) |*v| v else return 1; // Bash's `EXECUTION_FAILURE`.
     return pick.pick(s, std.heap.c_allocator);
 }
@@ -140,7 +124,6 @@ export var bash_history_autocomplete_struct: abi.Builtin = .{
     .handle = null,
 };
 
-/// Bash calls this after `dlopen`; zero makes `enable` report a load failure, and a readline older than 8.2 fails the load before any readline state is touched.
 export fn bash_history_autocomplete_builtin_load(name: [*:0]u8) c_int {
     _ = name;
     if (session.syms == null) {
@@ -163,11 +146,8 @@ export fn bash_history_autocomplete_builtin_load(name: [*:0]u8) c_int {
     return 1;
 }
 
-/// The one line the unload writes when a readline slot it installed into holds another function now; it names no address, so the diagnostic carries nothing of the shell's layout.
 const unload_unsafe_note = "bash_history_autocomplete: a readline hook this plugin installed has since been replaced, so the replacement still calls into this library once it is unloaded; exit this shell instead of unloading the plugin\n";
 
-/// Bash calls this on `enable -d`; the ABI has no status return. Every readline slot the plugin replaced is put back, so the shell keeps a usable prompt after the plugin leaves.
-/// A slot another party has written over since cannot be put back, and the shell's `dlclose` cannot be taken back once it runs, so the unload leaves that slot as it is and says so on stderr, whether the overwrite was seen now or recorded by an earlier deprep.
 export fn bash_history_autocomplete_builtin_unload(name: [*:0]u8) void {
     _ = name;
     const s = if (session.syms) |*v| v else return;
@@ -178,19 +158,16 @@ export fn bash_history_autocomplete_builtin_unload(name: [*:0]u8) void {
 const fake_readline = @import("testing/fake_readline.zig");
 const fake_history = @import("testing/fake_history.zig");
 
-/// A loaded plugin over a fake history holding two copies of one entry, so a dispatch test names only the argument chain it hands the builtin.
 const DispatchFixture = struct {
     history: fake_history.FakeHistory = .{},
     text: [8:0]u8 = "echo one".*,
 
-    /// Resets the plugin's state and wires the session over the fake history, so no test inherits the last one's hooks, depth, bindings or symbol table.
     fn init(self: *@This()) void {
         resetSession();
         self.history.setLines(&.{ &self.text, &self.text });
         session = plugin_session.wired(entry_points, self.history.syms(), dir_spawn.lifecycle);
     }
 
-    /// Asserts the history list still holds both entries and that no path removed or freed one, which is what a dispatch that never reached `pick` leaves behind.
     fn expectUntouched(self: *@This()) !void {
         try std.testing.expectEqual(@as(usize, 0), self.history.removed_count);
         try std.testing.expectEqual(@as(usize, 0), self.history.freed_count);
@@ -198,14 +175,11 @@ const DispatchFixture = struct {
     }
 };
 
-/// Puts the plugin's state back to what a freshly loaded plugin finds, and forgets the resolved symbols and the fake the load went through, so no test inherits the last one's hooks, depth, bindings or symbol table.
 fn resetSession() void {
     session = fresh_session;
     shell_dlsym = real_dlsym;
 }
 
-/// Builds the argument `WordList` chain bash hands a builtin over `words`, with the builtin name left out: node `i` holds word `i`, and the last node's `next` is null, so an empty `words` yields null as bash passes no node.
-/// This chain is the shape `builtinDispatch`'s doc states `enable -f` under bash 5.2.37 was observed to pass.
 fn argList(words: []const [*:0]u8, nodes: []abi.WordList, descs: []abi.WordDesc) ?*abi.WordList {
     if (words.len == 0) return null;
     for (words, 0..) |word, i| {
@@ -254,12 +228,10 @@ test "a node without a word takes the usage path" {
     try fixture.expectUntouched();
 }
 
-/// Stands in for the shell's exported symbol table: every name resolves to the same address except `missing`, which resolves to nothing.
 const FakeDlsym = struct {
     missing: [*:0]const u8,
 };
 
-/// A cell whose address every other symbol resolves to; the load casts a resolved address and never dereferences one before the version gate.
 var fake_symbol_cell: u64 = 0;
 
 fn fakeDlsym(ctx: *anyopaque, name: [*:0]const u8) ?*anyopaque {
@@ -304,7 +276,6 @@ test "a shell whose readline is older than 8.2 fails the load and 8.2 or newer l
     }
 }
 
-/// Puts the plugin's state back to a freshly loaded one over the fake readline `r`, with the plugin's term hooks in the slots a load puts them, standing for a shell that loaded the plugin and is about to reach its first prompt.
 fn installLoadedPlugin(r: anytype) *Syms {
     resetSession();
     session = plugin_session.wired(entry_points, r.syms(), dir_spawn.lifecycle);

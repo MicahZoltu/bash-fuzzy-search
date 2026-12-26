@@ -12,15 +12,12 @@ const fake_syms = @import("fake_syms.zig");
 
 const Syms = symbols.Syms;
 
-/// `long ftell (FILE *)`: the fake output stream reports how many bytes the plugin has written to it.
 extern "c" fn ftell(stream: *anyopaque) c_long;
 
 const line_max_bytes = 256;
 
-/// The bytes the fake output stream holds: at most one drawn hint and one erase, which `fmemopen` writes into this buffer instead of a file the test would have to create somewhere writable.
 pub const out_buf_bytes = policy.ghost_seq_max_bytes + render.seq_erase.len;
 
-/// How many keymap entries a fake holds: more than the plugin binds in both keymaps, so `fillKeys` can fail the test rather than let the fake keymap grow quietly.
 const key_capacity = 32;
 
 pub const KeyEntry = struct {
@@ -30,7 +27,6 @@ pub const KeyEntry = struct {
     kind: c_int,
 };
 
-/// The keymap addresses a fake hands out, standing in for `emacs_standard_keymap`, `vi_insertion_keymap` and `vi_movement_keymap`; only their distinctness matters.
 pub const emacs_map: abi.Keymap = @ptrFromInt(0x1000);
 pub const vi_map: abi.Keymap = @ptrFromInt(0x2000);
 pub const vi_movement_map: abi.Keymap = @ptrFromInt(0x3000);
@@ -48,7 +44,6 @@ pub fn boundWidget(count: c_int, key: c_int) callconv(.c) c_int {
     return 0;
 }
 
-/// Stands in for the readline command a key keeps when no hint is on the row: `fallback_calls` counts the calls and the return value 42 shows the caller it ran.
 pub fn fallback(count: c_int, key: c_int) callconv(.c) c_int {
     _ = count;
     _ = key;
@@ -164,9 +159,7 @@ fn bindVariable(name: [*:0]const u8, value: [*:0]u8, flags: c_int) callconv(.c) 
     return @ptrCast(&self.bind_answer);
 }
 
-/// A stand-in readline: its fields are the live state, the hook slots and the recordings readline would hold, and `syms` hands the plugin a symbol table pointing at them.
 pub const FakeReadline = struct {
-    /// The prompt line `line_buffer` points at; `line_buffer` itself stays null until `setLine` puts a line there, as readline reports no buffer before its first read.
     line_buf: [line_max_bytes:0]u8 = @splat(0),
     line_buffer: ?[*:0]u8 = null,
     point: c_int = 0,
@@ -183,7 +176,6 @@ pub const FakeReadline = struct {
     screen_rows: c_int = 0,
     screen_cols: c_int = 0,
 
-    /// The slots the plugin writes its hooks into: each starts as the function readline had before the plugin loaded and holds what the shell would call afterwards.
     prep_slot: abi.IntFn = &originalPrep,
     deprep_slot: abi.VoidFn = &originalDeprep,
     redisplay_slot: abi.VoidFn = &originalRedisplay,
@@ -211,18 +203,15 @@ pub const FakeReadline = struct {
     completion_written: c_long = 0,
     completion_answer: u8 = 0,
 
-    /// The in-memory stream `openOutStream` opened as the shell's `stdout`, its buffer, and how far into that buffer a test has already looked, so each drain hands back only what the port wrote since the last one.
     out_file: ?*std.c.FILE = null,
     out_buf: [out_buf_bytes]u8 = undefined,
     out_drained: usize = 0,
 
-    /// Resets this instance in place, because the symbol table `install` filled holds pointers into it, so a test can run a second scenario in the same function.
     pub fn reset(self: *FakeReadline) void {
         self.closeOutStream();
         self.* = .{};
     }
 
-    /// Puts `text` in the fake prompt line, sentinel-terminated, with the point and the end at its end, as readline leaves them after a line is typed.
     pub fn setLine(self: *FakeReadline, text: []const u8) void {
         std.debug.assert(text.len < self.line_buf.len);
         @memcpy(self.line_buf[0..text.len], text);
@@ -232,7 +221,6 @@ pub const FakeReadline = struct {
         self.end = @intCast(text.len);
     }
 
-    /// Fills the fake keymap with every key sequence `rows` binds, in every keymap of `maps`, each holding `boundWidget` as its command.
     pub fn fillKeys(self: *FakeReadline, maps: []const abi.Keymap, rows: []const key_bindings.Binding) void {
         std.debug.assert(maps.len * rows.len <= self.keys.len);
         self.key_count = 0;
@@ -264,7 +252,6 @@ pub const FakeReadline = struct {
         return self.bind_calls[index].value[0..self.bind_calls[index].value_len];
     }
 
-    /// Opens the in-memory stream the plugin writes its hint to as the shell's `stdout`, so a test can read back what was painted; `fmemopen` keeps the bytes in `out_buf`.
     pub fn openOutStream(self: *FakeReadline) !void {
         const stream = std.c.fmemopen(&self.out_buf, self.out_buf.len, "wb") orelse return error.TestExpectedOutStream;
         self.out_file = stream;
@@ -321,7 +308,6 @@ pub const FakeReadline = struct {
         s.bind_variable = &bindVariable;
     }
 
-    /// A symbol table holding this instance's readline fields and nothing else, so a path that reaches a field of another fake faults there rather than reading whatever the stack held.
     pub fn syms(self: *FakeReadline) Syms {
         var s = fake_syms.zeroed();
         self.install(&s);

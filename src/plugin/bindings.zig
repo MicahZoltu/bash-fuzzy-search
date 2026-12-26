@@ -1,5 +1,3 @@
-//! The plugin's key-binding table: every key sequence the plugin takes over, the widget it binds there and the keymaps those widgets go into, so "which keys does this plugin take over" has one owner here.
-
 const std = @import("std");
 const abi = @import("../bash/abi.zig");
 
@@ -15,10 +13,8 @@ pub const Widgets = struct {
     submit_line: abi.CommandFn,
 };
 
-/// The number of key sequences the plugin binds, one per key `src/plugin/displaced_keys.zig` holds a displaced command for.
 pub const binding_count = 7;
 
-/// The rows the plugin binds: every sequence keeps the command it held before the plugin took it over while no hint is on the row, so binding them adds nothing but the accept.
 pub fn rows(widgets: Widgets) [binding_count]Binding {
     return .{
         .{ .keyseq = "\x1b[C", .widget = widgets.accept_forward_char }, // Right arrow.
@@ -31,7 +27,6 @@ pub fn rows(widgets: Widgets) [binding_count]Binding {
     };
 }
 
-/// The number of keymaps the widgets go into; the plugin sizes its map array and its saved-binding rows with it, so a keymap added to one of them and not the other does not compile.
 pub const keymap_count = 2;
 
 /// The index in `row` of the binding that holds `executing_keyseq`, or null when the row binds no such sequence.

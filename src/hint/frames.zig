@@ -1,30 +1,23 @@
-//! The frame grammar of the listing helper's pipe: the `linux_dirent64` record decode and the NUL-framed name stream the helper writes.
-//! Pure: no I/O, no libc and no bash or readline ABI.
 //! A frame is the name with a trailing `/` when the entry is a directory, so a filesystem that reports `DT_UNKNOWN` for every entry frames them all as files and a `cd ` line offers nothing.
 
 const std = @import("std");
 
-/// The byte a directory frame's name ends with; no name a candidate line may print holds one, so a frame's last byte tells the two kinds apart.
 pub const dir_marker: u8 = '/';
 
-/// The longest frame the helper writes: `NAME_MAX` (255) bytes of name, a directory marker and the NUL.
 pub const frame_max_bytes: usize = 255 + 2;
 
-/// `d_type` for a directory, the only type a candidate's ranking and `cd` care about.
 pub const dt_dir: u8 = 4;
 
-/// The bytes `linux_dirent64` holds before `d_name`: `d_ino` (8), `d_off` (8), `d_reclen` (2), `d_type` (1).
+/// `d_ino` (8), `d_off` (8), `d_reclen` (2), `d_type` (1).
 const dirent_header_bytes: usize = 19;
 
-/// One `linux_dirent64` record decoded from the buffer a `getdents64` call filled.
 pub const Dirent = struct {
     name: []const u8,
     d_type: u8,
-    /// The record's `d_reclen`: the offset of the next record in the buffer.
     size: usize,
 };
 
-/// Decodes one record from the head of `record`, or null when it is malformed, so a walk of the buffer stops instead of looping or reading past it.
+/// Null on a malformed record, so a walk of the buffer stops instead of looping or reading past it.
 pub fn dirent(record: []const u8) ?Dirent {
     if (record.len < dirent_header_bytes) return null;
     const size = std.mem.readInt(u16, record[16..][0..2], .little);
@@ -34,14 +27,12 @@ pub fn dirent(record: []const u8) ?Dirent {
     return .{ .name = name_field[0..end], .d_type = record[18], .size = size };
 }
 
-/// One name from the helper's stream: `name` without its directory marker, and whether the entry is a directory.
 pub const Frame = struct {
     name: []const u8,
     is_dir: bool,
 };
 
-/// Decodes the next NUL-framed name from `stream` at `at` and moves `at` past its NUL, or null when the bytes left hold no complete frame, which leaves `at` on the fragment so the caller either appends more bytes or drops it.
-/// This grammar is not `wire.parseEntries`': an empty frame holds an inadmissible empty name and a trailing fragment waits for the caller rather than failing the stream.
+/// Unlike `wire.parseEntries`, a trailing fragment is left for the caller to complete instead of failing the stream, and `at` stays on it.
 pub fn nextName(stream: []const u8, at: *usize) ?Frame {
     if (at.* >= stream.len) return null;
     const rest = stream[at.*..];
@@ -52,7 +43,6 @@ pub fn nextName(stream: []const u8, at: *usize) ?Frame {
     return .{ .name = frame, .is_dir = false };
 }
 
-/// Writes a `linux_dirent64` record naming `name` into the head of `buf` and returns it padded to `reclen` bytes, as the kernel does.
 fn putDirent(buf: []u8, name: []const u8, d_type: u8, reclen: usize) []u8 {
     @memset(buf[0..reclen], 0);
     std.mem.writeInt(u16, buf[16..][0..2], @intCast(reclen), .little);

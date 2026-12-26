@@ -1,6 +1,3 @@
-//! The picker's text layer: the styled runs a row is drawn from, and the width, wrapping and sanitisation the box measures with.
-//! Pure: no I/O, no libc and no bash or readline ABI.
-
 const std = @import("std");
 const match = @import("match.zig");
 
@@ -79,7 +76,6 @@ fn isWideCodepoint(cp: u21) bool {
     };
 }
 
-/// Display columns of the UTF-8 character that starts at `s[i..]` and runs `len` bytes: two for a wide codepoint, and one otherwise or for a sequence that decodes to nothing.
 pub fn charCols(s: []const u8, i: usize, len: usize) usize {
     if (len == 1) return 1;
     const cp = std.unicode.utf8Decode(s[i..][0..len]) catch return 1;
@@ -97,8 +93,6 @@ pub fn displayWidth(s: []const u8) usize {
     return n;
 }
 
-/// Byte offset just past the first `max_cols` display columns of `text`, landing on a character boundary so a UTF-8 sequence is never split.
-/// A character wider than the whole budget yields 0, so a caller that must make progress advances by one character itself.
 pub fn columnOffset(text: []const u8, max_cols: usize) usize {
     var i: usize = 0;
     var width: usize = 0;
@@ -112,8 +106,6 @@ pub fn columnOffset(text: []const u8, max_cols: usize) usize {
     return i;
 }
 
-/// Byte offsets where each wrapped display line of `text` ends, filling at most `width` display columns per line; a character wider than the whole width gets a line of its own.
-/// An empty text yields one empty segment.
 pub fn wrapEnds(gpa: std.mem.Allocator, text: []const u8, width: usize) ![]usize {
     var ends = std.ArrayList(usize).empty;
     errdefer ends.deinit(gpa);
@@ -279,7 +271,6 @@ pub fn applySyntax(line: []const u8, styles: []Style) void {
     }
 }
 
-/// Byte length of the valid UTF-8 character starting at `s[i..]`, or null when no valid character starts there.
 fn utf8SeqAt(s: []const u8, i: usize) ?usize {
     const n: usize = std.unicode.utf8ByteSequenceLength(s[i]) catch return null;
     if (i + n > s.len) return null;
@@ -315,8 +306,6 @@ pub fn sanitize(gpa: std.mem.Allocator, line: []const u8) ![]u8 {
     return out;
 }
 
-/// Marks every byte of each query word's run in `styles`, leaving a line `matchesQuery` rejects marked not at all.
-/// The runs come from the same `nextSpaceWord` and `findWord` walk, so the highlight lands only on bytes the matcher matched.
 pub fn markMatches(line: []const u8, query: []const u8, styles: []Style) void {
     if (!match.matchesQuery(line, query)) return;
     var at: usize = 0;

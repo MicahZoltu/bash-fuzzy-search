@@ -1,6 +1,3 @@
-//! The `cd`/`ls` path source's line policy: which lines it owns, how the last word splits into a directory and a partial name, and the key a listing for that word is held under.
-//! Pure: a line arrives as plain bytes, so the cache, the helper child and the clock stay with the caller, and the names a listing offers live in `candidates.zig`.
-
 const std = @import("std");
 const candidates = @import("candidates.zig");
 
@@ -11,16 +8,11 @@ pub const Kind = enum {
 
 pub const Request = struct {
     kind: Kind,
-    /// The bytes of the typed word before its partial name, kept verbatim so the candidate line starts byte-for-byte with them.
     typed_dir: []const u8,
-    /// The partial name a candidate must start with; empty when the line ends in a space.
     typed_name: []const u8,
-    /// The first half of the directory the helper opens: `home` when the typed word starts with `~`, and empty otherwise.
     read_prefix: []const u8,
-    /// The second half of the directory the helper opens, so it reads `read_prefix ++ read_dir`: the typed directory without its `~`, or `.` when the word names no directory.
     read_dir: []const u8,
 
-    /// The two halves of the key a listing for this request is held under, `read_prefix ++ read_dir`, so the functions below are the only place that split is stated and the cache writes, bounds and compares a key without restating it.
     fn keyHalves(self: Request) [2][]const u8 {
         return .{ self.read_prefix, self.read_dir };
     }
@@ -30,12 +22,10 @@ pub const Request = struct {
         return halves[0].len + halves[1].len;
     }
 
-    /// Whether the key, NUL-terminated, fits a buffer of `buf_len` bytes: the one bound `keyWrite` refuses a buffer that fails.
     pub fn keyFits(self: Request, buf_len: usize) bool {
         return self.keyLen() < buf_len;
     }
 
-    /// Writes the key into `buf` as a NUL-terminated text buffer and returns it, or null when the key and its NUL do not fit `buf`.
     pub fn keyWrite(self: Request, buf: []u8) ?[:0]u8 {
         if (!self.keyFits(buf.len)) return null;
         const halves = self.keyHalves();
@@ -45,7 +35,6 @@ pub const Request = struct {
         return buf[0 .. halves[0].len + halves[1].len :0];
     }
 
-    /// Whether `key` is this request's key byte for byte, without building it.
     pub fn keyIs(self: Request, key: []const u8) bool {
         const halves = self.keyHalves();
         if (key.len != halves[0].len + halves[1].len) return false;
@@ -61,11 +50,8 @@ pub const Wanted = struct {
     req: Request,
 };
 
-/// What `request` makes of a typed line.
 pub const Outcome = union(enum) {
-    /// The first word is neither `cd` nor `ls`, so the source owns nothing here.
     not_mine,
-    /// A `cd` or `ls` line this source owns but will not answer, so no other source may answer it either.
     none,
     want: Wanted,
 };
@@ -74,14 +60,19 @@ fn isBlank(c: u8) bool {
     return c == ' ' or c == '\t';
 }
 
-/// The offset of the first byte at or after `at` that is neither a space nor a tab.
+fn isSeparator(c: u8) bool {
+    return switch (c) {
+        ';', '|', '&', '<', '>', '(', ')' => true,
+        else => false,
+    };
+}
+
 fn skipBlank(line: []const u8, at: usize) usize {
     var i = at;
     while (i < line.len and isBlank(line[i])) i += 1;
     return i;
 }
 
-/// The next space-or-tab separated word of `line` from `at`, or null when no word remains.
 fn nextBlankWord(line: []const u8, at: *usize) ?[]const u8 {
     at.* = skipBlank(line, at.*);
     if (at.* >= line.len) return null;
@@ -90,7 +81,6 @@ fn nextBlankWord(line: []const u8, at: *usize) ?[]const u8 {
     return line[start..at.*];
 }
 
-/// Whether `word` holds nothing but alphanumeric short options: a leading `-` and at least one byte after it, so `-l` and `-la` are skipped while `-`, `--`, `--color=auto` and a path argument are not.
 fn shortOption(word: []const u8) bool {
     if (word.len < 2 or word[0] != '-') return false;
     for (word[1..]) |c| {
@@ -99,14 +89,19 @@ fn shortOption(word: []const u8) bool {
     return true;
 }
 
-/// What the typed line asks of the source: the last word is the typed word, and every word before it must be a short option, so a long option, a stray operand or a typed word starting with `-` is `none`.
-/// A line whose first word is `cd` or `ls` is never `not_mine`, so no other source answers it; a bare `cd` or `ls`, with no word started, is `none`.
-/// The typed directory reaches the kernel as typed, so a `..` component inside it resolves physically against the process's real cwd, while bash's `cd` resolves `..` logically against `$PWD`: when `$PWD` holds a symlinked component, a `cd ../` hint lists the physical parent's entries and bash would `cd` into the logical parent's.
-/// The divergence needs that `..` component and that symlinked `$PWD`, and it changes only which directory the suggestion was drawn from, since the text put on the prompt is the same one bash runs; `cd -L ` takes the same logical path as plain `cd` and diverges the same way, while `ls ` and `cd -P ` resolve physically and match the hint.
-/// A typed word with no `/` diverges the same way while `CDPATH` is set: the listing source is `.`, while bash's `cd` consults `CDPATH` first and may enter `$CDPATH_i/word` while the hint listed `./`, though `ls ` never consults `CDPATH` and matches the hint.
+/// A first token glued to a shell metacharacter, like `ls;foo`, still runs `cd` or `ls`, so the line stays this source's even though nothing is hinted for it.
+fn gluedCommand(token: []const u8) bool {
+    if (token.len < 3) return false;
+    const name: []const u8 = if (std.mem.startsWith(u8, token, "cd")) "cd" else if (std.mem.startsWith(u8, token, "ls")) "ls" else return false;
+    return isSeparator(token[name.len]);
+}
+
+/// A line whose first token is `cd` or `ls` up to a blank or a shell metacharacter is never `not_mine`, so no other source answers it; a glued token is `none`, as are a long option, a stray operand and a typed word starting with `-`.
+/// The typed directory reaches the kernel as typed, so `..` in it resolves physically against the real cwd while bash's `cd` resolves logically against `$PWD`, and with `CDPATH` set a bare word may enter `$CDPATH_i/word` while the hint listed `./`; only the directory the hint was drawn from differs, since the prompt text is what bash runs, so `ls ` and `cd -P ` match while `cd -L ` diverges like plain `cd`.
 pub fn request(line: []const u8, home: []const u8) Outcome {
     var at: usize = 0;
     const command = nextBlankWord(line, &at) orelse return .not_mine;
+    if (gluedCommand(command)) return .none;
     const kind: Kind = if (std.mem.eql(u8, command, "cd")) .cd else if (std.mem.eql(u8, command, "ls")) .ls else return .not_mine;
 
     const body = line[at..];
@@ -134,14 +129,11 @@ pub fn request(line: []const u8, home: []const u8) Outcome {
     const typed_dir = if (slash) |i| target[0 .. i + 1] else "";
     const typed_name = if (slash) |i| target[i + 1 ..] else target;
     if (slash == null) {
-        // A word with no `/` names an entry of the current directory, so a leading `~` is a home this source cannot expand without one.
         if (typed_name.len > 0 and typed_name[0] == '~') return .none;
         return .{ .want = .{ .line = line, .req = .{ .kind = kind, .typed_dir = "", .typed_name = typed_name, .read_prefix = "", .read_dir = "." } } };
     }
     if (typed_dir[0] == '~') {
-        // `~user/dir` is another account's home and an unset `HOME` leaves `~/dir` unresolved, so neither directory is opened.
         if (typed_dir[1] != '/' or home.len == 0) return .none;
-        // The leading `~/` is the one expansion this source resolves itself, opening `home` as bash expands the tilde; every byte after it must still be literal, so no later byte can expand to a different directory.
         if (!candidates.admissibleDir(typed_dir[1..])) return .none;
         return .{ .want = .{ .line = line, .req = .{ .kind = kind, .typed_dir = typed_dir, .typed_name = typed_name, .read_prefix = home, .read_dir = typed_dir[1..] } } };
     }
@@ -165,6 +157,29 @@ test "only a cd or ls first word is this source's" {
 
     try std.testing.expect(line_request.want("  cd foo", home) != null);
     try std.testing.expect(line_request.want("\tls a", home) != null);
+}
+
+test "a first token glued to a shell metacharacter is this source's and only a bare cd or ls is hinted" {
+    const home = "/home/u";
+    const glued = [_]struct { line: []const u8, outcome: Outcome }{
+        .{ .line = "ls;foo", .outcome = Outcome.none },
+        .{ .line = "ls|grep x", .outcome = Outcome.none },
+        .{ .line = "cd&&pwd", .outcome = Outcome.none },
+        .{ .line = "cd||pwd", .outcome = Outcome.none },
+        .{ .line = "ls>out", .outcome = Outcome.none },
+        .{ .line = "cd<in", .outcome = Outcome.none },
+        .{ .line = "ls(sub)", .outcome = Outcome.none },
+        .{ .line = "cd);pwd", .outcome = Outcome.none },
+        .{ .line = "ls;foo bar", .outcome = Outcome.none },
+    };
+    for (glued) |case| {
+        try std.testing.expectEqual(case.outcome, request(case.line, home));
+    }
+
+    const names = [_][]const u8{ "cdx", "cdx foo", "cd_x", "cd-x", "cd.a", "lsx", "lsx a", "ls_", "ls-x", "lsof ", "LS a", "lss " };
+    for (names) |line| {
+        try std.testing.expectEqual(Outcome.not_mine, request(line, home));
+    }
 }
 
 test "a request keeps the typed directory and names the directory to read" {
@@ -269,12 +284,10 @@ test "a directory word bash would expand or quote offers no hint" {
         try std.testing.expectEqual(Outcome.none, request(line, home));
     }
 
-    // Relative, absolute, parent and current-directory forms stay literal and are still handled.
     for ([_][]const u8{ "cd foo/bar", "cd /usr/lo", "cd ../", "cd ./", "ls ../x", "ls ./x" }) |line| {
         try std.testing.expect(line_request.want(line, home) != null);
     }
 
-    // A leading `~/` stays handled because it resolves to the same HOME the helper opens; a tilde anywhere else is rejected.
     try std.testing.expect(line_request.want("cd ~/src/ma", home) != null);
     try std.testing.expectEqual(Outcome.none, request("cd foo/~bar/x", home));
 }

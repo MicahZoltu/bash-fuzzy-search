@@ -1,6 +1,3 @@
-//! What one pick produced and the diagnostic lines the shell writes for the ways it can fail: the wait-status decoding, the error set `runPicker` reports and the message each failure gets.
-//! Pure: plain wait statuses and error values in, an outcome or a message out, so both tables test without a child process.
-
 const std = @import("std");
 const wire = @import("../wire.zig");
 
@@ -15,15 +12,12 @@ pub fn execFailed(status: c_int) bool {
     return (status & 0x7f) == 0 and ((status >> 8) & 0xff) == child_setup_failed_status;
 }
 
-/// The signal that killed the child when the wait status reports a signalled death, or null when it reports something else: the low seven bits hold the signal number there, 0 marks a normal exit, and 0x7f marks a stopped child rather than a signalled one.
 pub fn killedBySignal(status: c_int) ?u8 {
     const low: u8 = @intCast(status & 0x7f);
     if (low == 0 or low == 0x7f) return null;
     return low;
 }
 
-/// The distinct ways a pick can fail, each with its own line in `pickerFailureMessage`, so a fork failure under descriptor pressure is not reported as a picker problem and a picker that exits without answering is not reported as a cancel.
-/// A child the wait reports as killed by a signal is not one of these: its line names the signal number, which no error value can carry, so `PickOutcome.killed` carries that outcome instead.
 const PickerError = error{
     PickerPipeFailed,
     PickerSignalBlockFailed,
@@ -35,8 +29,6 @@ const PickerError = error{
     PickerNoReply,
 };
 
-/// The one diagnostic line `pick` writes for a `PickerError`.
-/// A picker that exits normally without answering gets its own line, since an empty reply would otherwise read as a cancel.
 pub fn pickerFailureMessage(err: PickerError) []const u8 {
     return switch (err) {
         error.PickerPipeFailed => "bash_history_autocomplete: could not create the pipes for the picker\n",
@@ -50,26 +42,22 @@ pub fn pickerFailureMessage(err: PickerError) []const u8 {
     };
 }
 
-/// What one pick produced: the picker's reply, or why there is none; a child killed by a signal carries the signal number, because no `PickerError` value can carry it and the line names it.
 pub const PickOutcome = union(enum) {
     reply: Reply,
     failed: PickerError,
     killed: u8,
 };
 
-/// The buffer `pickerKilledMessage` formats into, which holds its longest line: the message around a three-digit signal number and its newline.
 pub const killed_message_buf_bytes: usize = blk: {
     const widest: u8 = 255;
     break :blk std.fmt.count("bash_history_autocomplete: the picker was killed by signal {d}\n", .{widest});
 };
 
-/// The one diagnostic line `pick` writes for a picker child the wait reports as killed by `killed_signal`, which is the number in the wait status.
 pub fn pickerKilledMessage(buf: *[killed_message_buf_bytes]u8, killed_signal: u8) []const u8 {
     return std.fmt.bufPrint(buf, "bash_history_autocomplete: the picker was killed by signal {d}\n", .{killed_signal}) catch unreachable;
 }
 
 test "only a child that exited 127 counts as a failed exec" {
-    // The child takes `_exit(127)` itself when `execve` fails, so a normal exit with status 127 is the one status the exit path claims.
     try std.testing.expect(execFailed(127 << 8));
 
     try std.testing.expect(!execFailed(0));
@@ -86,7 +74,6 @@ test "a wait status reports a signal only for a signalled death" {
     try std.testing.expectEqual(@as(?u8, null), killedBySignal(1 << 8));
     try std.testing.expectEqual(@as(?u8, null), killedBySignal(127 << 8));
 
-    // 0x7f in those bits marks a stopped child rather than a signalled one, and no signal carries that number.
     try std.testing.expectEqual(@as(?u8, null), killedBySignal(0x7f));
 
     try std.testing.expectEqual(@as(?u8, 9), killedBySignal(9));
@@ -94,7 +81,6 @@ test "a wait status reports a signal only for a signalled death" {
 }
 
 test "every runPicker failure has its own diagnostic line" {
-    // The pipe, signal-block, fork, reply-read and wait failures cannot be provoked without exhausting or corrupting the process's resources, so their mapping is pinned here while the real-child tests drive the exec, frame-write, signalled-child and reply paths.
     const cases = [_]struct { err: PickerError, want: []const u8 }{
         .{ .err = error.PickerPipeFailed, .want = "bash_history_autocomplete: could not create the pipes for the picker\n" },
         .{ .err = error.PickerSignalBlockFailed, .want = "bash_history_autocomplete: could not block SIGCHLD before running the picker\n" },
@@ -112,7 +98,6 @@ test "every runPicker failure has its own diagnostic line" {
     var killed_buf: [killed_message_buf_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("bash_history_autocomplete: the picker was killed by signal 9\n", pickerKilledMessage(&killed_buf, 9));
 
-    // Every variant of `PickerError` appears in the table, iterated from the error set itself, so a variant added without a line fails here rather than reaching a user as silence.
     inline for (@typeInfo(PickerError).error_set.error_names.?) |name| {
         var listed = false;
         for (cases) |case| {

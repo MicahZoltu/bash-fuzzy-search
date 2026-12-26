@@ -1,6 +1,3 @@
-//! The box: its geometry, the result rows the window shows, and the rows and frames drawn from them.
-//! Pure: no I/O, no libc and no bash or readline ABI.
-
 const std = @import("std");
 const wire = @import("../wire.zig");
 const match = @import("match.zig");
@@ -11,7 +8,6 @@ const Match = match.Match;
 
 const max_box_rows: usize = 10;
 
-/// Bytes one row's prefix buffer needs, sized for the widest rank a `usize` can carry: a match list holds at most `std.math.maxInt(usize)` matches, so no frame's prefix is wider and the buffer cannot be overrun whatever the history's size.
 const max_prefix_bytes: usize = prefixWidth(std.math.maxInt(usize));
 
 pub const BoxGeometry = struct {
@@ -23,7 +19,6 @@ pub const BoxGeometry = struct {
 const RenderOptions = struct {
     query: []const u8 = "",
     selected: bool = false,
-    /// Must be a prefix whose byte length is the display width it spends; `renderRow` budgets the row's width from that byte length.
     prefix: []const u8 = "",
     max_width: ?usize = null,
     start: usize = 0,
@@ -88,7 +83,6 @@ fn renderRow(gpa: std.mem.Allocator, out: *std.ArrayList(u8), raw_line: []const 
     try out.appendSlice(gpa, text.escapeStyle(.{}, &buf));
 }
 
-/// Decimal digits in `n`, at least 1, where `n` is a match count or a rank: a rank never exceeds the count, so every row of one frame spends the same columns on its rank and the ranks line up on their right edge whatever the window shows.
 fn numberWidth(n: usize) usize {
     var width: usize = 1;
     var value = n;
@@ -96,14 +90,10 @@ fn numberWidth(n: usize) usize {
     return width;
 }
 
-/// Display columns a result row spends on its prefix — the selection marker, the rank right-aligned in `numberWidth` columns, and one space — for `n` given as either a match count or a rank.
 fn prefixWidth(n: usize) usize {
     return numberWidth(n) + 2;
 }
 
-/// Writes one result row's prefix into `buf` and returns its `width + 2` columns: `>` or a space, the 1-based `rank` right-aligned in `width` columns, then one space.
-/// A `null` rank writes spaces, blanking the marker as well as the rank field, which is what a wrapped continuation line of the selected row carries so the marker and the rank appear once per match.
-/// The prefix holds only a space, `>` and digits, so its byte length is the display width it spends; the caller's preconditions on `width` and `buf` are asserted in safe builds only.
 fn rowPrefix(buf: []u8, width: usize, rank: ?usize, selected: bool) []const u8 {
     std.debug.assert(buf.len >= width + 2);
     @memset(buf[0 .. width + 2], ' ');
@@ -126,7 +116,6 @@ const UiRow = struct {
     selected: bool,
     clipped: bool,
 
-    /// The 1-based absolute rank this row's prefix shows: the match's position in the newest-first match list on the match's first line, and `null` for a wrapped continuation line of the selected match, so the marker and the rank appear once per match.
     fn rank(r: UiRow) ?usize {
         if (r.start == 0) return r.match + 1;
         return null;
@@ -141,16 +130,14 @@ fn windowTop(n: usize, sel: usize, wrapped_rows: usize, list_rows: usize) usize 
     const s = @min(sel, n - 1);
     const block_height = @min(wrapped_rows, list_rows);
     const mid_row = (list_rows - 1) / 2;
-    // A selected block taller than the middle row's share of the window moves the target row up so the whole block still fits.
     const target_row = @min(mid_row, list_rows - block_height);
     const lo = (s + block_height) -| list_rows;
     const hi = @max(lo, n -| list_rows);
     return std.math.clamp(s -| target_row, lo, hi);
 }
 
-/// Lays out the visible result rows for a `cols`-wide terminal with `list_rows` result lines, the selected match soft-wrapped after its prefix and every other match truncated to one line.
-/// A row stays within `cols` display columns only while `prefixWidth(matches.len) + 2 <= cols`; below that the content width floors at one.
-/// That row overwrites the last columns instead of wrapping, because autowrap is disabled, and a clipped row above the floor draws only its prefix.
+/// Lays out the visible result rows for a `cols`-wide terminal: the selected match soft-wraps after its prefix and every other match is truncated to one line, overwriting the last columns because autowrap is off.
+/// A row stays within `cols` columns only while `prefixWidth(matches.len) + 2 <= cols`; below that the content width floors at one and the clipped row draws only its prefix.
 fn layoutRows(
     gpa: std.mem.Allocator,
     entries: []const Entry,
@@ -187,8 +174,6 @@ fn layoutRows(
     return rows.toOwnedSlice(gpa);
 }
 
-/// Geometry of the box: its usable width, all of its rows including the query line, and the result rows below that line.
-/// The box reserves its own rows below the prompt line, so the terminal's height only limits how tall it may be — `max_box_rows` rows, always leaving the prompt line above them on screen.
 pub fn boxGeometry(rows: usize, cols: usize) BoxGeometry {
     const box_rows = @min(max_box_rows, @max(rows, 2) - 1);
     return .{ .cols = @max(cols, 8), .box_rows = box_rows, .list_rows = box_rows - 1 };
@@ -198,7 +183,6 @@ pub fn boxGeometry(rows: usize, cols: usize) BoxGeometry {
 fn appendCursorUp(gpa: std.mem.Allocator, out: *std.ArrayList(u8), lines: usize) !void {
     if (lines == 0) return;
     var buf: [24]u8 = undefined;
-    // A usize in decimal is at most 20 digits, which with the three bytes around it fits the 24-byte buffer, so the formatter cannot fail here.
     try out.appendSlice(gpa, std.fmt.bufPrint(&buf, "\x1b[{d}A", .{lines}) catch unreachable);
 }
 
@@ -209,7 +193,6 @@ pub fn appendBoxOpen(gpa: std.mem.Allocator, out: *std.ArrayList(u8), box_rows: 
     for (0..box_rows) |_| try out.appendSlice(gpa, "\r\n");
 }
 
-/// Appends the sequence that closes the box: from the box's last row it walks up to the box's first row and erases the reserved rows one at a time, so it never touches a row below the box, then steps onto the prompt line and restores autowrap and the cursor.
 pub fn appendBoxClose(gpa: std.mem.Allocator, out: *std.ArrayList(u8), box_rows: usize) !void {
     try out.appendSlice(gpa, "\x1b[0m\r");
     try appendCursorUp(gpa, out, box_rows - 1);
@@ -221,7 +204,6 @@ pub fn appendBoxClose(gpa: std.mem.Allocator, out: *std.ArrayList(u8), box_rows:
     try out.appendSlice(gpa, "\r\x1b[?7h\x1b[?25h");
 }
 
-/// How `renderFrame` renders one laid-out row: the segment, the rank `prefix` that `rowPrefix` built, and the width cap that clips a single-line match.
 fn rowOptions(r: UiRow, query: []const u8, cols: usize, prefix: []const u8) RenderOptions {
     return .{
         .query = query,
@@ -258,7 +240,6 @@ pub fn renderFrame(
     try out.appendSlice(gpa, "\x1b[0;1m");
     try out.appendSlice(gpa, prompt_label[0..label_shown]);
     try out.appendSlice(gpa, "\x1b[0m");
-    // The label shares the query line, so a query wider than what is left drops its leading columns instead of wrapping.
     const remaining = geo.cols - label_shown;
     try out.appendSlice(gpa, shown_query[text.columnOffset(shown_query, text.displayWidth(shown_query) -| remaining)..]);
     try out.appendSlice(gpa, "\x1b[0m");
@@ -329,7 +310,6 @@ test "syntax and match highlighting escape runs" {
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[0;36m$HOME") != null);
 }
 
-/// Display columns of `rendered`, a row with SGR escape sequences removed.
 fn renderedWidth(rendered: []const u8) usize {
     var n: usize = 0;
     var i: usize = 0;
@@ -369,7 +349,6 @@ test "render truncates with an ellipsis and strips control bytes" {
     try std.testing.expect(std.mem.endsWith(u8, out.items, "…\x1b[0m"));
 }
 
-/// Renders each laid-out row the way `renderFrame` does, with the rank prefix `rowPrefix` builds for that row and the query the frame was drawn with, and asserts each one stays within `cols` display columns.
 fn expectRowsFitColumns(gpa: std.mem.Allocator, entries: []const Entry, matches: []const Match, rows: []const UiRow, cols: usize, query: []const u8) !void {
     var out = std.ArrayList(u8).empty;
     defer out.deinit(gpa);
@@ -421,7 +400,6 @@ test "wrapping measures the sanitised text so rows stay within the box" {
     defer gpa.free(matches);
     try std.testing.expectEqual(@as(usize, 1), matches.len);
 
-    // Four C1 controls are four characters raw but eight spaces once sanitised, so a 6-column box leaves three content columns after the prefix and needs three lines.
     const cols: usize = 6;
     const rows = try layoutRows(gpa, entries, matches, 0, cols, 4);
     defer gpa.free(rows);
@@ -438,7 +416,6 @@ test "highlighting carries across wrapped segments" {
     var out = std.ArrayList(u8).empty;
     defer out.deinit(gpa);
 
-    // Query "ec wo" matches the command's "ec" (indices 0 and 1) and its "wo" (indices 11 and 12).
     try renderRow(gpa, &out, "echo hello world", .{ .query = "ec wo", .start = 0, .end = 8 });
     try std.testing.expectEqualStrings("\x1b[0;1;4;32mec\x1b[0;1;32mho\x1b[0m hel\x1b[0m", out.items);
 

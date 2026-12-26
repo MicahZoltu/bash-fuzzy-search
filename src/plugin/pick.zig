@@ -1,5 +1,3 @@
-//! The `pick` subcommand, its diagnostics, and the stderr writer the plugin root's own lines go through as well.
-
 const std = @import("std");
 const abi = @import("../bash/abi.zig");
 const symbols = @import("../bash/syms.zig");
@@ -19,23 +17,17 @@ extern "c" fn strdup(text: [*:0]const u8) ?[*:0]u8;
 
 extern "c" fn free(ptr: ?*anyopaque) void;
 
-/// `char **environ`, the environment the shell was started with: read here, at the composition root, and handed to the picker child rather than read again inside the adapter.
 extern "c" var environ: envp.Environment;
 
-/// The one line `pick` writes when the reload left nothing to pick, whether the shell handed back no history list at all or an empty one, so an empty history never reaches the wire.
 const empty_history_message = "bash_history_autocomplete: history is empty\n";
 
-/// The one line `pick` writes when an allocation fails.
 const out_of_memory_message = "bash_history_autocomplete: out of memory\n";
 
-/// The one line `pick` writes when the reply names an index past the list the picker was sent.
 const out_of_range_message = "bash_history_autocomplete: the picker answered with an index outside the list it was sent\n";
 
 /// The most prompt-line bytes `pick` passes the picker, well below Linux's 128 KiB `MAX_ARG_STRLEN` so `execve` cannot fail with `E2BIG` over the query; the cut can split a multibyte character.
 const query_max_bytes: usize = 65536;
 
-/// Writes `bytes` to the shell's stderr, the plugin's one diagnostic channel: `pick`'s own lines, the root's load, missing-symbol, version, usage and unload lines, and everything `outcome` formats go through here.
-/// A failure of this write has nowhere left to be reported and a write that reports no progress ends the attempt, so a descriptor that accepts nothing cannot spin the loop forever.
 pub fn writeStderr(bytes: []const u8) void {
     var off: usize = 0;
     while (off < bytes.len) {
@@ -51,8 +43,6 @@ pub fn writeStderr(bytes: []const u8) void {
     }
 }
 
-/// The whole prompt line, read straight out of `rl_line_buffer` to the `rl_end` bytes readline reports, regardless of where the point is: null on a null buffer or a negative end, and `""` when `end == 0` over a non-null buffer.
-/// The slice aliases readline's live buffer, so it is valid only until readline next mutates it.
 fn wholeLine(s: *const Syms) ?[]const u8 {
     const buffer = s.line_buffer.* orelse return null;
     const end = s.end.*;
@@ -61,9 +51,6 @@ fn wholeLine(s: *const Syms) ?[]const u8 {
     return buffer[0..@intCast(end)];
 }
 
-/// The `pick` subcommand: reloads the history, runs the picker, applies its reply.
-/// Every failure writes one diagnostic line and returns 0, so a `bind -x` widget never errors the prompt.
-/// The reload replaces the in-memory list with the history file, so a command not yet appended with `history -a` is dropped.
 pub fn pick(s: *const Syms, gpa: std.mem.Allocator) c_int {
     const histfile = s.get_string_value("HISTFILE") orelse {
         writeStderr("bash_history_autocomplete: no HISTFILE is set, so there is no history file to read\n");
@@ -115,7 +102,6 @@ pub fn pick(s: *const Syms, gpa: std.mem.Allocator) c_int {
             return 0;
         },
     };
-    // The shell is blocked inside `pick`, so the history list cannot change between the marshal and this reply: an index past that list can only be one the picker was never sent, which only a foreign or wrapper `bash-fuzzy-history-search` on `PATH` answers with.
     switch (reply) {
         .accept => |index| {
             const text = store.entryTextAt(s, index) orelse {
@@ -132,7 +118,6 @@ pub fn pick(s: *const Syms, gpa: std.mem.Allocator) c_int {
                 return 0;
             }
             var point_buf: [32]u8 = undefined;
-            // A usize in decimal is at most 20 digits, which with the sentinel fits the 32-byte buffer, so the formatter cannot fail here.
             const point_text = std.mem.printSentinel(&point_buf, "{d}", .{text.len}, 0) catch unreachable;
             const point_copy = strdup(point_text.ptr) orelse {
                 writeStderr(out_of_memory_message);
@@ -192,7 +177,6 @@ test "the whole prompt line is read from the buffer regardless of the point" {
     try std.testing.expect(wholeLine(&s) == null);
 }
 
-/// The `HISTFILE` a pick test's fake history reports, so `pick` has a history file to reload.
 const pick_histfile: [*:0]const u8 = "/tmp/pick-hist";
 
 /// Spells the query variable's name out in the script rather than importing it, so the test fails if the name the plugin sets stops being the one the picker reads.
@@ -203,13 +187,11 @@ fn recordingPickerScript(gpa: std.mem.Allocator, tmp: *std.testing.TmpDir, dir_n
     return std.fmt.allocPrintSentinel(gpa, "#!/bin/sh\ncat >/dev/null || exit 1\nprintf '%s\\n' \"$#\" > '{s}/{s}/count'\nprintf '%s' \"$1\" > '{s}/{s}/arg'\nprintf '%s' \"$BASH_HISTORY_AUTOCOMPLETE_QUERY\" > '{s}/{s}/query'\nprintf 'c\\n'\n", .{ root, dir_name, root, dir_name, root, dir_name }, 0);
 }
 
-/// A `pick` call's status and the diagnostic bytes it wrote to stderr.
 const PickResult = struct {
     status: c_int,
     message: []const u8,
 };
 
-// The pipe, duplicate, close and read calls a pick test makes around one `pick` call.
 extern "c" fn pipe(fds: [*]c_int) c_int;
 extern "c" fn dup2(oldfd: c_int, newfd: c_int) c_int;
 extern "c" fn close(fd: c_int) c_int;
@@ -235,14 +217,12 @@ fn pickCapturingStderr(s: *const Syms, gpa: std.mem.Allocator, buf: []u8) PickRe
     return .{ .status = status, .message = buf[0..len] };
 }
 
-/// One `pick` run over a fake history and readline: the fake history the plugin reads and the `PATH` element holding the picker script it runs.
 const PickFixture = struct {
     gpa: std.mem.Allocator,
     history: fake_history.FakeHistory = .{ .histfile = pick_histfile },
     readline: fake_readline.FakeReadline = .{},
     picker_dir: [:0]u8,
 
-    /// Writes `script` as `bash-fuzzy-history-search` in a directory named `dir_name` under `tmp`, so `pick` resolves it through the shell's `PATH`.
     fn init(gpa: std.mem.Allocator, tmp: *std.testing.TmpDir, dir_name: []const u8, script: []const u8) !PickFixture {
         return .{ .gpa = gpa, .picker_dir = try picker_child.makeDir(gpa, tmp, dir_name, script) };
     }
@@ -251,7 +231,6 @@ const PickFixture = struct {
         self.gpa.free(self.picker_dir);
     }
 
-    /// Runs one `pick` over a history holding `lines` with the fixture's picker script, and returns the status and the diagnostic bytes it wrote into `buf`.
     fn run(self: *PickFixture, lines: []const [*:0]u8, buf: []u8) PickResult {
         var s = self.readline.syms();
         self.history.install(&s);
@@ -431,7 +410,6 @@ test "pick cuts a prompt line longer than the bound to it and still starts the p
     defer fixture.deinit();
     fixture.history.lines_read_from_file = 1;
 
-    // A line twice the bound, cycling through the alphabet so a cut anywhere but the bound shows in the query the child reads.
     const over_long = try gpa.allocSentinel(u8, query_max_bytes * 2, 0);
     defer gpa.free(over_long);
     for (over_long, 0..) |*byte, i| byte.* = 'a' + @as(u8, @intCast(i % 26));
@@ -449,7 +427,6 @@ test "pick cuts a prompt line longer than the bound to it and still starts the p
     const arg = try tmp.dir.readFileAlloc(io, "over/arg", gpa, .limited(16));
     defer gpa.free(arg);
     try std.testing.expectEqualStrings("", arg);
-    // The read is capped one byte above the bound, so a query carrying the whole line would be a read failure rather than a mismatch.
     const query = try tmp.dir.readFileAlloc(io, "over/query", gpa, .limited(query_max_bytes + 1));
     defer gpa.free(query);
     try std.testing.expectEqualStrings(over_long[0..query_max_bytes], query);

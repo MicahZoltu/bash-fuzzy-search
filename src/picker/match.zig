@@ -1,12 +1,8 @@
-//! The picker's matching: the query words a line is searched for, the newest-first match list, and the selection arithmetic over it.
-//! Pure: no I/O, no libc and no bash or readline ABI.
-
 const std = @import("std");
 const wire = @import("../wire.zig");
 
 const Entry = wire.Entry;
 
-/// One match: `index` is the entry's bash history index, the value the reply carries.
 pub const Match = struct {
     index: usize,
 };
@@ -35,7 +31,6 @@ pub fn findWord(line: []const u8, from: usize, word: []const u8) ?usize {
     return null;
 }
 
-/// Whether every space-separated word of `query` occurs in `line` as one contiguous ASCII-case-insensitive run, each starting at or after the end of the previous word's run so runs never overlap; an empty or all-space query matches every line.
 pub fn matchesQuery(line: []const u8, query: []const u8) bool {
     var at: usize = 0;
     var from: usize = 0;
@@ -58,14 +53,11 @@ pub fn computeMatches(gpa: std.mem.Allocator, entries: []const Entry, query: []c
     return list.toOwnedSlice(gpa);
 }
 
-/// Null when no match is shown; a stale `sel` clamps the way `windowTop` clamps it.
 pub fn selectedIndex(matches: []const Match, sel: usize) ?usize {
     if (matches.len == 0) return null;
     return matches[@min(sel, matches.len - 1)].index;
 }
 
-/// The selection after Up or Down among `n` matches: it moves one match and clamps at the first and last, so a held arrow key stops at either end instead of wrapping.
-/// A `sel` at or past `n` clamps to the last match before the move, the way `windowTop` clamps it, so both directions start from the last match; an empty list has no selection to move.
 pub fn moveSelection(sel: usize, n: usize, down: bool) usize {
     if (n == 0) return 0;
     const s = @min(sel, n - 1);

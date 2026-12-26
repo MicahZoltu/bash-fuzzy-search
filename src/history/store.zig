@@ -1,6 +1,3 @@
-//! The history list and history file operations `pick` runs: the delete loop, the reload, the rewrite and the picker's input stream, over the entries the readline history table holds.
-//! Thin over `*const Syms`, so a test drives each one through a fake `Syms` and the library links no history symbol.
-
 const std = @import("std");
 const wire = @import("../wire.zig");
 const abi = @import("../bash/abi.zig");
@@ -10,8 +7,6 @@ const symbols = @import("../bash/syms.zig");
 
 const Syms = symbols.Syms;
 
-/// The highest index in `entries` whose entry text matches `text` byte for byte, or null when none does; `text` must be non-empty, which `deleteHistoryText` meets by returning before it calls this, and an entry with no text is skipped.
-/// Each entry is read at most `text.len + 1` bytes, so an entry longer than `text` is passed over without reading on.
 fn lastMatchingIndex(entries: []const *abi.HistEntry, text: []const u8) ?usize {
     var i = entries.len;
     while (i > 0) {
@@ -23,8 +18,6 @@ fn lastMatchingIndex(entries: []const *abi.HistEntry, text: []const u8) ?usize {
     return null;
 }
 
-/// Deletes every history entry whose text matches `text` byte for byte and returns how many went, touching no file; `pick` rewrites the file afterwards when this returns non-zero.
-/// `text` must be non-empty, or an entry that stores no text would be deleted by it.
 pub fn deleteHistoryText(s: *const Syms, text: []const u8) usize {
     if (text.len == 0) return 0;
     var removed: usize = 0;
@@ -41,12 +34,10 @@ pub fn deleteHistoryText(s: *const Syms, text: []const u8) usize {
     }
 }
 
-/// Moves readline's history position back inside the shortened list, as bash's own `history -d` does, so the next Up recalls an entry instead of ringing the bell.
 fn clampHistoryPos(s: *const Syms) void {
     if (s.where_history() > s.history_length.*) _ = s.history_set_pos(s.history_length.*);
 }
 
-/// The ways building the picker's input stream can fail, each with its own diagnostic in `pick`, so an allocation failure is not reported as an entry without text and a history too large for the picker is not reported as either.
 const HistoryMarshalError = error{ MissingEntryText, OutOfMemory, HistoryTooLarge };
 
 /// Builds the picker's stdin from `entries` in list order, so frame `i` is history index `i`; an entry with no text fails the marshal, since a skipped frame would shift every later index.
@@ -65,7 +56,6 @@ pub fn marshalHistoryEntries(gpa: std.mem.Allocator, entries: []const *abi.HistE
     return wire.marshalEntries(gpa, texts.items);
 }
 
-/// The text of the entry at `index` in the shell's history list, or null when the list is absent or `index` is past the end; the list is bounded by both its null terminator and `history_length`.
 pub fn entryTextAt(s: *const Syms, index: usize) ?[:0]const u8 {
     const history_list = s.history_list() orelse return null;
     const entries = symbols.historyEntries(history_list, s.history_length.*);
@@ -74,7 +64,6 @@ pub fn entryTextAt(s: *const Syms, index: usize) ?[:0]const u8 {
     return std.mem.span(line);
 }
 
-/// Reloads the in-memory history list from `histfile` and resets `history_lines_this_session` so the next `history -a` writes nothing again.
 pub fn refreshHistory(s: *const Syms, histfile: [*:0]const u8) void {
     s.clear_history();
     const read_ok = s.read_history(histfile) == 0;
@@ -83,11 +72,8 @@ pub fn refreshHistory(s: *const Syms, histfile: [*:0]const u8) void {
     s.using_history();
 }
 
-/// The ways `persistHistory` can fail: `write_history` returned non-zero, so the shortened list did not reach the file.
 const HistoryPersistError = error{HistoryWriteFailed};
 
-/// Writes the list back to `histfile` after a pull of what other shells appended, and leaves both line counters as the next prompt needs them.
-/// The offset becomes `counters.EntryLines` over the entries written, and a failed write leaves the post-pull count instead.
 pub fn persistHistory(s: *const Syms, histfile: [*:0]const u8) HistoryPersistError!void {
     const pulled = s.read_history_range(histfile, s.history_lines_in_file.*, -1) == 0;
     s.using_history();
@@ -388,7 +374,6 @@ test "a reload reads the file, takes the lines just read as the file offset and 
 
     refreshHistory(&s, &histfile);
 
-    // The list is cleared and read before the position is reset, so the next submitted line appends to the reloaded list instead of blanking entry 1.
     try std.testing.expectEqualSlices(fake_history.Call, &.{ .clear, .read, .using }, h.calls[0..h.call_count]);
     try std.testing.expectEqualStrings("/tmp/hist", h.path.?);
 
@@ -404,7 +389,6 @@ test "a failed reload sets the file offset to zero rather than to a counter a re
     refreshHistory(&s, &histfile);
 
     try std.testing.expectEqualSlices(fake_history.Call, &.{ .clear, .read, .using }, h.calls[0..h.call_count]);
-    // Readline 8.2 zeroes that counter before it opens the file, so a real failed read agrees with the 0 set here; the plugin sets it itself so the offset does not depend on that.
     try std.testing.expectEqual(@as(c_int, 0), h.lines_in_file);
     try std.testing.expectEqual(@as(c_int, 0), h.lines_this_session);
 }
@@ -424,7 +408,6 @@ test "a rewrite sets the file offset to the lines the entries take, not to the t
     try std.testing.expectEqual(@as(c_int, 7), h.range_from);
     try std.testing.expectEqual(@as(c_int, -1), h.range_to);
 
-    // The three entries take 1, 3 and 1 lines, which is what readline counts for the file written with a `#<epoch>` line before each entry: the entries' own newlines are counted and the timestamp lines are not.
     try std.testing.expectEqual(@as(c_int, 5), h.lines_in_file);
     try std.testing.expectEqual(@as(c_int, 0), h.lines_this_session);
 
@@ -486,7 +469,6 @@ test "a rewrite sets history_lines_in_file, the offset history -n passes, and le
     var first = "echo one".*;
     var multi = "cat <<EOF\nhello\nEOF".*;
     var last = "echo last".*;
-    // The pull starts at the offset the shell holds and scans a file of 11 non-timestamp lines, which readline records in history_lines_read_from_file; the rewritten file holds 1 + 3 + 1 = 5 lines.
     var h: fake_history.FakeHistory = .{ .lines_in_file = 7, .lines_read_from_file = 2, .range_lines_scanned = 11 };
     h.setLines(&.{ &first, &multi, &last });
     const s = h.syms();
@@ -495,7 +477,6 @@ test "a rewrite sets history_lines_in_file, the offset history -n passes, and le
     try persistHistory(&s, &histfile);
 
     try std.testing.expectEqual(@as(c_int, 7), h.range_from);
-    // The offset must not be taken from history_lines_read_from_file, which only records the pull's scan and is overwritten by the next read.
     try std.testing.expectEqual(@as(c_int, 5), h.lines_in_file);
     try std.testing.expectEqual(@as(c_int, 11), h.lines_read_from_file);
 }
@@ -522,7 +503,6 @@ test "a HISTFILESIZE that names no line limit truncates nothing" {
 test "an entry with no text adds no line to the count" {
     var first = "a".*;
     var last = "b\nb2".*;
-    // A null entry counts no line, and `marshalHistoryEntries` would fail this list before `persistHistory` saw it.
     var first_entry = abi.HistEntry{ .line = &first, .timestamp = null, .data = null };
     var blank_entry = abi.HistEntry{ .line = null, .timestamp = null, .data = null };
     var last_entry = abi.HistEntry{ .line = &last, .timestamp = null, .data = null };
@@ -574,7 +554,6 @@ test "a pull that appends an entry is counted in the offset the rewrite sets" {
 test "a failed pull leaves the file offset where it was instead of taking a counter the pull never set" {
     var first = "echo one".*;
     var last = "echo two".*;
-    // The pull fails as readline does when the file has gone missing, and the stale 12 it never set must not become the offset: a stale-low offset would make the next `history -n` re-read lines already in memory.
     var h: fake_history.FakeHistory = .{ .range_rc = 2, .lines_in_file = 9, .lines_read_from_file = 12, .lines_this_session = 3, .write_rc = -1 };
     h.setLines(&.{ &first, &last });
     const s = h.syms();
@@ -594,7 +573,6 @@ test "an index past the history list reads no entry" {
     h.setLines(&.{ &one_text, &one_text });
     const s = h.syms();
 
-    // The fixture holds two entries, both "echo one", oldest first.
     try std.testing.expect(entryTextAt(&s, 0) != null);
     try std.testing.expectEqualStrings("echo one", entryTextAt(&s, 1).?);
 

@@ -1,61 +1,45 @@
-//! An in-memory stand-in for the listing helper `src/dir/spawn.zig` forks: the directory cache is driven through its own port with no child forked and no pipe opened, so its state machine is exercised in memory and answers at the moment the test says.
-//! `seedListing` and `seedInFlight` drive a cache through its own API over this fake, so a test seeds a listing without reaching into the cache's representation.
-
 const std = @import("std");
 const ports = @import("../dir/ports.zig");
 const line_request = @import("line_request.zig");
 const Cache = @import("../dir/cache.zig").Cache;
 
-/// What one `drain` of a fake helper hands the cache.
 pub const Step = union(enum) {
-    /// Bytes of the helper's stream, copied into the caller's buffer, which must hold them all.
     data: []const u8,
     end,
     would_block,
     failed,
 };
 
-/// One helper the fake started: the path it lists, the steps its drains answer with, and what the cache did with it.
 pub const Started = struct {
     pid: c_int,
     fd: c_int,
-    /// The path the cache handed `start`, which aliases the cache's key buffer and lives as long as that key stands.
     path: []const u8,
-    /// The steps this helper's drains answer with, and how many of them the cache has taken.
     steps: []const Step = &.{},
     at: usize = 0,
-    /// How this helper's child ends, which the settle that collects it reports.
     exit: ports.Exit = .ok,
     settled: bool = false,
     abandoned: bool = false,
-    /// Whether the cache collected this helper's child at the prompt's end, which the fake does whatever `alive_collects` still counts.
     collected: bool = false,
 };
 
-/// How many helpers one fake records: enough for a test that starts a second helper over an abandoned first.
 const max_started = 8;
 
-/// A fake listing helper over plain memory: every operation of the port is recorded in `started` instead of touching a process or a pipe.
 pub const FakeHelper = struct {
-    /// The steps the next helper a `start` makes answers its drains with; a helper whose steps run out writes nothing more, so an empty list is a helper that never answers.
     steps: []const Step = &.{},
-    /// How the children the next `start` makes end, so a test drives a listing a child tore or abandoned partway.
     exit: ports.Exit = .ok,
-    /// How many `settle` or `abandon` calls still find the child alive, so a test drives the cache's handling of a child the kernel has not finished collecting: each keeps the helper in the slot as `.reaping` with its pid, and at zero both report it collected as a fake that holds no child does.
+    /// How many `settle` or `abandon` calls still find the child alive: each keeps the helper `.reaping` with its pid, and at zero both report it collected as a fake that holds no child does.
     alive_collects: usize = 0,
-    /// Whether `collect`'s bounded poll gives up on the child, returning the `.reaping` helper a real poll that timed out does, so a test drives what the cache keeps after the prompt's end while the child it polls for has not exited.
+    /// Whether `collect`'s bounded poll gives up on the child, returning the pid a real poll that timed out returns.
     collect_gives_up: bool = false,
     started: [max_started]Started = undefined,
     count: usize = 0,
     next_pid: c_int = 900,
     next_fd: c_int = 40,
 
-    /// The port the cache drives, which holds a pointer to this fake: the fake must not move once the port has been taken.
     pub fn port(self: *FakeHelper) ports.Lifecycle {
         return .{ .ctx = self, .start = &start, .drain = &drain, .settle = &settle, .abandon = &abandon, .collect = &collect };
     }
 
-    /// The record of the helper a `start` made at `index`, so a test names the one it means.
     pub fn at(self: *const FakeHelper, index: usize) *const Started {
         std.debug.assert(index < self.count);
         return &self.started[index];
@@ -124,35 +108,34 @@ pub const FakeHelper = struct {
         return .{ .uncollected = .{ .reaping = .{ .pid = started.pid } } };
     }
 
-    fn abandon(ctx: ?*anyopaque, helper: ports.Helper) ports.Helper {
+    fn abandon(ctx: ?*anyopaque, helper: ports.Helper) ?ports.Reaping {
         const self = fromCtx(ctx);
         switch (helper) {
-            .none => return .none,
+            .none => return null,
             .reading, .reaping => {},
         }
         const started = self.record(pidOf(helper));
         started.abandoned = true;
-        if (self.alive_collects == 0) return .none;
+        if (self.alive_collects == 0) return null;
         self.alive_collects -= 1;
-        return .{ .reaping = .{ .pid = started.pid } };
+        return .{ .pid = started.pid };
     }
 
-    /// A collect waits the child out, so the fake reports it collected however many collects were scripted to find it alive, and ends the count; `collect_gives_up` returns the `.reaping` helper a bounded poll that timed out does.
-    fn collect(ctx: ?*anyopaque, helper: ports.Helper) ports.Helper {
+    /// A collect waits the child out, so the fake reports it collected however many collects were scripted to find it alive, and ends the count; `collect_gives_up` returns the pid a bounded poll that timed out does.
+    fn collect(ctx: ?*anyopaque, helper: ports.Helper) ?ports.Reaping {
         const self = fromCtx(ctx);
         switch (helper) {
-            .none => return .none,
+            .none => return null,
             .reading, .reaping => {},
         }
         const started = self.record(pidOf(helper));
-        if (self.collect_gives_up) return .{ .reaping = .{ .pid = started.pid } };
+        if (self.collect_gives_up) return .{ .pid = started.pid };
         started.collected = true;
         self.alive_collects = 0;
-        return .none;
+        return null;
     }
 };
 
-/// The pid of a helper the cache handed to one of the fake's operations, which is always one the fake started.
 fn pidOf(helper: ports.Helper) c_int {
     return switch (helper) {
         .reading => |pipe| pipe.pid,
@@ -161,15 +144,13 @@ fn pidOf(helper: ports.Helper) c_int {
     };
 }
 
-/// Starts a listing for the directory `line` names and drains `stream` to its end, so the cache holds a complete listing for that line with no child forked.
-pub fn seedListing(cache: *Cache, fake: *FakeHelper, line: []const u8, stream: []const u8) void {
+pub fn seedListing(cache: *Cache, fake: *FakeHelper, line: []const u8, stream: []const u8, now: u64) void {
     const steps: []const Step = if (stream.len == 0) &.{.end} else &.{ .{ .data = stream }, .end };
-    seedInFlight(cache, fake, line, steps);
+    seedInFlight(cache, fake, line, steps, now);
     cache.refresh();
 }
 
-/// Starts a listing for the directory `line` names and leaves it in flight, answering the cache's drains with `steps`, so a test decides when the listing answers.
-pub fn seedInFlight(cache: *Cache, fake: *FakeHelper, line: []const u8, steps: []const Step) void {
+pub fn seedInFlight(cache: *Cache, fake: *FakeHelper, line: []const u8, steps: []const Step, now: u64) void {
     fake.steps = steps;
-    cache.start(line_request.request(line));
+    cache.start(line_request.request(line), now);
 }

@@ -15,7 +15,10 @@ const read_bytes = 1024;
 /// The bytes one redisplay drains from an in-flight helper before leaving the rest for the next redisplay, so a large directory cannot stall a keystroke.
 const drain_budget_bytes = 16 * 1024;
 
-/// How long a listing may go unanswered before the hint gives up on it: longer than the child's own 2 s alarm, so a slow but healthy directory still answers.
+/// The most the give-up redisplay reads from the listing it abandons: the budget itself bounds the read whatever the child still writes or the pipe still holds, and it exceeds the store's byte budget so the drain can reach a store's worth of names in one go.
+const give_up_drain_bytes = 64 * 1024;
+
+/// How long a listing may go unanswered before the hint gives up on it: longer than the child's own 2 s alarm, so a directory slower than the alarm answers only from the frames the child emitted before the kill.
 const give_up_ns: u64 = 3 * std.time.ns_per_s;
 
 /// How many abandoned children the cache tracks at once before it drops the oldest; bash's `SIGCHLD` handler reaps a child the cache has forgotten.
@@ -41,6 +44,9 @@ pub const Answer = union(enum) {
 
 /// `listed` answers from the complete frames received, however early the stream ended (the child cut off mid-frame, or the redisplay giving up on the listing); `failed` answers nothing.
 const Listing = enum { in_flight, listed, failed };
+
+/// How a drain of the helper's pipe ended: the stream reached its end and the helper was settled, the drain stopped with the stream unfinished, or a read failed.
+const Drained = enum { ended, stopped, failed };
 
 const Held = struct {
     len: usize,
@@ -90,10 +96,19 @@ pub const Cache = struct {
             .read_only => return .waiting,
             .launching => |now| if (!giveUp(now -| self.requested)) return .waiting,
         }
+        self.drainGiveUp();
         self.abandon();
         self.pending_len = 0;
         self.mark(.listed);
         return self.listedAnswer(wanted);
+    }
+
+    /// Takes the frames the helper already wrote before the listing is abandoned, so a directory the store can hold is not cut at one redisplay's budget; a read that fails here settles the key as the deadline does, from the frames received.
+    fn drainGiveUp(self: *Cache) void {
+        switch (self.helper) {
+            .reading => |pipe| _ = self.pull(pipe, give_up_drain_bytes),
+            .none, .reaping => {},
+        }
     }
 
     fn listedAnswer(self: *Cache, wanted: line_policy.Wanted) Answer {
@@ -116,23 +131,34 @@ pub const Cache = struct {
             .held => |held| held,
         };
         if (held.state != .in_flight) return;
-        var budget: usize = drain_budget_bytes;
-        while (budget > 0) {
-            switch (self.lifecycle.drain(self.lifecycle.ctx, reading.fd, &self.scratch)) {
+        switch (self.pull(reading, drain_budget_bytes)) {
+            .failed => {
+                self.abandon();
+                self.mark(.failed);
+            },
+            .ended, .stopped => {},
+        }
+    }
+
+    /// Reads up to `budget` bytes from the helper's pipe and feeds every complete frame, settling the helper when the stream ends.
+    fn pull(self: *Cache, pipe: ports.Pipe, budget: usize) Drained {
+        var left = budget;
+        while (left > 0) {
+            switch (self.lifecycle.drain(self.lifecycle.ctx, pipe.fd, &self.scratch)) {
                 .data => |bytes| {
-                    if (bytes.len == 0) return;
-                    budget -|= bytes.len;
+                    if (bytes.len == 0) return .stopped;
+                    left -|= bytes.len;
                     self.feed(bytes);
                 },
-                .end => return self.settleHelper(),
-                .would_block => return,
-                .failed => {
-                    self.abandon();
-                    self.mark(.failed);
-                    return;
+                .end => {
+                    self.settleHelper();
+                    return .ended;
                 },
+                .would_block => return .stopped,
+                .failed => return .failed,
             }
         }
+        return .stopped;
     }
 
     fn settleHelper(self: *Cache) void {
@@ -678,4 +704,54 @@ test "a listing filling the byte budget is drained in a bounded number of redisp
     try std.testing.expectEqual(@as(u8, '/'), line[line.len - 1]);
     try std.testing.expectEqual(Answer.none, cache.answer(line_request.expectWanted("ls b"), launching));
     cache.clear();
+}
+
+test "the give-up redisplay drains the frames the helper wrote past one redisplay's budget" {
+    const name_len = 40;
+    const entries = 600;
+    const frame_len = name_len + 2;
+    const stream_len = entries * frame_len;
+    var stream: [stream_len]u8 = undefined;
+    var late_name: [name_len]u8 = undefined;
+    var at: usize = 0;
+    for (0..entries) |i| {
+        var name_buf: [name_len]u8 = undefined;
+        if (i == entries - 1) {
+            @memcpy(&late_name, try std.fmt.bufPrint(&name_buf, "z{d:0>39}", .{i}));
+        } else {
+            _ = try std.fmt.bufPrint(&name_buf, "a{d:0>39}", .{i});
+        }
+        @memcpy(stream[at..][0..name_len], &name_buf);
+        at += name_len;
+        stream[at] = frames.dir_marker;
+        at += 1;
+        stream[at] = 0;
+        at += 1;
+    }
+    try std.testing.expect(stream_len > drain_budget_bytes);
+
+    var steps: [stream_len / read_bytes + 2]fake_helper.Step = undefined;
+    var step_count: usize = 0;
+    var off: usize = 0;
+    while (off < stream_len) {
+        const take = @min(read_bytes, stream_len - off);
+        steps[step_count] = .{ .data = stream[off..][0..take] };
+        step_count += 1;
+        off += take;
+    }
+    steps[step_count] = .end;
+    step_count += 1;
+
+    var fake: fake_helper.FakeHelper = .{};
+    var cache: Cache = .{ .lifecycle = fake.port() };
+    fake_helper.seedInFlight(&cache, &fake, "ls ", steps[0..step_count], 0);
+    cache.refresh();
+    try std.testing.expect(cache.candidates.count < entries);
+    try std.testing.expectEqual(Answer.waiting, cache.answer(line_request.expectWanted("ls z"), .read_only));
+
+    var line_buf: [8 + name_len]u8 = undefined;
+    const expected = try std.fmt.bufPrint(&line_buf, "ls {s}/", .{&late_name});
+    const answer = cache.answer(line_request.expectWanted("ls z"), .{ .launching = give_up_ns });
+    try std.testing.expectEqualStrings(expected, answer.line);
+    try std.testing.expectEqual(@as(usize, entries), cache.candidates.count);
 }

@@ -79,7 +79,7 @@ With no matches, Enter and Delete close bash-fuzzy-history-search the way Esc do
 
 ## Hint Plugin in Bash
 
-The plugin draws the rest of a past command that starts with what you typed, in dim text after the cursor. A `cd ` or `ls ` line instead completes the last word from the directory you are typing in, read in the background so a slow directory only delays the hint; those lines never fall back to history. A directory suggestion ends with `/`, and for `ls ` directories rank ahead of files.
+The plugin draws the rest of a past command that starts with what you typed, in dim text after the cursor. A `cd ` or `ls ` line instead completes the last word from the directory you are typing in, read in the background; a directory slow enough to be cut off answers from the names read so far. Those lines never fall back to history. A directory suggestion ends with `/`, and for `ls ` directories rank ahead of files.
 
 A hint understands `~`, `./` and `../`, and skips earlier short options such as `-l`, `-la` and `-l -a`; a long option or any other form produces no hint.
 

@@ -1,4 +1,5 @@
 const std = @import("std");
+
 const frames = @import("frames.zig");
 const line_policy = @import("line_policy.zig");
 const policy = @import("policy.zig");
@@ -45,8 +46,8 @@ pub const Candidates = struct {
     dirs: [max_entries]bool = undefined,
     count: usize = 0,
 
-    fn usedBytes(self: *const Candidates) usize {
-        return if (self.count == 0) 0 else self.ends[self.count - 1];
+    fn bytesAt(self: *const Candidates, count: usize) usize {
+        return if (count == 0) 0 else self.ends[count - 1];
     }
 
     fn entryAt(self: *const Candidates, i: usize) frames.Frame {
@@ -60,25 +61,26 @@ pub const Candidates = struct {
 
         var at: usize = 0;
         while (at < self.count and !ranksAhead(frame, self.entryAt(at))) at += 1;
-        const evict = self.count >= max_entries;
-        if (evict and at == self.count) return;
-        const used = self.usedBytes();
-        const freed = if (evict) self.entryAt(self.count - 1).name.len else 0;
-        if (used - freed + frame.name.len > max_listing_bytes) return;
+        // Both caps drop the worst-ranked entries and never one that ranks ahead of the incoming frame: the count cap forces one out, then the byte budget as many more as it needs.
+        var kept = self.count - @intFromBool(self.count >= max_entries);
+        if (kept < at) return;
+        while (self.bytesAt(kept) + frame.name.len > max_listing_bytes) {
+            if (kept == at) return;
+            kept -= 1;
+        }
 
-        const count = if (evict) self.count - 1 else self.count;
         const insert_off = if (at == 0) 0 else self.ends[at - 1];
-        var i = count;
+        const tail_len = self.bytesAt(kept) - insert_off;
+        if (tail_len > 0) std.mem.copyBackwards(u8, self.bytes[insert_off + frame.name.len ..][0..tail_len], self.bytes[insert_off..][0..tail_len]);
+        @memcpy(self.bytes[insert_off..][0..frame.name.len], frame.name);
+        var i = kept;
         while (i > at) : (i -= 1) {
             self.ends[i] = self.ends[i - 1] + frame.name.len;
             self.dirs[i] = self.dirs[i - 1];
         }
-        const tail_len = used - freed - insert_off;
-        if (tail_len > 0) std.mem.copyBackwards(u8, self.bytes[insert_off + frame.name.len ..][0..tail_len], self.bytes[insert_off..][0..tail_len]);
-        @memcpy(self.bytes[insert_off..][0..frame.name.len], frame.name);
         self.ends[at] = insert_off + frame.name.len;
         self.dirs[at] = frame.is_dir;
-        self.count = count + 1;
+        self.count = kept + 1;
     }
 
     pub fn select(self: *const Candidates, req: line_policy.Request) ?frames.Frame {
@@ -360,6 +362,30 @@ test "the entry cap keeps the best names whatever order they arrive in" {
     try std.testing.expectEqual(@as(usize, max_entries), late.count);
 }
 
+test "the byte budget evicts the worst-ranked names to admit a better one that arrives last" {
+    const home = "/home/u";
+    const full = max_listing_bytes / policy.ghost_max_bytes;
+    var state: Candidates = .{};
+    var names: [full][policy.ghost_max_bytes]u8 = undefined;
+    for (0..full) |i| {
+        const name = try std.fmt.bufPrint(&names[i], "m{d:0>511}", .{i});
+        state.feed(.{ .name = name, .is_dir = false });
+    }
+    var buf: [8 + policy.ghost_max_bytes]u8 = undefined;
+    var line_buf: [8 + policy.ghost_max_bytes]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, full), state.count);
+    try std.testing.expect(completeWith(&buf, "ls a", home, &state) == null);
+
+    state.feed(.{ .name = "apple", .is_dir = false });
+    try std.testing.expectEqual(@as(usize, full), state.count);
+    try std.testing.expectEqualStrings("ls apple", completeWith(&buf, "ls a", home, &state).?);
+
+    const displaced = try std.fmt.bufPrint(&line_buf, "ls {s}", .{names[full - 1]});
+    try std.testing.expect(completeWith(&buf, displaced, home, &state) == null);
+    const kept = try std.fmt.bufPrint(&line_buf, "ls {s}", .{names[full - 2]});
+    try std.testing.expectEqualStrings(kept, completeWith(&buf, kept, home, &state).?);
+}
+
 test "a directory is kept over a cap-full of files that sort before it" {
     const home = "/home/u";
     var state: Candidates = .{};
@@ -409,18 +435,43 @@ test "a listing past the byte budget drops a name whole rather than clipping it"
     for (kept.name) |byte| try std.testing.expectEqual(@as(u8, 'c'), byte);
 }
 
-test "a directory with hundreds of subdirectories completes a late-alphabet name" {
+test "a directory of hundreds of subdirectories completes a late-alphabet name that arrives last" {
     const home = "/home/u";
+    const subdirs = 300;
     var state: Candidates = .{};
-    var names: [200][8]u8 = undefined;
-    for (0..200) |i| {
-        const name = try std.fmt.bufPrint(&names[i], "dir{d:0>3}", .{i});
+    var names: [subdirs][6]u8 = undefined;
+    for (0..subdirs) |i| {
+        const name = try std.fmt.bufPrint(&names[i], "d{d:0>3}", .{i});
         state.feed(.{ .name = name, .is_dir = true });
     }
-    try std.testing.expectEqual(@as(usize, 200), state.count);
     var buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("cd dir199/", completeWith(&buf, "cd dir199", home, &state).?);
-    try std.testing.expectEqualStrings("ls dir199/", completeWith(&buf, "ls dir199", home, &state).?);
+    try std.testing.expect(completeWith(&buf, "cd zzz", home, &state) == null);
+
+    // The listing fits both caps, so a store that truncated a directory of a few hundred names, or whose rank order put a late name last but dropped it, would fail this test.
+    state.feed(.{ .name = "zzz", .is_dir = true });
+    try std.testing.expectEqual(@as(usize, subdirs + 1), state.count);
+    try std.testing.expectEqualStrings("cd zzz/", completeWith(&buf, "cd zzz", home, &state).?);
+    try std.testing.expectEqualStrings("ls zzz/", completeWith(&buf, "ls zzz", home, &state).?);
+    try std.testing.expectEqualStrings("cd d000/", completeWith(&buf, "cd d000", home, &state).?);
+    try std.testing.expectEqualStrings("cd d299/", completeWith(&buf, "cd d299", home, &state).?);
+}
+
+test "a listing at the entry cap completes a late-alphabet name that arrives last" {
+    const home = "/home/u";
+    var state: Candidates = .{};
+    var names: [max_entries - 1][6]u8 = undefined;
+    for (0..max_entries - 1) |i| {
+        const name = try std.fmt.bufPrint(&names[i], "d{d:0>4}", .{i});
+        state.feed(.{ .name = name, .is_dir = true });
+    }
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, max_entries - 1), state.count);
+    try std.testing.expect(completeWith(&buf, "cd zzz", home, &state) == null);
+
+    state.feed(.{ .name = "zzz", .is_dir = true });
+    try std.testing.expectEqual(@as(usize, max_entries), state.count);
+    try std.testing.expectEqualStrings("cd zzz/", completeWith(&buf, "cd zzz", home, &state).?);
+    try std.testing.expectEqualStrings("cd d2046/", completeWith(&buf, "cd d2046", home, &state).?);
 }
 
 test "a listing accumulates across the feeds as the helper's bytes arrive" {

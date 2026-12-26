@@ -1,14 +1,23 @@
-//! The hint's policy: what the typed line, the prompt state and the executed key sequence have to be for a hint to be drawn and accepted.
-//! No readline address and no allocation live here; the table of bindings stays in the plugin, which passes its rows in with the widgets already addressed.
+//! The hint's policy: what the typed line and the prompt state have to be for a hint to be drawn and accepted, how much of the hint the row has room for, and the longest hint one redisplay draws.
+//! Pure: no I/O, no libc and no bash or readline ABI.
 
 const std = @import("std");
-const abi = @import("../bash/abi.zig");
+const render = @import("render.zig");
 
 /// The longest suffix one redisplay draws, in bytes; only printable ASCII is hinted, so one byte is one column.
 pub const ghost_max_bytes: usize = 512;
 
+/// The most bytes one drawn hint takes, `render.seqGhost`'s escape sequences included, so the caller's scratch buffer and the fake the tests read hold a whole sequence.
+pub const ghost_seq_max_bytes: usize = ghost_max_bytes + render.ghost_overhead_bytes;
+
+/// The columns a hint may use on the row, from the cursor column to the right edge less the last column, which is left for the cursor.
+pub fn ghostRoom(cols: i64, cursor_col: i64) usize {
+    const room = cols - @max(cursor_col, 0) - 1;
+    if (room <= 0) return 0;
+    return @intCast(room);
+}
+
 /// Only printable ASCII is hinted: a control byte or a multi-byte character would need display-width accounting the hint does not do, so it is left out of both the typed line and the candidates.
-/// The rules stay separate on purpose from the picker's `sanitize`/`displayWidth` policy, which neutralises control bytes and measures wide characters: the hint paints inside the shell's own line, where it can afford neither, so no module is shared.
 pub fn classifyLine(s: []const u8) bool {
     for (s) |c| {
         if (c < 0x20 or c > 0x7e) return false;
@@ -54,31 +63,15 @@ pub fn ghostAllowed(g: Guards) bool {
     return true;
 }
 
-/// The readline command a widget runs when no hint is on the row and the plugin captured no command for the key it took over, named rather than addressed so the binding table holds no readline address.
-pub const ReadlineDefault = enum {
-    forward_char,
-    end_of_line,
-    complete,
-    newline,
-};
+test "the row's last column is left for the cursor and a cursor past the edge leaves no room" {
+    try std.testing.expectEqual(@as(usize, 72), ghostRoom(80, 7));
 
-pub const Binding = struct {
-    keyseq: [*:0]const u8,
-    widget: abi.CommandFn,
-    default: ReadlineDefault,
-};
+    try std.testing.expectEqual(@as(usize, 0), ghostRoom(80, 79));
+    try std.testing.expectEqual(@as(usize, 0), ghostRoom(80, 90));
 
-/// The number of keymaps the widgets go into; the plugin sizes its map array and its saved-binding rows with it, so a keymap added to one of them and not the other does not compile.
-pub const keymap_count = 2;
-
-/// The index in the row `table[map_index]` of the binding that holds `executing_keyseq`, or null when that map binds no such sequence.
-/// The sequence decides rather than the widget the two aliases of a key share, so a binding the user put on one of them alone survives the plugin.
-pub fn bindingIndex(table: []const []const Binding, map_index: usize, executing_keyseq: []const u8) ?usize {
-    std.debug.assert(map_index < table.len);
-    for (table[map_index], 0..) |binding, i| {
-        if (std.mem.eql(u8, executing_keyseq, std.mem.span(binding.keyseq))) return i;
-    }
-    return null;
+    // Readline reports a negative cursor column before it has placed the cursor, so it counts as the first column.
+    try std.testing.expectEqual(@as(usize, 79), ghostRoom(80, -1));
+    try std.testing.expectEqual(@as(usize, 0), ghostRoom(0, 0));
 }
 
 test "only printable ASCII is hintable" {

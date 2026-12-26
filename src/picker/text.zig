@@ -1,10 +1,18 @@
 //! The picker's text layer: the styled runs a row is drawn from, and the width, wrapping and sanitisation the box measures with.
-//! Pure code: no I/O, no libc and no dependency beyond the standard library and the picker's `match.zig`.
+//! Pure: no I/O, no libc and no bash or readline ABI.
 
 const std = @import("std");
 const match = @import("match.zig");
 
-const Fg = enum { default, cmd, flag, string, variable, comment, op };
+const Fg = enum {
+    default,
+    cmd,
+    flag,
+    string,
+    variable,
+    comment,
+    op,
+};
 
 pub const Style = struct {
     fg: Fg = .default,
@@ -308,12 +316,12 @@ pub fn sanitize(gpa: std.mem.Allocator, line: []const u8) ![]u8 {
 }
 
 /// Marks every byte of each query word's run in `styles`, leaving a line `matchesQuery` rejects marked not at all.
-/// The runs come from the same `nextWord` and `findWord` walk, so the highlight lands only on bytes the matcher matched.
+/// The runs come from the same `nextSpaceWord` and `findWord` walk, so the highlight lands only on bytes the matcher matched.
 pub fn markMatches(line: []const u8, query: []const u8, styles: []Style) void {
     if (!match.matchesQuery(line, query)) return;
     var at: usize = 0;
     var from: usize = 0;
-    while (match.nextWord(query, &at)) |word| {
+    while (match.nextSpaceWord(query, &at)) |word| {
         const pos = match.findWord(line, from, word) orelse break;
         var i = pos;
         while (i < pos + word.len and i < styles.len) : (i += 1) {
@@ -339,7 +347,6 @@ test "sanitize neutralises C1 controls and bidi overrides" {
     try std.testing.expectEqual(bidi_raw.len, bidi.len);
     try std.testing.expectEqualStrings("a   b   c   d   e", bidi);
 
-    // A raw C1 byte that starts no valid sequence is neutralised on its own.
     const raw_c1 = try sanitize(gpa, "ls \x9b" ++ "31m\x9dred");
     defer gpa.free(raw_c1);
     try std.testing.expectEqualStrings("ls  31m red", raw_c1);
@@ -351,7 +358,6 @@ test "sanitize neutralises C1 controls and bidi overrides" {
     defer gpa.free(keep);
     try std.testing.expectEqualStrings(keep_raw, keep);
 
-    // A truncated sequence leaves the lead byte alone and neutralises the orphaned continuation byte.
     const trunc_raw = "a\xe2\x80";
     const trunc = try sanitize(gpa, trunc_raw);
     defer gpa.free(trunc);
@@ -361,7 +367,6 @@ test "sanitize neutralises C1 controls and bidi overrides" {
     defer gpa.free(trunc_again);
     try std.testing.expectEqualStrings(trunc, trunc_again);
 
-    // Sanitising an already sanitised line changes nothing.
     const again = try sanitize(gpa, c1);
     defer gpa.free(again);
     try std.testing.expectEqualStrings(c1, again);

@@ -1,10 +1,8 @@
-//! The seam the hint is decided behind: each source answers for the typed line and `decide` turns the answers into a plan.
-//! Pure: a listing the path source needs is only reported in a `Decision`, so no child is started here.
-//! The path source answers first, so no code path asks history about a line the path source owns.
+//! The hint sources and the decision: `decide` turns the sources' answers into what the row gets.
+//! Pure: no I/O, no libc and no bash or readline ABI; a listing the path source needs is only reported in a `Decision`, so no child is started here.
 
 const std = @import("std");
-const abi = @import("../bash/abi.zig");
-const dir = @import("dir.zig");
+const line_policy = @import("line_policy.zig");
 const history = @import("history.zig");
 const policy = @import("policy.zig");
 
@@ -12,107 +10,97 @@ const policy = @import("policy.zig");
 pub const PathAnswer = union(enum) {
     /// The line is another source's, so history answers it.
     not_mine,
-    /// The line is the path source's and it has no answer now; a request asks the caller to start the listing that would give it one.
-    nothing: ?dir.Request,
-    /// The line is the path source's and a listing is in flight, so the hint waits rather than falling back to history.
-    pending,
+    /// The line is the path source's and nothing is drawn for it as it stands, nor is any listing started.
+    none,
+    /// The line is the path source's and the listing that would answer it is not started yet; nothing is drawn on this redisplay.
+    launch: line_policy.Request,
     /// The line is the path source's and `line` is the whole candidate line the hint draws the tail of.
     line: [:0]const u8,
 };
 
-/// What the redisplay does with the row: paint a suffix after the typed line, wait for a listing the path source owns, or show nothing.
-pub const Plan = union(enum) {
+/// What the caller does for the line as it stands.
+pub const Decision = union(enum) {
+    /// The suffix to draw after the typed line: it aliases its source, so it lives no longer than one redisplay.
     draw: [:0]const u8,
-    wait,
+    /// The listing to start for a line the path source owns and has no answer for yet; nothing is drawn on this redisplay.
+    launch: line_policy.Request,
+    /// Nothing to draw and nothing to start.
     none,
 };
 
-/// What the caller does for the line as it stands: the plan the redisplay follows and the listing it starts for the path source, if any.
-pub const Decision = struct {
-    plan: Plan = .none,
-    launch: ?dir.Request = null,
-};
-
-/// Everything `decide` reads besides the line: the path source's answer and the history list as readline holds it.
+/// Everything `decide` reads besides the line: the path source's answer and, for a line the path source does not own, the history lines readline holds.
 pub const Inputs = struct {
     path: PathAnswer,
-    history: []const ?*abi.HistEntry,
+    /// The lines to walk; a line the path source owns carries no walk, so no history list is read for it.
+    history: ?history.Walk = null,
 };
 
-/// The plan for `line` and any listing the caller starts for it; a line the path source owns is answered by that source alone.
+/// What the caller does for `line`: a line the path source owns is answered by that source alone, and a line it does not own with no walk to read answers nothing.
 pub fn decide(line: []const u8, inputs: Inputs) Decision {
     return switch (inputs.path) {
-        .not_mine => decideHistory(line, inputs.history),
-        .nothing => |request| .{ .launch = request },
-        .pending => .{ .plan = .wait },
-        .line => |candidate| .{ .plan = drawn(line, candidate) },
+        .not_mine => if (inputs.history) |walk| decideHistory(line, walk) else .none,
+        .none => .none,
+        .launch => |request| .{ .launch = request },
+        .line => |candidate| drawn(line, candidate),
     };
 }
 
-/// The plan the history source's answer gives the line.
-fn decideHistory(line: []const u8, entries: []const ?*abi.HistEntry) Decision {
-    return switch (history.findHistoryGhost(line, entries)) {
-        .nothing => .{},
-        .line => |candidate| .{ .plan = drawn(line, candidate) },
+/// The decision the history source's answer gives the line.
+fn decideHistory(line: []const u8, walk: history.Walk) Decision {
+    const candidate = switch (history.findHistoryGhost(line, walk)) {
+        .none => return .none,
+        .line => |candidate_line| candidate_line,
     };
+    return drawn(line, candidate);
 }
 
-/// The plan a source's candidate line gives the typed line: the tail it adds, or nothing when it adds none.
-fn drawn(line: []const u8, candidate: [:0]const u8) Plan {
+/// The decision a source's candidate line gives the typed line: the tail it adds, or nothing when it adds none.
+fn drawn(line: []const u8, candidate: [:0]const u8) Decision {
     const suffix = policy.ghostSuffix(line, candidate) orelse return .none;
     return .{ .draw = suffix };
 }
 
+const fake_line_walk = @import("../testing/fake_line_walk.zig");
+
 test "history answers a line the path source does not own" {
-    var text = "echo hello world".*;
-    var entry = abi.HistEntry{ .line = &text, .timestamp = null, .data = null };
-    const entries = [_]?*abi.HistEntry{&entry};
-    const inputs = Inputs{ .path = .not_mine, .history = &entries };
+    const text = "echo hello world".*;
+    const lines = [_][*:0]const u8{&text};
+    var cursor: fake_line_walk.FakeLineWalk = undefined;
 
-    // The tail the history entry adds is what the redisplay draws, and no listing is started for the line.
-    const decided = decide("echo he", inputs);
-    try std.testing.expectEqualStrings("llo world", decided.plan.draw);
-    try std.testing.expect(decided.launch == null);
-
-    // A line no entry extends draws nothing.
-    try std.testing.expectEqual(Plan.none, decide("echo hello world", inputs).plan);
+    const decided = decide("echo he", .{ .path = .not_mine, .history = fake_line_walk.loadFakeLineWalk(&cursor, &lines) });
+    try std.testing.expectEqualStrings("llo world", decided.draw);
+    try std.testing.expectEqual(Decision.none, decide("echo hello world", .{ .path = .not_mine, .history = fake_line_walk.loadFakeLineWalk(&cursor, &lines) }));
 }
 
-test "a line the path source owns is never answered by history" {
-    var text = "cd /very/long/old/path".*;
-    var entry = abi.HistEntry{ .line = &text, .timestamp = null, .data = null };
-    const entries = [_]?*abi.HistEntry{&entry};
+test "a line the path source owns is decided without the history walk" {
+    const text = "cd /very/long/old/path".*;
+    const lines = [_][*:0]const u8{&text};
+    var cursor: fake_line_walk.FakeLineWalk = undefined;
 
-    // A `cd ` line the path source owns draws nothing and starts nothing, even though a history entry extends it.
-    const owned = decide("cd ", .{ .path = .{ .nothing = null }, .history = &entries });
-    try std.testing.expectEqual(Plan.none, owned.plan);
-    try std.testing.expect(owned.launch == null);
+    const owned = decide("cd ", .{ .path = .none, .history = fake_line_walk.loadFakeLineWalk(&cursor, &lines) });
+    try std.testing.expectEqual(Decision.none, owned);
 
-    // The candidate line the path source answers with is the only thing such a line draws the tail of.
-    const listed = decide("cd ", .{ .path = .{ .line = "cd /tmp/" }, .history = &entries });
-    try std.testing.expectEqualStrings("/tmp/", listed.plan.draw);
+    const listed = decide("cd ", .{ .path = .{ .line = "cd /tmp/" } });
+    try std.testing.expectEqualStrings("/tmp/", listed.draw);
 
-    // A candidate the typed line already spells adds nothing, so nothing is drawn.
-    try std.testing.expectEqual(Plan.none, decide("cd /tmp", .{ .path = .{ .line = "cd /tmp" }, .history = &entries }).plan);
-}
+    try std.testing.expectEqual(Decision.none, decide("cd /tmp", .{ .path = .{ .line = "cd /tmp" } }));
 
-test "an in-flight listing waits rather than falling back to history" {
-    var text = "cd /very/long/old/path".*;
-    var entry = abi.HistEntry{ .line = &text, .timestamp = null, .data = null };
-    const entries = [_]?*abi.HistEntry{&entry};
+    try std.testing.expectEqual(Decision.none, decide("echo he", .{ .path = .not_mine }));
 
-    const decided = decide("cd ", .{ .path = .pending, .history = &entries });
-    try std.testing.expectEqual(Plan.wait, decided.plan);
-    try std.testing.expect(decided.launch == null);
+    const request = line_policy.Request{ .kind = .cd, .typed_dir = "src/", .typed_name = "ma", .read_prefix = "", .read_dir = "src/" };
+    try std.testing.expectEqual(Decision{ .launch = request }, decide("cd src/ma", .{ .path = .{ .launch = request } }));
+    try std.testing.expectEqual(Decision.none, decide("cd zzz", .{ .path = .none }));
 }
 
 test "a listing the path source wants is handed to the caller instead of started" {
-    const request = dir.Request{ .kind = .cd, .typed_dir = "src/", .typed_name = "ma", .read_prefix = "", .read_dir = "src/" };
+    const request = line_policy.Request{ .kind = .cd, .typed_dir = "src/", .typed_name = "ma", .read_prefix = "", .read_dir = "src/" };
 
-    const decided = decide("cd src/ma", .{ .path = .{ .nothing = request }, .history = &.{} });
-    try std.testing.expectEqual(Plan.none, decided.plan);
-    const launch = decided.launch orelse return error.ExpectedLaunch;
-    try std.testing.expectEqual(dir.Kind.cd, launch.kind);
+    const decided = decide("cd src/ma", .{ .path = .{ .launch = request } });
+    const launch = switch (decided) {
+        .launch => |r| r,
+        else => return error.ExpectedLaunch,
+    };
+    try std.testing.expectEqual(line_policy.Kind.cd, launch.kind);
     try std.testing.expectEqualStrings("src/", launch.typed_dir);
     try std.testing.expectEqualStrings("ma", launch.typed_name);
     try std.testing.expectEqualStrings("src/", launch.read_dir);

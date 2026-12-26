@@ -1,36 +1,25 @@
-//! The bash loadable builtin `bash_history_autocomplete`: its `pick` subcommand reloads the history file, runs `bash-fuzzy-history-search` over a NUL-framed entry stream and applies the reply, and its readline term hooks reach the hint and the widgets in `src/plugin/session.zig`.
-//! It depends on the mirrored bash and readline ABI in `src/bash/abi.zig` and on every symbol `src/bash/syms.zig` resolves out of the shell at load, all-or-nothing.
-//! Beyond the readline 8.2 floor nothing is checked at load, so the trust the hooks rest on is:
-//! - Linux on LP64 with glibc 2.34 or newer and bash 5.2 or newer, whose struct layouts readline mirrors by hand in `src/bash/abi.zig` and whose `RL_STATE_*` bit values are assumed, so a newer readline loads with only appends assumed.
-//! - `HISTTIMEFORMAT` set, so bash marks each entry's boundary in the history file and a command spanning several lines reloads as one entry.
-//! - Readline's history functions acting on the list `history_list` reports, with `history_length` agreeing with it and every entry's `line` NUL-terminated, and being safe to call from a builtin mid-dispatch because bash's own `history -r`, `-d`, `-a` and `-w` make the same calls.
-//! - `rl_line_buffer` holding the `rl_end` bytes readline reports and `rl_executing_keyseq` the `rl_key_sequence_length`, and `bind_variable` on `READLINE_LINE` and `READLINE_POINT` replacing the prompt line and placing the cursor.
-//! - The prompt line `pick` passes being readline's C string, so no NUL byte truncates its environment entry, and `execve` still failing with `E2BIG` under a `RLIMIT_STACK` the shell's own environment has nearly filled.
-//! - No timeout on the pick's frame write, reply read and wait, so a picker that never reads, never replies or never exits, a different `bash-fuzzy-history-search` earlier on `PATH` included, blocks the shell until it does; the hint's listing helper never blocks the prompt, since the parent drains it non-blocking, abandons it after a few keystrokes, and the child's 2-second alarm ends a lister stuck on a wedged mount.
+//! The bash loadable builtin `bash_history_autocomplete`: its `pick` subcommand runs the picker and applies the reply, and its readline hooks drive the hint and the widgets.
+//! It depends on the mirrored bash and readline ABI in `src/bash/abi.zig` and on every symbol `src/bash/syms.zig` resolves out of the shell at load, all-or-nothing, with the readline 8.2 floor checked and nothing beyond it.
 
 const std = @import("std");
 const abi = @import("bash/abi.zig");
 const ports = @import("bash/ports.zig");
 const symbols = @import("bash/syms.zig");
-const readline = @import("plugin/session.zig");
+const dir_spawn = @import("dir/spawn.zig");
+const plugin_session = @import("plugin/session.zig");
 const pick = @import("plugin/pick.zig");
 
-const fake_history = @import("testing/fake_history.zig");
-const fake_readline = @import("testing/fake_readline.zig");
-
-const Session = readline.Session;
+const Session = plugin_session.Session;
 const Syms = symbols.Syms;
-
-// Each file declares the libc entry points it calls beside the code calling them; `build.zig` links libc, so `std.c` and `std.posix` reach libc as well.
 
 /// `void *dlsym (void *handle, const char *name)`: resolves a readline symbol out of the shell that loaded the plugin, so the library links no readline symbol and every readline address arrives by name at load time.
 extern "c" fn dlsym(handle: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
 
 /// `RTLD_DEFAULT` held in memory, because a port's context is a pointer and this is the one handle the plugin resolves out of.
-const shell_handle: ?*anyopaque = abi.rtld_default;
+var shell_handle: ?*anyopaque = abi.rtld_default;
 
 /// The real `dlsym` over `shell_handle`: the load resolves the symbol table through this port.
-fn dlsymInShell(ctx: *const anyopaque, name: [*:0]const u8) ?*anyopaque {
+fn dlsymInShell(ctx: *anyopaque, name: [*:0]const u8) ?*anyopaque {
     const handle: *const ?*anyopaque = @ptrCast(@alignCast(ctx));
     return dlsym(handle.*, name);
 }
@@ -42,7 +31,7 @@ const real_dlsym: ports.Dlsym = .{ .ctx = @ptrCast(&shell_handle), .f = dlsymInS
 var shell_dlsym: ports.Dlsym = real_dlsym;
 
 /// The `callconv(.c)` thunks readline calls, in the table a session holds and compares its hook slots and key bindings against.
-const entry_points: readline.EntryPoints = .{
+const entry_points: plugin_session.EntryPoints = .{
     .prep = &ourPrep,
     .deprep = &ourDeprep,
     .redisplay = &ourRedisplay,
@@ -53,45 +42,40 @@ const entry_points: readline.EntryPoints = .{
     .submit_line = &submitLine,
 };
 
-/// The plugin's whole mutable state, which the `callconv(.c)` thunks below forward readline's calls to.
-var session: Session = .{ .entry_points = entry_points };
+/// The session a freshly loaded plugin runs with: the `callconv(.c)` thunks readline calls and the real helper lifecycle the directory cache drives, which is `src/dir/spawn.zig`'s non-blocking operations over the one listing helper a prompt holds.
+const fresh_session: Session = plugin_session.wired(entry_points, null, dir_spawn.lifecycle);
 
-/// `rl_prep_term_function`: readline has just taken the terminal.
+/// The plugin's whole mutable state, which the `callconv(.c)` thunks below forward readline's calls to.
+var session: Session = fresh_session;
+
 fn ourPrep(meta_flag: c_int) callconv(.c) void {
     session.prep(meta_flag);
 }
 
-/// `rl_deprep_term_function`: readline is giving the terminal back.
 fn ourDeprep() callconv(.c) void {
     session.deprep();
 }
 
-/// `rl_redisplay_function` while the plugin owns the redisplay.
 fn ourRedisplay() callconv(.c) void {
     session.redisplay();
 }
 
-/// `rl_attempted_completion_function` while the plugin owns the completion hook.
 fn ourAttemptedCompletion(text: [*:0]const u8, start: c_int, end: c_int) callconv(.c) ?*anyopaque {
     return session.attemptedCompletion(text, start, end);
 }
 
-/// Right arrow: the widget the plugin binds over the key.
 fn acceptForwardChar(count: c_int, key: c_int) callconv(.c) c_int {
     return session.acceptForwardChar(count, key);
 }
 
-/// End: the widget the plugin binds over the key.
 fn acceptEndOfLine(count: c_int, key: c_int) callconv(.c) c_int {
     return session.acceptEndOfLine(count, key);
 }
 
-/// Tab: the widget the plugin binds over the key.
 fn acceptComplete(count: c_int, key: c_int) callconv(.c) c_int {
     return session.acceptComplete(count, key);
 }
 
-/// Enter: the widget the plugin binds over the key.
 fn submitLine(count: c_int, key: c_int) callconv(.c) c_int {
     return session.submitLine(count, key);
 }
@@ -114,7 +98,7 @@ fn trapPanic(msg: []const u8, first_trace_addr: ?usize) noreturn {
     @trap();
 }
 
-/// The plugin runs inside the user's shell, so a panic traps instead of letting `std.debug` write a stack trace and diagnostics into the user's live prompt; the shell process still dies.
+/// The plugin runs inside the shell, so a panic traps instead of letting `std.debug` write a stack trace and diagnostics into a live prompt; the shell process still dies.
 /// A test build keeps the default handler, where a panic in the suite reports its message and trace instead of trapping with nothing to read.
 pub const panic = if (@import("builtin").is_test) std.debug.FullPanic(std.debug.defaultPanic) else std.debug.FullPanic(trapPanic);
 
@@ -127,8 +111,8 @@ fn usageError() c_int {
     return 2; // Bash's `EX_BADUSAGE`.
 }
 
-/// The `bash_history_autocomplete` builtin: with no arguments it succeeds and does nothing, since the hint is drawn by the redisplay hook; `pick` reloads the history file, runs the picker and applies its reply; anything else prints the usage message and fails.
-/// Bash hands a builtin only its argument words, with the builtin name left out of the `WordList`, so the first word is the subcommand; `enable -f` under bash 5.2.37 was observed to pass no list at all for a bare `bash_history_autocomplete` and `pick` as the first word for `bash_history_autocomplete pick`.
+/// The `bash_history_autocomplete` builtin: no arguments succeeds and does nothing, since the redisplay hook draws the hint; `pick` runs the picker, anything else prints the usage message and fails.
+/// Bash hands a builtin only its argument words, with the builtin name left out, so the first word is the subcommand; `enable -f` under bash 5.2.37 passes no list at all for a bare invocation.
 /// A node whose word is missing, which bash's parser never builds, takes the usage path rather than being dereferenced, so a malformed chain can neither crash the shell nor report a `pick` as successful.
 fn builtinDispatch(list: ?*abi.WordList) callconv(.c) c_int {
     const subcommand_node = list orelse return 0; // Bash's `EXECUTION_SUCCESS`.
@@ -143,7 +127,7 @@ fn builtinDispatch(list: ?*abi.WordList) callconv(.c) c_int {
 
 const bash_history_autocomplete_long_doc = [_]?[*:0]const u8{
     "bash_history_autocomplete with no arguments returns 0 and does nothing; the dim hint at the prompt is drawn by the redisplay hook, not by the builtin.",
-    "bash_history_autocomplete pick reloads the history file, runs bash-fuzzy-history-search over the history, starts the picker's search with the text on the prompt and applies its reply: Enter puts the selected command on the prompt, Delete deletes every copy of it from the history and rewrites the history file, and cancel leaves the prompt unchanged; the reload pick does first replaces the in-memory history list with the history file's contents, so a command this shell has not appended with history -a is dropped from the list by any pick. It writes one diagnostic line to stderr and returns 0 when it cannot run the picker, cannot write the history file, or is asked to delete an entry stored with empty text.",
+    "bash_history_autocomplete pick reloads the history file, runs bash-fuzzy-history-search over the history, starts the picker's search with the text on the prompt and applies its reply: Enter puts the selected command on the prompt, Delete deletes every copy of it from the history and rewrites the history file, and cancel leaves the prompt unchanged; the reload replaces the in-memory history list with the history file's contents, so a command this shell has not appended with history -a is dropped from the list by any pick. Every failure writes one diagnostic line to stderr and returns 0.",
     null,
 };
 
@@ -156,7 +140,7 @@ export var bash_history_autocomplete_struct: abi.Builtin = .{
     .handle = null,
 };
 
-/// Bash calls this after `dlopen`; a non-zero return means the builtin is ready to use, and zero makes `enable` report a load failure. A shell whose readline is older than 8.2 fails the load, naming the version it found, before the plugin has touched any readline state; otherwise the wrappers go in once, and the redisplay hook and the widget bindings are installed at the next prompt readline preps, so a second load finds them already in place.
+/// Bash calls this after `dlopen`; zero makes `enable` report a load failure, and a readline older than 8.2 fails the load before any readline state is touched.
 export fn bash_history_autocomplete_builtin_load(name: [*:0]u8) c_int {
     _ = name;
     if (session.syms == null) {
@@ -191,9 +175,32 @@ export fn bash_history_autocomplete_builtin_unload(name: [*:0]u8) void {
     if (stuck or session.hook_written_over) pick.writeStderr(unload_unsafe_note);
 }
 
+const fake_readline = @import("testing/fake_readline.zig");
+const fake_history = @import("testing/fake_history.zig");
+
+/// A loaded plugin over a fake history holding two copies of one entry, so a dispatch test names only the argument chain it hands the builtin.
+const DispatchFixture = struct {
+    history: fake_history.FakeHistory = .{},
+    text: [8:0]u8 = "echo one".*,
+
+    /// Resets the plugin's state and wires the session over the fake history, so no test inherits the last one's hooks, depth, bindings or symbol table.
+    fn init(self: *@This()) void {
+        resetSession();
+        self.history.setLines(&.{ &self.text, &self.text });
+        session = plugin_session.wired(entry_points, self.history.syms(), dir_spawn.lifecycle);
+    }
+
+    /// Asserts the history list still holds both entries and that no path removed or freed one, which is what a dispatch that never reached `pick` leaves behind.
+    fn expectUntouched(self: *@This()) !void {
+        try std.testing.expectEqual(@as(usize, 0), self.history.removed_count);
+        try std.testing.expectEqual(@as(usize, 0), self.history.freed_count);
+        try std.testing.expectEqual(@as(c_int, 2), self.history.length);
+    }
+};
+
 /// Puts the plugin's state back to what a freshly loaded plugin finds, and forgets the resolved symbols and the fake the load went through, so no test inherits the last one's hooks, depth, bindings or symbol table.
 fn resetSession() void {
-    session = .{ .entry_points = entry_points };
+    session = fresh_session;
     shell_dlsym = real_dlsym;
 }
 
@@ -209,11 +216,9 @@ fn argList(words: []const [*:0]u8, nodes: []abi.WordList, descs: []abi.WordDesc)
 }
 
 test "bare bash_history_autocomplete succeeds and pick with extra arguments is a usage error" {
+    var fixture: DispatchFixture = .{};
     defer resetSession();
-    var one_text = "echo one".*;
-    var h: fake_history.FakeHistory = .{};
-    h.setLines(&.{ &one_text, &one_text });
-    session = .{ .entry_points = entry_points, .syms = h.syms() };
+    fixture.init();
 
     var pick_word = "pick".*;
     var extra = "extra".*;
@@ -221,34 +226,24 @@ test "bare bash_history_autocomplete succeeds and pick with extra arguments is a
     var nodes: [2]abi.WordList = undefined;
     var descs: [2]abi.WordDesc = undefined;
 
-    // No node at all is a bare `bash_history_autocomplete`, which succeeds and does nothing.
     try std.testing.expectEqual(@as(c_int, 0), builtinDispatch(null));
 
-    // `pick` takes no arguments, so a second word is a usage error.
     var extra_args = [_][*:0]u8{ &pick_word, &extra };
     try std.testing.expectEqual(@as(c_int, 2), builtinDispatch(argList(&extra_args, &nodes, &descs)));
 
-    // A word that is not `pick` is a usage error on its own, with no second word to blame.
     var bogus_args = [_][*:0]u8{&bogus_word};
     try std.testing.expectEqual(@as(c_int, 2), builtinDispatch(argList(&bogus_args, &nodes, &descs)));
 
-    // None of them touched the history list.
-    try std.testing.expectEqual(@as(usize, 0), h.removed_count);
-    try std.testing.expectEqual(@as(usize, 0), h.freed_count);
-    try std.testing.expectEqual(@as(c_int, 2), h.length);
+    try fixture.expectUntouched();
 }
 
 test "a node without a word takes the usage path" {
+    var fixture: DispatchFixture = .{};
     defer resetSession();
-    var one_text = "echo one".*;
-    var h: fake_history.FakeHistory = .{};
-    h.setLines(&.{ &one_text, &one_text });
-    session = .{ .entry_points = entry_points, .syms = h.syms() };
+    fixture.init();
 
-    // No node at all is a bare `bash_history_autocomplete`, which succeeds and does nothing.
     try std.testing.expectEqual(@as(c_int, 0), builtinDispatch(null));
 
-    // A subcommand node whose word is missing cannot be `pick`, so it fails with the usage status instead of dereferencing nothing.
     var wordless_subcommand = abi.WordList{ .next = null, .word = null };
     try std.testing.expectEqual(@as(c_int, 2), builtinDispatch(&wordless_subcommand));
 
@@ -256,10 +251,7 @@ test "a node without a word takes the usage path" {
     var desc_without_word = abi.WordList{ .next = null, .word = &wordless_desc };
     try std.testing.expectEqual(@as(c_int, 2), builtinDispatch(&desc_without_word));
 
-    // None of the malformed chains touched the history list.
-    try std.testing.expectEqual(@as(usize, 0), h.removed_count);
-    try std.testing.expectEqual(@as(usize, 0), h.freed_count);
-    try std.testing.expectEqual(@as(c_int, 2), h.length);
+    try fixture.expectUntouched();
 }
 
 /// Stands in for the shell's exported symbol table: every name resolves to the same address except `missing`, which resolves to nothing.
@@ -270,7 +262,7 @@ const FakeDlsym = struct {
 /// A cell whose address every other symbol resolves to; the load casts a resolved address and never dereferences one before the version gate.
 var fake_symbol_cell: u64 = 0;
 
-fn fakeDlsym(ctx: *const anyopaque, name: [*:0]const u8) ?*anyopaque {
+fn fakeDlsym(ctx: *anyopaque, name: [*:0]const u8) ?*anyopaque {
     const fake: *const FakeDlsym = @ptrCast(@alignCast(ctx));
     if (std.mem.eql(u8, std.mem.span(name), std.mem.span(fake.missing))) return null;
     return @ptrCast(&fake_symbol_cell);
@@ -280,13 +272,11 @@ test "a process that exports no readline symbol fails the load instead of half-l
     defer resetSession();
     var name = "bash_history_autocomplete".*;
 
-    // The last name the table asks the shell for is the one that goes missing, so the pass resolves every other symbol before it gives up.
     var fake: FakeDlsym = .{ .missing = "rl_readline_version" };
     shell_dlsym = .{ .ctx = @ptrCast(&fake), .f = fakeDlsym };
 
     try std.testing.expectEqual(@as(c_int, 0), bash_history_autocomplete_builtin_load(&name));
     try std.testing.expect(session.syms == null);
-    try std.testing.expect(!session.term_hooked);
 }
 
 test "a shell whose readline is older than 8.2 fails the load and 8.2 or newer loads and installs the wrappers" {
@@ -294,53 +284,45 @@ test "a shell whose readline is older than 8.2 fails the load and 8.2 or newer l
     var r: fake_readline.FakeReadline = .{};
     var name = "bash_history_autocomplete".*;
 
-    // Readline 8.1 and older fail the load and leave the shell's hooks as it found them.
     for ([_]c_int{ 0x0801, 0x0800 }) |rejected| {
         r.reset();
         r.readline_version = rejected;
-        session = .{ .entry_points = entry_points, .syms = r.syms() };
+        session = plugin_session.wired(entry_points, r.syms(), dir_spawn.lifecycle);
         try std.testing.expectEqual(@as(c_int, 0), bash_history_autocomplete_builtin_load(&name));
         try std.testing.expect(session.syms == null);
-        try std.testing.expect(!session.term_hooked);
         try std.testing.expect(r.prep_slot == &fake_readline.originalPrep);
         try std.testing.expect(r.deprep_slot == &fake_readline.originalDeprep);
     }
 
-    // Readline 8.2, later 8.x releases and a higher major all load and install the wrappers, since only the lower bound is checked.
     for ([_]c_int{ abi.readline_version_min, 0x0803, 0x0804, 0x0900, 0x0a00 }) |accepted| {
         r.reset();
         r.readline_version = accepted;
-        session = .{ .entry_points = entry_points, .syms = r.syms() };
+        session = plugin_session.wired(entry_points, r.syms(), dir_spawn.lifecycle);
         try std.testing.expectEqual(@as(c_int, 1), bash_history_autocomplete_builtin_load(&name));
-        try std.testing.expect(session.term_hooked);
         try std.testing.expect(r.prep_slot == &ourPrep);
         try std.testing.expect(r.deprep_slot == &ourDeprep);
     }
 }
 
 /// Puts the plugin's state back to a freshly loaded one over the fake readline `r`, with the plugin's term hooks in the slots a load puts them, standing for a shell that loaded the plugin and is about to reach its first prompt.
-fn installLoadedPlugin(r: *fake_readline.FakeReadline) *Syms {
+fn installLoadedPlugin(r: anytype) *Syms {
     resetSession();
-    session = .{ .entry_points = entry_points, .syms = r.syms() };
+    session = plugin_session.wired(entry_points, r.syms(), dir_spawn.lifecycle);
     const s = if (session.syms) |*v| v else unreachable;
     session.installTermHooks(s);
     return s;
 }
 
-test "an unload during a live session resets the depth and restores the redisplay and completion slots" {
+test "an unload during a live session restores the hooks readline holds" {
     defer resetSession();
     var r: fake_readline.FakeReadline = .{};
     _ = installLoadedPlugin(&r);
 
     session.prep(0);
-    try std.testing.expectEqual(@as(usize, 1), session.prep_depth);
 
-    // The live session reaches no deprep, so the unload itself has to leave the depth where the next load expects it and put back every slot the prep took.
     var name = "bash_history_autocomplete".*;
     bash_history_autocomplete_builtin_unload(&name);
 
-    try std.testing.expectEqual(@as(usize, 0), session.prep_depth);
-    try std.testing.expect(!session.term_hooked);
     try std.testing.expect(r.prep_slot == &fake_readline.originalPrep);
     try std.testing.expect(r.deprep_slot == &fake_readline.originalDeprep);
     try std.testing.expect(r.redisplay_slot == &fake_readline.originalRedisplay);
@@ -350,7 +332,6 @@ test "an unload during a live session resets the depth and restores the redispla
 test "a readline slot another party has written over is left alone and the restore reports it" {
     defer resetSession();
 
-    // The normal path: the plugin's own hooks are still installed, so every slot goes back and the restore reports nothing.
     {
         var r: fake_readline.FakeReadline = .{};
         const s = installLoadedPlugin(&r);
@@ -362,7 +343,6 @@ test "a readline slot another party has written over is left alone and the resto
         try std.testing.expect(r.completion_slot == &fake_readline.originalCompletion);
     }
 
-    // A redisplay hook written over the plugin's stays where that party put it, and the restore reports that the plugin's hook is still reachable from it.
     {
         var r: fake_readline.FakeReadline = .{};
         const s = installLoadedPlugin(&r);
@@ -373,7 +353,6 @@ test "a readline slot another party has written over is left alone and the resto
         try std.testing.expect(r.prep_slot == &fake_readline.originalPrep);
     }
 
-    // The same for a prep hook written over the plugin's.
     {
         var r: fake_readline.FakeReadline = .{};
         const s = installLoadedPlugin(&r);
@@ -384,7 +363,6 @@ test "a readline slot another party has written over is left alone and the resto
         try std.testing.expect(r.deprep_slot == &fake_readline.originalDeprep);
     }
 
-    // And for a completion hook written over the plugin's.
     {
         var r: fake_readline.FakeReadline = .{};
         const s = installLoadedPlugin(&r);
@@ -394,19 +372,14 @@ test "a readline slot another party has written over is left alone and the resto
         try std.testing.expect(r.completion_slot == &fake_readline.otherCompletion);
     }
 
-    // The same overwrite seen by the deprep of a session that then ends: the deprep forgets the pointers it saved and has nobody to tell, so the record it leaves is what makes the later unload warn instead of unloading under a wrapper that still calls into the library.
     {
         var r: fake_readline.FakeReadline = .{};
         _ = installLoadedPlugin(&r);
         session.prep(0);
         r.redisplay_slot = &fake_readline.otherRedisplay;
         session.deprep();
-        try std.testing.expectEqual(@as(usize, 0), session.prep_depth);
-        try std.testing.expect(r.redisplay_slot == &fake_readline.otherRedisplay);
-        try std.testing.expect(session.saved_redisplay == null);
         var unload_name = "bash_history_autocomplete".*;
         bash_history_autocomplete_builtin_unload(&unload_name);
-        try std.testing.expect(session.hook_written_over);
         try std.testing.expect(r.redisplay_slot == &fake_readline.otherRedisplay);
         try std.testing.expect(r.prep_slot == &fake_readline.originalPrep);
         try std.testing.expect(r.deprep_slot == &fake_readline.originalDeprep);

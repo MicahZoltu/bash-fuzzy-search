@@ -1,5 +1,5 @@
 //! The picker's matching: the query words a line is searched for, the newest-first match list, and the selection arithmetic over it.
-//! Pure code: no I/O, no libc, and only `wire.zig`'s entry type beyond the standard library.
+//! Pure: no I/O, no libc and no bash or readline ABI.
 
 const std = @import("std");
 const wire = @import("../wire.zig");
@@ -11,9 +11,9 @@ pub const Match = struct {
     index: usize,
 };
 
-/// Returns the next space-separated word of `query` from byte offset `at` and moves `at` past it, or null when no word remains.
+/// Returns the next space-separated word of `query` from byte offset `at` and moves `at` past it, or null when no word remains; a tab is not a separator here, unlike `src/hint/line_policy.zig`'s split.
 /// It is the one place the split lives, so `matchesQuery` and `markMatches` walk the query identically.
-pub fn nextWord(query: []const u8, at: *usize) ?[]const u8 {
+pub fn nextSpaceWord(query: []const u8, at: *usize) ?[]const u8 {
     while (at.* < query.len and query[at.*] == ' ') at.* += 1;
     if (at.* >= query.len) return null;
     const start = at.*;
@@ -39,7 +39,7 @@ pub fn findWord(line: []const u8, from: usize, word: []const u8) ?usize {
 pub fn matchesQuery(line: []const u8, query: []const u8) bool {
     var at: usize = 0;
     var from: usize = 0;
-    while (nextWord(query, &at)) |word| {
+    while (nextSpaceWord(query, &at)) |word| {
         const pos = findWord(line, from, word) orelse return false;
         from = pos + word.len;
     }
@@ -78,15 +78,12 @@ test "query words must each appear in order as one contiguous run" {
     try std.testing.expect(matchesQuery("docker", "d c k r"));
     try std.testing.expect(matchesQuery("apple", "appl"));
 
-    // Words must appear in query order, each as a contiguous run of the line.
     try std.testing.expect(matchesQuery("apple pie", "apple pie"));
     try std.testing.expect(!matchesQuery("pie apple", "apple pie"));
 
-    // Matching ignores ASCII case in both directions.
     try std.testing.expect(matchesQuery("APPLE", "apple"));
     try std.testing.expect(matchesQuery("apple", "APPLE"));
 
-    // An empty or all-space query matches every line, and a word may not reuse the previous run's bytes.
     try std.testing.expect(matchesQuery("anything", ""));
     try std.testing.expect(matchesQuery("anything", "   "));
     try std.testing.expect(!matchesQuery("ab", "ab b"));
@@ -100,7 +97,6 @@ test "matches come newest first and carry the history index" {
     const matches = try computeMatches(gpa, entries, "apple");
     defer gpa.free(matches);
 
-    // Newest first: the newest match is reported first with its wire index, and "app hello" is absent because "apple" is one contiguous run.
     const expected = [_]usize{ 2, 1, 0 };
     try std.testing.expectEqual(expected.len, matches.len);
     for (expected, matches) |want, m| try std.testing.expectEqual(want, m.index);
@@ -109,20 +105,19 @@ test "matches come newest first and carry the history index" {
 }
 
 test "matching is always case-insensitive" {
+    const gpa = std.testing.allocator;
     const input = "APPLE PIE\x00apple pie\x00";
-    const entries = try wire.parseEntries(std.testing.allocator, input);
-    defer std.testing.allocator.free(entries);
+    const entries = try wire.parseEntries(gpa, input);
+    defer gpa.free(entries);
 
-    // Both entries come back for the lowercase query, newest first, with no case-sensitive-first pass.
-    const matches = try computeMatches(std.testing.allocator, entries, "apple");
-    defer std.testing.allocator.free(matches);
+    const matches = try computeMatches(gpa, entries, "apple");
+    defer gpa.free(matches);
     try std.testing.expectEqual(@as(usize, 2), matches.len);
     try std.testing.expectEqualStrings("apple pie", entries[matches[0].index].text);
     try std.testing.expectEqualStrings("APPLE PIE", entries[matches[1].index].text);
 
-    // The uppercase query matches both entries too.
-    const upper = try computeMatches(std.testing.allocator, entries, "APPLE");
-    defer std.testing.allocator.free(upper);
+    const upper = try computeMatches(gpa, entries, "APPLE");
+    defer gpa.free(upper);
     try std.testing.expectEqual(@as(usize, 2), upper.len);
     try std.testing.expectEqualStrings("apple pie", entries[upper[0].index].text);
     try std.testing.expectEqualStrings("APPLE PIE", entries[upper[1].index].text);
@@ -140,7 +135,6 @@ test "selection clamps at the first and last match" {
     try std.testing.expectEqual(@as(usize, 0), moveSelection(0, 0, true));
     try std.testing.expectEqual(@as(usize, 0), moveSelection(0, 0, false));
 
-    // A stale selection past the end is clamped to the last match before the move, so down stays there and up steps to the match before it.
     try std.testing.expectEqual(@as(usize, 2), moveSelection(5, 3, true));
     try std.testing.expectEqual(@as(usize, 1), moveSelection(5, 3, false));
 }
@@ -148,11 +142,9 @@ test "selection clamps at the first and last match" {
 test "a selection past the last match clamps to the last match's index" {
     const matches = [_]Match{ .{ .index = 7 }, .{ .index = 3 } };
 
-    // The selection points at the second match, and a stale selection past the end clamps to it, so no out-of-range index reaches the reply.
     try std.testing.expectEqual(@as(?usize, 7), selectedIndex(&matches, 0));
     try std.testing.expectEqual(@as(?usize, 3), selectedIndex(&matches, 1));
     try std.testing.expectEqual(@as(?usize, 3), selectedIndex(&matches, 5));
 
-    // An empty match list selects nothing.
     try std.testing.expect(selectedIndex(&[_]Match{}, 0) == null);
 }

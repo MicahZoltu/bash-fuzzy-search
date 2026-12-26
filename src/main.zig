@@ -7,7 +7,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     return cli.run(init);
 }
 
-// A test build never analyzes `main`, so this reference is what makes the picker's modules and their tests reachable.
-comptime {
+// A test build never analyzes `main`, so this test block is what collects the picker's tests: `cli`, already imported above, and `picker/session.zig`, which nothing else in a test build names because the pick loop reaches the terminal only through the port `cli.zig` hands it.
+test {
     _ = cli;
+    _ = @import("picker/session.zig");
 }

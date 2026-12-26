@@ -1,8 +1,7 @@
-//! The picker-child fixture `src/plugin/pick.zig` and `src/proc/spawn.zig` share: a `bash-fuzzy-history-search` script on a temporary `PATH`, and the check that the plugin reaped the child it forked.
+//! The child-process fixture the picker and the plugin share: a `bash-fuzzy-history-search` script on a temporary `PATH`, and the check that this process has no child left to reap.
 
 const std = @import("std");
 
-/// `pid_t waitpid (pid_t pid, int *wstatus, int options)`.
 extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
 
 /// Writes an executable `bash-fuzzy-history-search` script into an absolute directory under `tmp` and returns its absolute path as a `PATH` element.
@@ -19,9 +18,10 @@ pub fn makeDir(gpa: std.mem.Allocator, tmp: *std.testing.TmpDir, dir_name: []con
     return try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ root_buf[0..root_len], dir_name }, 0);
 }
 
-/// Whether this test process has no child left to reap, so a `runPicker` path that forgot its `waitChild` fails the test.
-pub fn noChildrenLeft() bool {
+/// Whether `pid` is already collected, which only an `ECHILD` report says, since `WNOHANG` reaps a zombie it finds and reports its pid.
+/// A `pid` of -1 asks whether this process has any child left to reap at all.
+pub fn collected(pid: c_int) bool {
     var status: c_int = 0;
-    const rc = waitpid(-1, &status, 1); // `WNOHANG`.
+    const rc = waitpid(pid, &status, 1); // `WNOHANG`.
     return rc == -1 and std.posix.errno(rc) == .CHILD;
 }

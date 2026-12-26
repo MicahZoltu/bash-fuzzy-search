@@ -5,7 +5,7 @@ const std = @import("std");
 const abi = @import("abi.zig");
 const ports = @import("ports.zig");
 
-/// Every readline, history and bash symbol the plugin uses, named exactly as the lookup port is asked for it and holding only an address that resolved: the field names are the lookup list `resolveSyms` walks, so the names, the lookup and the missing-symbol report cannot fall out of step.
+/// Every symbol the plugin looks up, each named exactly as `dlsym` is asked for it; the field names are the lookup list `resolveSyms` walks.
 const Raw = struct {
     rl_redisplay_function: *anyopaque,
     rl_prep_term_function: *anyopaque,
@@ -54,7 +54,7 @@ const Raw = struct {
     rl_readline_version: *anyopaque,
 };
 
-/// The same symbols once they carry their declared types: a field named after a readline or bash variable points at that variable, so the plugin reads and writes the live value, and a field named after a function holds a callable address. The three keymap fields hold the keymap itself rather than a pointer to it, as `Keymap` describes.
+/// The same symbols once they carry their declared types; a field named after a readline or bash variable points at that variable, so the plugin reads and writes the live value.
 pub const Syms = struct {
     redisplay_function: *abi.VoidFn,
     prep_term_function: *abi.IntFn,
@@ -109,12 +109,22 @@ pub const Resolved = union(enum) {
     missing: []const u8,
 };
 
+/// The entries `history_list` stores up to `length`, stopping at the first null entry so a `history_length` that does not match the array cannot walk past its terminator.
+/// The element type carries that bound, so every entry inside the slice is a real one and a walk of it needs no null check of its own.
+pub fn historyEntries(list: [*]const ?*abi.HistEntry, length: c_int) []const *abi.HistEntry {
+    if (length <= 0) return &[_]*abi.HistEntry{};
+    const max: usize = @intCast(length);
+    var count: usize = 0;
+    while (count < max and list[count] != null) : (count += 1) {}
+    return @as([*]const *abi.HistEntry, @ptrCast(list))[0..count];
+}
+
 /// Gives a resolved address the type readline declares for it; a `Raw` field holds only an address that resolved, so the cast needs no check of its own.
 fn resolved(comptime T: type, address: *anyopaque) T {
     return @ptrCast(@alignCast(address));
 }
 
-/// Resolves every readline, history and bash symbol the plugin uses through `dlsym`, which is a port so a test makes one symbol go missing. The first symbol the shell exports no address for ends the pass and is named in the result; the caller writes the diagnostic.
+/// Resolves every symbol through the lookup port, ending the pass at the first one the shell exports no address for and naming it in the result.
 pub fn resolveSyms(dlsym: ports.Dlsym) Resolved {
     var raw: Raw = undefined;
     inline for (@typeInfo(Raw).@"struct".field_names) |name| {
@@ -182,8 +192,12 @@ pub fn missingSymbolMessage(buf: []u8, name: []const u8) ?[]const u8 {
     return std.fmt.bufPrint(buf, "bash_history_autocomplete: missing symbol {s}\n", .{name}) catch null;
 }
 
-/// The buffer `unsupportedVersionMessage` formats the refusal line into, which holds the longest line it can build: the version found prints as at most eight hex digits and each number of the floor as at most three digits.
-pub const unsupported_version_buf_bytes: usize = 128;
+/// The buffer `unsupportedVersionMessage` formats the refusal line into, sized the way `missing_symbol_buf_bytes` is: the message around the widest values it can print, which are the widest `c_int` as eight hex digits and the floor's own numbers.
+pub const unsupported_version_buf_bytes: usize = blk: {
+    const low: u32 = @intCast(abi.readline_version_min);
+    const widest: c_int = -1;
+    break :blk std.fmt.count("bash_history_autocomplete: shell readline is 0x{x:0>4}, but this plugin needs readline {d}.{d} or newer (0x{x:0>4})\n", .{ @as(u32, @bitCast(widest)), low >> 8, low & 0xff, low });
+};
 
 /// The one diagnostic line for a shell whose `rl_readline_version` is `found`, or null when `buf` cannot hold the whole line, so a buffer too short writes nothing rather than a truncated message.
 pub fn unsupportedVersionMessage(buf: []u8, found: c_int) ?[]const u8 {
@@ -196,15 +210,33 @@ pub fn versionSupported(version: c_int) bool {
     return version >= abi.readline_version_min;
 }
 
+test "the bound stops at the length readline reports and at the list's own null entry" {
+    var one = abi.HistEntry{ .line = null, .timestamp = null, .data = null };
+    var two = abi.HistEntry{ .line = null, .timestamp = null, .data = null };
+    var stale = abi.HistEntry{ .line = null, .timestamp = null, .data = null };
+
+    const whole = [_]?*abi.HistEntry{ &one, &two };
+    const both = historyEntries(&whole, 2);
+    try std.testing.expectEqual(@as(usize, 2), both.len);
+    try std.testing.expect(both[0] == &one and both[1] == &two);
+
+    try std.testing.expectEqual(@as(usize, 1), historyEntries(&whole, 1).len);
+    const desynced = [_]?*abi.HistEntry{ &one, null, &stale };
+    const bounded = historyEntries(&desynced, 3);
+    try std.testing.expectEqual(@as(usize, 1), bounded.len);
+    try std.testing.expect(bounded[0] == &one);
+
+    try std.testing.expectEqual(@as(usize, 0), historyEntries(&whole, 0).len);
+    try std.testing.expectEqual(@as(usize, 0), historyEntries(&whole, -1).len);
+}
+
 test "the load refusal line names the readline version found and the 8.2 floor" {
     var buf: [unsupported_version_buf_bytes]u8 = undefined;
 
-    // The line names the version readline exports in hex and the floor in both forms, ending in a newline, and the production buffer holds the widest version a `c_int` can carry.
     try std.testing.expectEqualStrings("bash_history_autocomplete: shell readline is 0x0801, but this plugin needs readline 8.2 or newer (0x0802)\n", unsupportedVersionMessage(&buf, 0x0801).?);
     try std.testing.expectEqualStrings("bash_history_autocomplete: shell readline is 0x0603, but this plugin needs readline 8.2 or newer (0x0802)\n", unsupportedVersionMessage(&buf, 0x0603).?);
     try std.testing.expectEqualStrings("bash_history_autocomplete: shell readline is 0xffffffff, but this plugin needs readline 8.2 or newer (0x0802)\n", unsupportedVersionMessage(&buf, -1).?);
 
-    // A buffer exactly the line's length holds it whole, and one byte less produces nothing, so a short buffer writes no truncated diagnostic.
     const line = unsupportedVersionMessage(&buf, 0x0801).?;
     var exact: [unsupported_version_buf_bytes]u8 = undefined;
     try std.testing.expectEqualStrings(line, unsupportedVersionMessage(exact[0..line.len], 0x0801).?);
@@ -217,12 +249,10 @@ test "a missing symbol line is built whole or not at all" {
     const line = missingSymbolMessage(&buf, "rl_redisplay_function").?;
     try std.testing.expectEqualStrings("bash_history_autocomplete: missing symbol rl_redisplay_function\n", line);
 
-    // A buffer exactly the line's length holds it whole, and one byte less produces nothing, so a short buffer writes no truncated diagnostic.
     var exact: [missing_symbol_buf_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("bash_history_autocomplete: missing symbol rl_redisplay_function\n", missingSymbolMessage(exact[0..line.len], "rl_redisplay_function").?);
     try std.testing.expect(missingSymbolMessage(exact[0 .. line.len - 1], "rl_redisplay_function") == null);
 
-    // The production buffer holds every name `Raw` is asked for, so no missing-symbol line is dropped for want of room.
     inline for (@typeInfo(Raw).@"struct".field_names) |name| {
         try std.testing.expect(missingSymbolMessage(&buf, name) != null);
     }

@@ -1,5 +1,5 @@
 //! The picker's key vocabulary: the key a terminal's bytes decode to, the CSI sequences the modifier keys arrive as, and the query lengths Backspace and word deletion cut to.
-//! Pure code: no I/O, no libc and no dependency beyond the standard library.
+//! Pure: no I/O, no libc and no bash or readline ABI.
 
 const std = @import("std");
 
@@ -16,7 +16,7 @@ pub const Key = union(enum) {
     eof,
 };
 
-/// CSI parameter strings that terminals send for Ctrl-Backspace or Alt-Backspace: both the kitty keyboard protocol (`CSI key;mod u`) and xterm's `modifyOtherKeys` (`CSI 27;mod;key~`) report the deleted key as 3, 8 or 127 with the Ctrl (5) or Alt (3) modifier, so the table covers every combination of those keys and modifiers.
+/// CSI parameter strings that terminals send for Ctrl-Backspace or Alt-Backspace, in both the kitty keyboard protocol and xterm's `modifyOtherKeys` forms.
 pub const word_delete_params = [_][]const u8{
     "3;5",
     "3;3",
@@ -39,7 +39,6 @@ pub fn escapeIntro(b: u8) ?Key {
     return null;
 }
 
-/// The key a CSI sequence is, from its final byte and parameter bytes.
 /// `CSI 3 ~` is Delete: its parameter string is `3`, which no `word_delete_params` entry equals, so the modified Ctrl- and Alt-Backspace sequences stay word deletion.
 /// `CSI 3 u` stays ignored: the kitty keyboard protocol's `u` form carries a codepoint, so it reports codepoint 3 and is no Delete report.
 pub fn escapeKey(final: u8, params: []const u8) Key {

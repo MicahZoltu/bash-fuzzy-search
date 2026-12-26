@@ -1,16 +1,11 @@
-//! The picker's terminal: the raw-mode `/dev/tty` descriptor, the writes that open, draw and erase the box, and the reads that decode one key from it.
-//! Thin over the syscalls: what to draw and what a key sequence means belong to the picker's `layout.zig` and `keys.zig`.
+//! The picker's terminal: the raw-mode `/dev/tty` descriptor, the writes that reach it, and the reads that decode one key from it.
+//! Thin over the syscalls, except that `readKey` itself owns the bare control bytes a keypress arrives as and hands only the escape sequences to `keys.zig`; what to draw belongs to the picker's `layout.zig` and `session.zig`.
 
 const std = @import("std");
 const posix = std.posix;
-const wire = @import("../wire.zig");
 const keys = @import("keys.zig");
-const layout = @import("layout.zig");
-const match = @import("match.zig");
 
-const Entry = wire.Entry;
 const Key = keys.Key;
-const Match = match.Match;
 
 /// Writes all of `bytes` to `fd`, treating a `write` that reports no progress as a failure, so a descriptor that accepts nothing cannot spin this loop forever.
 pub fn writeAll(fd: posix.fd_t, bytes: []const u8) error{WriteFailed}!void {
@@ -29,7 +24,8 @@ pub fn writeAll(fd: posix.fd_t, bytes: []const u8) error{WriteFailed}!void {
     }
 }
 
-fn getWinsize(fd: posix.fd_t) posix.winsize {
+/// The terminal's rows and columns, falling back to 24 by 80 when the descriptor reports none.
+pub fn getWinsize(fd: posix.fd_t) posix.winsize {
     const fallback: posix.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
     var ws: posix.winsize = fallback;
     const rc = posix.system.ioctl(fd, posix.T.IOCGWINSZ, @intFromPtr(&ws));
@@ -38,7 +34,6 @@ fn getWinsize(fd: posix.fd_t) posix.winsize {
     return ws;
 }
 
-/// Reads one byte from `fd`, returning null at end of file; a failed read is the picker's `ReadFailed`.
 fn readByte(fd: posix.fd_t) error{ReadFailed}!?u8 {
     var buf: [1]u8 = undefined;
     const n = posix.read(fd, &buf) catch return error.ReadFailed;
@@ -46,7 +41,6 @@ fn readByte(fd: posix.fd_t) error{ReadFailed}!?u8 {
     return buf[0];
 }
 
-/// Waits up to `timeout_ms` for `fd` to become readable, returning whether it did; a failed poll is the same `ReadFailed`.
 fn pollReadable(fd: posix.fd_t, timeout_ms: i32) error{ReadFailed}!bool {
     var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
     const n = posix.poll(&fds, timeout_ms) catch return error.ReadFailed;
@@ -96,9 +90,8 @@ pub const RawTty = struct {
     fd: posix.fd_t,
     orig: posix.termios,
 
-    /// Erases the box before restoring the terminal settings and closing the descriptor.
-    pub fn close(self: RawTty, gpa: std.mem.Allocator, geo: layout.BoxGeometry) void {
-        clearBox(gpa, self.fd, geo);
+    /// Restores the terminal settings and closes the descriptor; the caller erases the box first, while the terminal is still raw and the descriptor open.
+    pub fn close(self: RawTty) void {
         posix.tcsetattr(self.fd, .FLUSH, self.orig) catch {};
         _ = posix.system.close(self.fd);
     }
@@ -127,74 +120,21 @@ pub fn openRaw() error{NoTerminal}!RawTty {
     return .{ .fd = fd, .orig = orig };
 }
 
-pub fn ttyBoxGeometry(tty: posix.fd_t) layout.BoxGeometry {
-    const ws = getWinsize(tty);
-    return layout.boxGeometry(ws.row, ws.col);
-}
-
-/// Erases the rows the box reserved and leaves the cursor on the prompt line above them, so whatever was on screen before the picker opened stays there.
-fn clearBox(gpa: std.mem.Allocator, tty: posix.fd_t, geo: layout.BoxGeometry) void {
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(gpa);
-    layout.appendBoxClose(gpa, &out, geo.box_rows) catch return;
-    writeAll(tty, out.items) catch {};
-}
-
-pub fn draw(
-    gpa: std.mem.Allocator,
-    tty: posix.fd_t,
-    geo: layout.BoxGeometry,
-    entries: []const Entry,
-    matches: []const Match,
-    query: []const u8,
-    sel: usize,
-) error{ OutOfMemory, WriteFailed }!void {
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(gpa);
-    try layout.renderFrame(gpa, &out, geo, entries, matches, query, sel);
-    try writeAll(tty, out.items);
-}
+const test_pipe = @import("../testing/test_pipe.zig");
 
 fn expectKey(want: Key, got: Key) !void {
     try std.testing.expect(std.meta.eql(want, got));
 }
 
-/// A pipe opened for a test, with both ends open until `closeTestPipe` or `closePipeWriteEnd` closes them.
-const TestPipe = struct {
-    read_fd: posix.fd_t,
-    write_fd: posix.fd_t,
-    write_open: bool = true,
-};
-
-/// Opens a pipe for a test and returns its read and write ends; the caller closes them with `closeTestPipe`.
-fn openTestPipe() !TestPipe {
-    var fds: [2]posix.fd_t = undefined;
-    if (posix.errno(posix.system.pipe(&fds)) != .SUCCESS) return error.PipeFailed;
-    return .{ .read_fd = fds[0], .write_fd = fds[1] };
-}
-
-/// Closes `pipe`'s write end if it is still open, so a reader on the read end sees end-of-file.
-fn closePipeWriteEnd(pipe: *TestPipe) void {
-    if (!pipe.write_open) return;
-    _ = posix.system.close(pipe.write_fd);
-    pipe.write_open = false;
-}
-
-/// Closes both ends of `pipe`, leaving an already-closed write end alone.
-fn closeTestPipe(pipe: *TestPipe) void {
-    _ = posix.system.close(pipe.read_fd);
-    closePipeWriteEnd(pipe);
-}
-
 /// Feeds `bytes` to a pipe and reads one key per slot of `pressed` back through `readKey`, leaving the write end open so a trailing ESC runs into the read timeout exactly as it does on a terminal.
 fn readKeysFromBytes(bytes: []const u8, pressed: []Key) !void {
-    var pipe = try openTestPipe();
-    defer closeTestPipe(&pipe);
+    var pipe = try test_pipe.open();
+    defer test_pipe.close(&pipe);
     if (bytes.len > 0) try writeAll(pipe.write_fd, bytes);
     for (pressed) |*k| k.* = try readKey(pipe.read_fd);
 }
 
-test "typing, backspace, arrows, enter, Esc and Ctrl-C" {
+test "typing, backspace, the arrow keys, Enter and Ctrl-C each decode to their key" {
     var pressed: [7]Key = undefined;
     try readKeysFromBytes("a\x7f\x1b[A\x1b[B\x0d\x0a\x03", &pressed);
     try expectKey(.{ .char = 'a' }, pressed[0]);
@@ -211,7 +151,7 @@ test "typing, backspace, arrows, enter, Esc and Ctrl-C" {
     try expectKey(.down, app[1]);
 }
 
-test "removed keys are ignored" {
+test "keys the picker does not act on decode as ignore" {
     var pressed: [10]Key = undefined;
     try readKeysFromBytes("\t\x17\x15\x0c\x13\x12\x07\x1b[Z\x1b[5~\x1b[6~", &pressed);
     for (pressed) |k| try expectKey(.ignore, k);
@@ -233,16 +173,14 @@ test "bare Esc cancels after the timeout while Esc plus a byte is not a cancel" 
     try expectKey(.ignore, pressed[0]);
 }
 
-test "word deletion keys" {
+test "every word deletion encoding decodes as delete_word" {
     var pressed: [4]Key = undefined;
     try readKeysFromBytes("\x08\x1b\x7f\x1b\x08\x1b\x08", &pressed);
     for (pressed) |k| try expectKey(.delete_word, k);
 
-    // Plain 0x7f is still a one-character delete.
     try readKeysFromBytes("\x7f", pressed[0..1]);
     try expectKey(.backspace, pressed[0]);
 
-    // Every encoding in the table is a word delete in both the CSI-u and the modifyOtherKeys form.
     for (keys.word_delete_params) |param| {
         const csi_u = try std.fmt.allocPrint(std.testing.allocator, "\x1b[{s}u", .{param});
         defer std.testing.allocator.free(csi_u);
@@ -259,11 +197,9 @@ test "word deletion keys" {
 test "the Delete key reads as delete and other CSI sequences are ignored" {
     var pressed: [2]Key = undefined;
 
-    // Plain Delete is the only sequence that asks for a history deletion.
     try readKeysFromBytes("\x1b[3~", pressed[0..1]);
     try expectKey(.delete, pressed[0]);
 
-    // Other CSI sequences are still ignored, and so is `CSI 3 u`: only the `CSI 3 ~` form of key 3 asks for a deletion.
     try readKeysFromBytes("\x1b[1~\x1b[3u", &pressed);
     for (pressed) |k| try expectKey(.ignore, k);
 }
